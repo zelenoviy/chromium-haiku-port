@@ -5,7 +5,7 @@
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
 # Keep the path as given (no realpath): pkg-config.py -s <sysroot> leaves paths alone only if they start with it.
-SR=${SR:-$SYSROOT_BASE/current}; SR=${SR%/}
+SR=${SR:-$HAIKU_SYSROOT}; SR=${SR%/}
 WL_PC=$HAIKU_PORT/out/wayland-server/pkgconfig
 export PKG_CONFIG_LIBDIR=${WL_PC}:$SR/boot/system/develop/lib/pkgconfig:$SR/boot/system/data/pkgconfig
 export PKG_CONFIG_PATH=

@@ -5,7 +5,7 @@
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
 export PATH=$DEPOT_TOOLS:$PATH
-CR=${CR:-$CHROMIUM158/src}
+CR=${CR:-$CHROMIUM_SRC}
 # WHOLE=1: no root switches (whole-tree load, deferred row "Whole-tree GN load"); OUT=name of the out dir.
 if [ "${WHOLE:-0}" = 1 ]; then export ROOT_TARGET= ROOT_PATTERN=; else export ROOT_TARGET=//tools/haiku_stage6 ROOT_PATTERN=//tools/haiku_stage6:*; fi  # :* also writes haiku_stage6_tests (6.2a)
 OUTNAME=${OUT:-haiku-chrome}

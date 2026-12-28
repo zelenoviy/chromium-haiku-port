@@ -8,7 +8,7 @@
 # Rerunnable: rewrites args.gn and runs gn gen.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
-CR=${CR:-$CHROMIUM158/src}
+CR=${CR:-$CHROMIUM_SRC}
 OUTNAME=${1:-haiku}; shift || true
 HAIKU_SYSROOT=${HAIKU_SYSROOT:-$SYSROOT_BASE/current}
 COMPONENT=${COMPONENT:-0}

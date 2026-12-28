@@ -1,10 +1,10 @@
 #!/bin/bash
-# export-patches.sh : export the series (branch haiku-port-159 of $CHROMIUM158/src and its submodules) to
+# export-patches.sh : export the series (branch haiku-port-159 of $CHROMIUM_SRC and its submodules) to
 # $HAIKU_PORT/patches/<module>/ and check patch-id parity. The 154 series is frozen in patches-154/. Rerunnable.
 # Uses the branch refs, not HEAD: the src tree may be checked out on another branch (e.g. haiku-port-159-native).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
-NEW=$CHROMIUM158/src; P=$HAIKU_PORT/patches
+NEW=$CHROMIUM_SRC; P=$HAIKU_PORT/patches
 declare -A MOD=([v8]=v8 [third_party/angle]=angle [third_party/dawn]=dawn [third_party/farmhash/src]=farmhash
   [third_party/ffmpeg]=ffmpeg [third_party/libc++/src]=libc++ [third_party/libc++abi/src]=libc++abi
   [third_party/pdfium]=pdfium [third_party/libjpeg_turbo]=libjpeg_turbo [third_party/perfetto]=perfetto [third_party/pthreadpool/src]=pthreadpool

@@ -3,5 +3,5 @@
 # Never use plain ninja on out/haiku-chrome: it wipes Siso's build log and forces a full rebuild.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
-cd "${CR:-$CHROMIUM158/src}"
+cd "${CR:-$CHROMIUM_SRC}"
 exec ./third_party/siso/cipd/siso ninja -C out/haiku-chrome --offline -k 0 "${@:-chrome}"

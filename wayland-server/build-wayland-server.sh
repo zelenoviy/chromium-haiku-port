@@ -11,7 +11,7 @@
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
 P=$HAIKU_PORT; H=$P/wayland-server; W=$WAYLAND_BUILD; O=$P/out/wayland-server
-CR=${CR:-$CHROMIUM158/src}; SR=${SR:-$SYSROOT_BASE/current}
+CR=${CR:-$CHROMIUM_SRC}; SR=${SR:-$HAIKU_SYSROOT}
 CLANG=$CR/third_party/llvm-build/Release+Asserts/bin/clang
 PIN=$(awk '$1!~/^#/ && NF {print $1; exit}' "$H/UPSTREAM-PIN")
 WLPIN=$(awk '$1!~/^#/ && NF {print $1; exit}' "$H/LIBWAYLAND-PIN")

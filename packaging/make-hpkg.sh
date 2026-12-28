@@ -4,7 +4,7 @@
 #         packaging/make-hpkg.sh rc1     ->  out/packaging/chromium-159.0.8154.115~rc1-1-x86_64.hpkg
 # Builds the release package of the port from the current build outputs; nothing is rebuilt and no guest is needed:
 #   Chromium (Ninja output chrome, stripped and renamed), *.pak, icudtl.dat, snapshot_blob.bin,
-#                                                           v8_context_snapshot.bin, locales  <- $CHROMIUM158/src/out/haiku-chrome
+#                                                           v8_context_snapshot.bin, locales  <- $CHROMIUM_SRC/out/haiku-chrome
 #   lib/libchromium_haiku_native.so, chromium-notification-click <- out/native-shim (native-shim/build-shim.sh); the
 #                                                           library is dlopened from lib/ (patch 0112), the helper
 #                                                           stays next to Chromium
@@ -15,7 +15,7 @@
 # with @VERSION@ = <chromium version> or <chromium version>~<suffix>. Layout as RChromium (prior art: renku rchromium make-hpkg.sh):
 # apps/Chromium/, bin/chromium symlink, Deskbar menu entry. Stops if the Wayland server or the native shim is older than
 # its sources (rebuild them first). The .hpkg is a build product and is never committed. Rerunnable.
-# Env: CR (Chromium src, default $CHROMIUM158/src), HAIKU_TOOLS (host tools of the Haiku build tree),
+# Env: CR (Chromium src, default $CHROMIUM_SRC), HAIKU_TOOLS (host tools of the Haiku build tree),
 #      LOCALES (default "en-US ru"), OUT (default $HAIKU_PORT/out/packaging).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
@@ -31,7 +31,7 @@ fi
 if [[ -n $SUFFIX && ! $SUFFIX =~ ^[A-Za-z0-9_]+$ ]] || [[ ! $REV =~ ^[0-9]+$ ]]; then
   echo "usage: $0 [suffix, e.g. rc1] [revision, default 1]" >&2; exit 2; fi
 P=$(cd "$(dirname "$0")/.." && pwd)
-CR=${CR:-$CHROMIUM158/src}; B=$CR/out/haiku-chrome
+CR=${CR:-$CHROMIUM_SRC}; B=$CR/out/haiku-chrome
 NS=$P/out/native-shim; WS=$P/out/wayland-server
 OUT=${OUT:-$P/out/packaging}; LOCALES=${LOCALES:-en-US ru}
 if [ -z "${HAIKU_TOOLS:-}" ] && [ -n "$HAIKU_SOURCE" ]; then

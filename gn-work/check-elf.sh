@@ -3,7 +3,7 @@
 # runtime_loader has no static-TLS (TPOFF) relocations and executables are ET_DYN (PLAN 2.3, v8-platform-haiku.md).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
-B=$CHROMIUM158/src/third_party/llvm-build/Release+Asserts/bin
+B=$CHROMIUM_SRC/third_party/llvm-build/Release+Asserts/bin
 RE=${READELF:-$B/llvm-readelf}
 rc=0
 for f in "$@"; do

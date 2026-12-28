@@ -9,11 +9,9 @@
 # in the guest). Rerunnable.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
-H=$(cd "$(dirname "$0")" && pwd); P=$HAIKU_PORT; CR=${CR:-$CHROMIUM158/src}
+H=$(cd "$(dirname "$0")" && pwd); P=$HAIKU_PORT; CR=${CR:-$CHROMIUM_SRC}
 O=$P/out/native-shim; mkdir -p "$O"
-# hclang++ reads CR as the directory that contains clang++. build.sh exports CR
-# as the Chromium source root (gen-chrome.sh needs that). Pass the llvm bin
-# only for the compiler invocation; -I still uses the source root.
+# hclang++ accepts either the Chromium source root or its clang bin directory in CR.
 SRC="$CR"
 CLANG_BIN="$SRC/third_party/llvm-build/Release+Asserts/bin"
 RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN:$ORIGIN/lib:/boot/system/lib')

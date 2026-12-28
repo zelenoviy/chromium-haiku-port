@@ -1,6 +1,15 @@
 #!/bin/bash
+# Chromium's clang as a Haiku cross-compiler. Usage: hclang file.c ... / hclang++ file.cpp ...
+# CR: Chromium source tree or its clang bin directory (default $CHROMIUM_SRC).
+# SR: Haiku sysroot (default $HAIKU_SYSROOT).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
-CR=${CR:-$CHROMIUM158/src/third_party/llvm-build/Release+Asserts/bin}
-SR=${SR:-$SYSROOT_BASE/current}
-GCC=$SR/$(cat $SR/GCC_DIR)
-exec $CR/clang++ --target=x86_64-unknown-haiku --sysroot=$SR -fuse-ld=lld -B$GCC -L$GCC "$@"
+set -euo pipefail
+CR=${CR:-$CHROMIUM_SRC}
+if [ -x "$CR/third_party/llvm-build/Release+Asserts/bin/clang++" ]; then
+  CR=$CR/third_party/llvm-build/Release+Asserts/bin
+fi
+SR=${SR:-$HAIKU_SYSROOT}
+[ -x "$CR/clang++" ] || { echo "hclang: compiler $CR/clang++ not found; run scripts/01-fetch-chromium.sh or set CHROMIUM_SRC" >&2; exit 1; }
+[ -f "$SR/GCC_DIR" ] || { echo "hclang: sysroot $SR is missing; run scripts/03-build-sysroot.sh or set HAIKU_SYSROOT" >&2; exit 1; }
+GCC=$SR/$(cat "$SR/GCC_DIR")
+exec "$CR/clang++" --target=x86_64-unknown-haiku --sysroot="$SR" -fuse-ld=lld "-B$GCC" "-L$GCC" "$@"
