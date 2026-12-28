@@ -1,0 +1,54 @@
+From e5a7e4cd4b93b5f22061f947de971a5d002fcdb4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 21:18:25 +0700
+Subject: [PATCH 06/11] kernel/user_mutex: Don't mark a semaphore uncontended
+ while it has waiters.
+
+Since df4b5b5804, a thread whose wait on a mutex_sem failed (timed out
+or was interrupted) unconditionally reset the semaphore from -1
+(contended) to 0. If other threads were still waiting, the next
+sem_post() then only incremented the value in userland and never
+entered the kernel, so the remaining waiters were never woken up,
+even though the semaphore's count was positive.
+
+The reset was also done holding only the read lock, so a thread
+concurrently entering user_mutex_sem_acquire_locked() could see -1,
+have it reset to 0 under its feet, and then go to sleep with
+nobody left to wake it.
+
+Instead, take the entry's lock for writing and only mark the semaphore
+uncontended if no other thread is waiting on it, as
+user_mutex_lock_locked() already does for mutexes. Taking the write
+lock still serializes against a concurrent release(), which was the
+purpose of re-acquiring the lock in the first place.
+---
+ src/system/kernel/locks/user_mutex.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/system/kernel/locks/user_mutex.cpp b/src/system/kernel/locks/user_mutex.cpp
+index d51474eeedd..8eb9ee6fe31 100644
+--- a/src/system/kernel/locks/user_mutex.cpp
++++ b/src/system/kernel/locks/user_mutex.cpp
+@@ -427,11 +427,15 @@ user_mutex_sem_acquire_locked(UserMutexEntry* entry, int32* sem,
+ 
+ 	status_t status = user_mutex_wait_locked(entry, flags, timeout, locker);
+ 	if (status != B_OK) {
+-		// Re-acquire the lock to prevent races with release().
+-		locker.Lock();
++		// Acquire the lock for writing to prevent races with release(),
++		// and to keep other threads from starting to wait meanwhile.
++		WriteLocker writeLocker(entry->lock);
+ 
+-		// (Potentially) mark the semaphore uncontended.
+-		user_atomic_test_and_set(sem, 0, -1, isWired);
++		// Mark the semaphore uncontended, but only if there are no other
++		// waiters: otherwise, the next release() would not enter the kernel
++		// and they would never be woken up.
++		if (entry->condition.EntriesCount() == 0)
++			user_atomic_test_and_set(sem, 0, -1, isWired);
+ 	}
+ 	return status;
+ }
+-- 
+2.98.0
+

@@ -1,0 +1,108 @@
+From 375d14d5abf17fa40be13dc363bb28538beaae64 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sat, 26 Dec 2026 02:34:08 +0700
+Subject: [PATCH] xdg_toplevel: apply pending geometry before SetSizeLimits so
+ SSD windows do not collapse to min_size
+
+---
+ HaikuXdgSurface.cpp | 81 +++++++++++++++++++++++++--------------------
+ 1 file changed, 46 insertions(+), 35 deletions(-)
+
+diff --git a/HaikuXdgSurface.cpp b/HaikuXdgSurface.cpp
+index 0c9e6d3..8cb2f36 100644
+--- a/HaikuXdgSurface.cpp
++++ b/HaikuXdgSurface.cpp
+@@ -33,44 +33,55 @@ XdgSurfaceHook::XdgSurfaceHook(HaikuXdgSurface *xdgSurface):
+ void XdgSurfaceHook::HandleCommit()
+ {
+ 	// TODO: move to HaikuXdgToplevel/HaikuXdgPopup
+-	if (fXdgSurface->HasServerDecoration()) {
+-		// toplevel: window size limits
+-		if (fXdgSurface->fToplevel != NULL && fXdgSurface->fToplevel->fSizeLimitsDirty) {
+-			fXdgSurface->Window()->SetSizeLimits(
+-				fXdgSurface->fToplevel->fMinWidth  == 0 ? 0     : fXdgSurface->fToplevel->fMinWidth  - 1,
+-				fXdgSurface->fToplevel->fMaxWidth  == 0 ? 32768 : fXdgSurface->fToplevel->fMaxWidth  - 1,
+-				fXdgSurface->fToplevel->fMinHeight == 0 ? 0     : fXdgSurface->fToplevel->fMinHeight - 1,
+-				fXdgSurface->fToplevel->fMaxHeight == 0 ? 32768 : fXdgSurface->fToplevel->fMaxHeight - 1
+-			);
+-			if (
+-				fXdgSurface->fToplevel->fMinWidth != 0 && fXdgSurface->fToplevel->fMinWidth == fXdgSurface->fToplevel->fMaxWidth &&
+-				fXdgSurface->fToplevel->fMinHeight != 0 && fXdgSurface->fToplevel->fMinHeight == fXdgSurface->fToplevel->fMaxHeight
+-			) {
+-				fXdgSurface->Window()->SetFlags(fXdgSurface->Window()->Flags() | B_NOT_RESIZABLE);
+-			} else {
+-				fXdgSurface->Window()->SetFlags(fXdgSurface->Window()->Flags() & ~B_NOT_RESIZABLE);
+-			}
+-			fXdgSurface->fToplevel->fSizeLimitsDirty = false;
+-		}
+-
+-		if ((int32_t)fXdgSurface->fToplevel->fResizeSerial - (int32_t)(int32_t)fXdgSurface->fAckSerial > 0) {
+-		} else if (!fXdgSurface->fGeometry.Equals(fXdgSurface->fPendingGeometry)) {
+-			BSize oldSize(fXdgSurface->fToplevel->fWidth - 1, fXdgSurface->fToplevel->fHeight - 1);
+-			BSize newSize = oldSize;
+-
+-			if (fXdgSurface->Surface()->View() != NULL)
+-				AppKitPtrs::LockedPtr(fXdgSurface->Surface()->View())->MoveTo(-fXdgSurface->fPendingGeometry.x, -fXdgSurface->fPendingGeometry.y);
+-			if (fXdgSurface->fToplevel != NULL)
++	bool hasPendingServerDecoration =
++		fXdgSurface->fPendingGeometry.valid &&
++		fXdgSurface->Surface()->Decoration() != NULL &&
++		fXdgSurface->Surface()->Decoration()->ServerSide();
++	if (fXdgSurface->HasServerDecoration() || hasPendingServerDecoration) {
++		// Apply pending geometry / ResizeTo BEFORE SetSizeLimits: a newly created
++		// WaylandWindow starts with BRect() (0x0), so calling SetSizeLimits first
++		// clamps the window to min_size (e.g. 500x87) and triggers FrameResized,
++		// configuring the client down to min_size on every launch.
++		if (fXdgSurface->fToplevel != NULL) {
++			if ((int32_t)fXdgSurface->fToplevel->fResizeSerial - (int32_t)fXdgSurface->fAckSerial > 0) {
++			} else if (fXdgSurface->fPendingGeometry.valid &&
++			           (!fXdgSurface->fGeometry.Equals(fXdgSurface->fPendingGeometry) ||
++			            fXdgSurface->fToplevel->fWidth != fXdgSurface->fPendingGeometry.width ||
++			            fXdgSurface->fToplevel->fHeight != fXdgSurface->fPendingGeometry.height)) {
++				BSize oldSize(fXdgSurface->fToplevel->fWidth - 1, fXdgSurface->fToplevel->fHeight - 1);
++				BSize newSize(fXdgSurface->fPendingGeometry.width - 1, fXdgSurface->fPendingGeometry.height - 1);
++
++				if (fXdgSurface->Surface()->View() != NULL)
++					AppKitPtrs::LockedPtr(fXdgSurface->Surface()->View())->MoveTo(-fXdgSurface->fPendingGeometry.x, -fXdgSurface->fPendingGeometry.y);
+ 				fXdgSurface->fToplevel->SetHitViewOrigin(-fXdgSurface->fPendingGeometry.x, -fXdgSurface->fPendingGeometry.y);
+-			newSize.width = fXdgSurface->fPendingGeometry.width - 1;
+-			newSize.height = fXdgSurface->fPendingGeometry.height - 1;
+ 
+-			if (oldSize != newSize) {
+-				fXdgSurface->fToplevel->fSizeChanged = true;
+-				fXdgSurface->fToplevel->fWidth = (int32_t)newSize.width + 1;
+-				fXdgSurface->fToplevel->fHeight = (int32_t)newSize.height + 1;
++				if (oldSize != newSize && newSize.width >= 0 && newSize.height >= 0) {
++					if (fXdgSurface->fSurfaceInitalized)
++						fXdgSurface->fToplevel->fSizeChanged = true;
++					fXdgSurface->fToplevel->fWidth = (int32_t)newSize.width + 1;
++					fXdgSurface->fToplevel->fHeight = (int32_t)newSize.height + 1;
+ 
+-				fXdgSurface->Window()->ResizeTo(newSize.width, newSize.height);
++					fXdgSurface->Window()->ResizeTo(newSize.width, newSize.height);
++				}
++			}
++
++			// toplevel: window size limits
++			if (fXdgSurface->fToplevel->fSizeLimitsDirty) {
++				fXdgSurface->Window()->SetSizeLimits(
++					fXdgSurface->fToplevel->fMinWidth  == 0 ? 0     : fXdgSurface->fToplevel->fMinWidth  - 1,
++					fXdgSurface->fToplevel->fMaxWidth  == 0 ? 32768 : fXdgSurface->fToplevel->fMaxWidth  - 1,
++					fXdgSurface->fToplevel->fMinHeight == 0 ? 0     : fXdgSurface->fToplevel->fMinHeight - 1,
++					fXdgSurface->fToplevel->fMaxHeight == 0 ? 32768 : fXdgSurface->fToplevel->fMaxHeight - 1
++				);
++				if (
++					fXdgSurface->fToplevel->fMinWidth != 0 && fXdgSurface->fToplevel->fMinWidth == fXdgSurface->fToplevel->fMaxWidth &&
++					fXdgSurface->fToplevel->fMinHeight != 0 && fXdgSurface->fToplevel->fMinHeight == fXdgSurface->fToplevel->fMaxHeight
++				) {
++					fXdgSurface->Window()->SetFlags(fXdgSurface->Window()->Flags() | B_NOT_RESIZABLE);
++				} else {
++					fXdgSurface->Window()->SetFlags(fXdgSurface->Window()->Flags() & ~B_NOT_RESIZABLE);
++				}
++				fXdgSurface->fToplevel->fSizeLimitsDirty = false;
+ 			}
+ 		}
+ 	} else {
+-- 
+2.53.0
+

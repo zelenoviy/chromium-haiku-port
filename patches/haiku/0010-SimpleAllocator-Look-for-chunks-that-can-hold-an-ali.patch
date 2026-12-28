@@ -1,0 +1,46 @@
+From 47a84fcdbd0ad3d335c527e9fc98159f0e20acda Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 00:29:09 +0700
+Subject: [PATCH 10/11] SimpleAllocator: Look for chunks that can hold an aligned
+ allocation.
+
+Allocate(size, alignment) searched the free tree for size + alignment
+bytes, but when the chunk's payload is less than sizeof(FreeChunk)
+away from the next aligned address it needs up to alignment +
+sizeof(FreeChunk) bytes in front of the allocation, so a chunk of
+between size + alignment and size + alignment + offset bytes was
+picked and the allocation failed. The runtime_loader's memalign()
+then grew the heap and retried, but FindClosest() returned the same
+too small chunk again, so memalign() returned NULL although the heap
+had room.
+
+Since aligned TLS blocks (hrev60471, "Take TLS block alignment into
+account when allocating"), TLS blocks of programs whose PT_TLS alignment
+is above the heap's 16 bytes go through this path, so the runtime_loader
+could fail to allocate a thread's TLS block although it had free space.
+
+Search for size + alignment + sizeof(FreeChunk) instead, and grow the
+runtime_loader heap by enough for the worst case.
+---
+ src/system/runtime_loader/heap.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/system/runtime_loader/heap.cpp b/src/system/runtime_loader/heap.cpp
+index a3e80be00d8..3187d84390e 100644
+--- a/src/system/runtime_loader/heap.cpp
++++ b/src/system/runtime_loader/heap.cpp
+@@ -125,8 +125,9 @@ memalign(size_t alignment, size_t size)
+ 
+ 	void* allocated = sAllocator.Allocate(size, alignment);
+ 	if (allocated == NULL) {
+-		// try to enlarge heap
+-		if (grow_heap(size + alignment) != B_OK)
++		// try to enlarge heap; an aligned allocation may need up to
++		// alignment + sizeof(free chunk) bytes in front of it.
++		if (grow_heap(size + (alignment != 0 ? 2 * alignment + 64 : 0)) != B_OK)
+ 			return NULL;
+ 
+ 		allocated = sAllocator.Allocate(size, alignment);
+-- 
+2.98.0
+

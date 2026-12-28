@@ -1,0 +1,64 @@
+From b00bd79c0ca5e74aa6eac20951dc762601ae5ae5 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 22:09:35 +0700
+Subject: [PATCH] WaylandWindow: do not use fToplevel after the toplevel is
+ destroyed
+
+~HaikuXdgToplevel clears the window's fToplevel on the wayland thread
+while holding the wayland looper lock, then posts B_QUIT_REQUESTED.
+app_server can still deliver WindowActivated(false), and FrameResized,
+on the window thread before that quit. Both hooks take WaylandEnv,
+which acquires the same lock, so a NULL check after WaylandEnv cannot
+race the store: the pointer is NULL or the object is still alive.
+A check outside the lock would not be.
+
+WaylandView clears fSurface in Detach while the window lock is held and
+waits out an active WaylandEnv before that store, so view hooks cannot
+observe a NULL surface. WaylandPopupWindow::QuitRequested already
+checks fPopup after WaylandEnv. QuitRequested on WaylandWindow already
+returned when fToplevel was NULL.
+
+Based on: nothing (own code on x512's server).
+Informed by: nothing. The window thread faulted in WindowActivated on a
+NULL fToplevel after the toplevel destructor.
+---
+ HaikuXdgToplevel.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index ad90bd0..bada459 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -192,11 +192,16 @@ bool WaylandWindow::QuitRequested()
+ void WaylandWindow::WindowActivated(bool isActive)
+ {
+ 	WaylandEnv vlEnv(this);
+-	if (isActive)
++	// ~HaikuXdgToplevel stores NULL while it holds this looper lock, then app_server
++	// can still deliver WindowActivated(false) before the posted B_QUIT_REQUESTED.
++	// This read is after WaylandEnv, so it cannot pass the store: the pointer is
++	// NULL, or the toplevel is still alive.
++	if (fToplevel == NULL)
++		return;
++	if (isActive) {
+ 		NoteRaised();
+-	if (isActive && fToplevel != NULL)
+ 		fToplevel->SetHitMinimized(false);
+-	if (!isActive && fToplevel != NULL)
++	} else
+ 		HaikuXdgPopup::DismissGrabs(fToplevel->XdgSurface());
+ 	if (isActive != fToplevel->fState.activated) {
+ 		fToplevel->fState.activated = !fToplevel->fState.activated;
+@@ -217,6 +222,9 @@ void WaylandWindow::FrameResized(float newWidth, float newHeight)
+ {
+ 	PublishHit();
+ 	WaylandEnv vlEnv(this);
++	// Same lifetime as WindowActivated: the NULL store happens under this lock.
++	if (fToplevel == NULL)
++		return;
+ 
+ 	if (fToplevel->fSizeChanged) {
+ 		fToplevel->fSizeChanged = false;
+-- 
+2.53.0
+

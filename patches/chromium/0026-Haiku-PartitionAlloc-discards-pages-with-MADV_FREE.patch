@@ -1,0 +1,45 @@
+From 240a50301c8a773420c58b653e3a7719ee00d8e5 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:14:34 +0700
+Subject: [PATCH 026/129] Haiku: PartitionAlloc discards pages with MADV_FREE
+
+Haiku's MADV_DONTNEED is a no-op (vm.cpp TODO), so DiscardSystemPages() never
+returned memory. Only MADV_FREE frees the pages there.
+
+(cherry picked from commit 1eade3db01c08ea764ea34c86fb020dfd636a5ec)
+---
+ .../partition_allocator/src/partition_alloc/page_allocator.h  | 2 +-
+ .../src/partition_alloc/page_allocator_internals_posix.h      | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h b/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h
+index 6a98a5b9461..9a1bd4b76f3 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h
+@@ -280,7 +280,7 @@ bool DecommitAndZeroSystemPages(void* address,
+ constexpr PA_COMPONENT_EXPORT(
+     PARTITION_ALLOC) bool DecommittedMemoryIsAlwaysZeroed() {
+ #if PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_HAIKU)
+-  // Haiku: madvise(MADV_DONTNEED) is only a hint and keeps the page contents.
++  // Haiku: discarding uses MADV_FREE, which doesn't promise zeroed pages.
+   return false;
+ #else
+   return true;
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+index 5b7db31ceec..91c010d3397 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+@@ -328,6 +328,10 @@ void DiscardSystemPagesInternal(uintptr_t address, size_t length) {
+     ret = madvise(ptr, length, MADV_DONTNEED);
+   }
+   PA_PCHECK(ret == 0);
++#elif PA_BUILDFLAG(IS_HAIKU)
++  // Haiku's MADV_DONTNEED is a no-op (kernel vm.cpp: "TODO: Implement!"); only
++  // MADV_FREE gives the pages back.
++  PA_PCHECK(0 == madvise(ptr, length, MADV_FREE));
+ #else   // PA_BUILDFLAG(IS_APPLE)
+   // We have experimented with other flags, but with suboptimal results.
+   //
+-- 
+2.53.0
+

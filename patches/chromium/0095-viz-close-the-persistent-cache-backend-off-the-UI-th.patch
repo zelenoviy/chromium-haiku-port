@@ -1,0 +1,46 @@
+From dc8a15695abfdccb209664e2ba8f14c5def78d77 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 06:00:44 +0700
+Subject: [PATCH 095/129] viz: close the persistent-cache backend off the UI
+ thread when GpuHostImpl is gone
+
+PendingBackend owns base::Files; destroying it on the UI thread aborted with AssertBlockingAllowed when the GPU host died during startup (seen on Haiku with the GPU process restarting). Post it to the thread pool.
+---
+ components/viz/host/gpu_host_impl.cc | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/components/viz/host/gpu_host_impl.cc b/components/viz/host/gpu_host_impl.cc
+index a1b940567f1..138c715a2b5 100644
+--- a/components/viz/host/gpu_host_impl.cc
++++ b/components/viz/host/gpu_host_impl.cc
+@@ -14,6 +14,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/system/sys_info.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
+ #include "base/threading/thread_checker.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/values.h"
+@@ -499,6 +500,19 @@ void GpuHostImpl::InitPersistentCache() {
+                  std::optional<persistent_cache::PendingBackend>
+                      pending_backend) {
+                 if (!gpu_host || !pending_backend) {
++                  // The GpuHostImpl is gone (GPU process failed to start and
++                  // the host was torn down): closing the files here would run
++                  // base::File::Close() on the UI thread, where blocking is
++                  // disallowed and the browser aborts. Close them on a
++                  // blocking-capable thread instead.
++                  if (pending_backend) {
++                    base::ThreadPool::PostTask(
++                        FROM_HERE,
++                        {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++                        base::BindOnce(
++                            [](persistent_cache::PendingBackend) {},
++                            std::move(*pending_backend)));
++                  }
+                   return;
+                 }
+ 
+-- 
+2.53.0
+

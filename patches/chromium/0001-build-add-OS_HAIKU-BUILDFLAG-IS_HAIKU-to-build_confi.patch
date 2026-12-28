@@ -1,0 +1,68 @@
+From a05434efd3b4c12251d395e436386718e7d30d5b Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:36:44 +0700
+Subject: [PATCH 001/129] build: add OS_HAIKU / BUILDFLAG(IS_HAIKU) to
+ build_config.h
+
+Haiku is detected via __HAIKU__ and is part of the OS_POSIX family.
+
+(cherry picked from commit 4e2c589ae4895b7b919e1000d9c0126379796aea)
+---
+ build/build_config.h | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/build/build_config.h b/build/build_config.h
+index 0e3bcb45583..1d995bb74d0 100644
+--- a/build/build_config.h
++++ b/build/build_config.h
+@@ -16,13 +16,13 @@
+ //
+ //  Operating System:
+ //    IS_AIX / IS_ANDROID / IS_ASMJS / IS_CHROMEOS / IS_FREEBSD / IS_FUCHSIA /
+-//    IS_IOS / IS_IOS_MACCATALYST / IS_IOS_TVOS / IS_LINUX / IS_MAC /
++//    IS_HAIKU / IS_IOS / IS_IOS_MACCATALYST / IS_IOS_TVOS / IS_LINUX / IS_MAC /
+ //    IS_NETBSD / IS_OPENBSD / IS_QNX / IS_SOLARIS / IS_WATCHOS / IS_WIN
+ //  Operating System family:
+ //    IS_APPLE: IOS or MAC or IOS_MACCATALYST or IOS_TVOS or WATCHOS
+ //    IS_BSD: FREEBSD or NETBSD or OPENBSD
+-//    IS_POSIX: AIX or ANDROID or ASMJS or CHROMEOS or FREEBSD or IOS or LINUX
+-//              or MAC or NETBSD or OPENBSD or QNX or SOLARIS
++//    IS_POSIX: AIX or ANDROID or ASMJS or CHROMEOS or FREEBSD or HAIKU or IOS
++//              or LINUX or MAC or NETBSD or OPENBSD or QNX or SOLARIS
+ 
+ // This file also adds defines specific to the platform, architecture etc.
+ //
+@@ -120,6 +120,8 @@
+ #define OS_ASMJS 1
+ #elif defined(__MVS__)
+ #define OS_ZOS 1
++#elif defined(__HAIKU__)
++#define OS_HAIKU 1
+ #else
+ #error Please add support for your platform in build/build_config.h
+ #endif
+@@ -142,7 +144,7 @@
+     defined(OS_FREEBSD) || defined(OS_IOS) || defined(OS_LINUX) ||   \
+     defined(OS_CHROMEOS) || defined(OS_MAC) || defined(OS_NETBSD) || \
+     defined(OS_OPENBSD) || defined(OS_QNX) || defined(OS_SOLARIS) || \
+-    defined(OS_ZOS)
++    defined(OS_ZOS) || defined(OS_HAIKU)
+ #define OS_POSIX 1
+ #endif
+ 
+@@ -195,6 +197,12 @@
+ #define BUILDFLAG_INTERNAL_IS_FUCHSIA() (0)
+ #endif
+ 
++#if defined(OS_HAIKU)
++#define BUILDFLAG_INTERNAL_IS_HAIKU() (1)
++#else
++#define BUILDFLAG_INTERNAL_IS_HAIKU() (0)
++#endif
++
+ #if defined(OS_IOS)
+ #define BUILDFLAG_INTERNAL_IS_IOS() (1)
+ #else
+-- 
+2.53.0
+

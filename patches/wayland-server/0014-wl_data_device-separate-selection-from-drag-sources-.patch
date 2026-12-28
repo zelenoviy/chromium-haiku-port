@@ -1,0 +1,480 @@
+From 62e467a967b1d5246b0de09a53f2171c2f7a233f Mon Sep 17 00:00:00 2001
+From: Gerasim Troeglazov <3dEyes@gmail.com>
+Date: Sun, 9 Aug 2026 10:03:51 +0000
+Subject: [PATCH 14/16] wl_data_device: separate selection from drag sources,
+ fix initial sync and image copy
+
+Upstream: https://github.com/X547/wayland-server/pull/48
+  commit 340dd07980b9817af91816d16301b6feafa7e43c
+  "Fix clipboard initial sync, offer separation, and image data handling"
+  by Gerasim Troeglazov <3dEyes@gmail.com>, 2026-08-09.
+Merged for haiku-port (2026-12-17) with our 0002, 0008/0009
+and 0012; the parts below are Gerasim's unless marked as ours.
+
+From #48: split fDataSource into fDragSource and fSelectionSource, so a copy
+no longer looks like a running drag and a drag no longer replaces the
+clipboard owner; ignore the B_CLIPBOARD_CHANGED echo of our own set_selection;
+set_selection(NULL) clears the Haiku clipboard; send wl_data_offer.action and
+source_actions only for drag offers (clipboard offers made GTK crash); skip
+internal META:/be:/wayland: fields, accept B_RAW_TYPE and any type on lookup;
+convert a BBitmap clip (image/x-vnd.Be-bitmap, _data/_frame) to image/png.
+
+Kept from ours: the offer of the existing clipboard at device creation (0002,
+with its empty-clipboard guard instead of #48's synthetic change message),
+toplevel-drag cleanup (0008/0009, now on the drag source) and the Tracker
+file clipboard as text/uri-list (0012, untouched).
+---
+ HaikuDataDeviceManager.cpp | 163 ++++++++++++++++++++++---------------
+ HaikuDataDeviceManager.h   |  11 ++-
+ HaikuSeat.cpp              |  10 +--
+ 3 files changed, 110 insertions(+), 74 deletions(-)
+
+diff --git a/HaikuDataDeviceManager.cpp b/HaikuDataDeviceManager.cpp
+index bf7413e..8798045 100644
+--- a/HaikuDataDeviceManager.cpp
++++ b/HaikuDataDeviceManager.cpp
+@@ -415,8 +415,12 @@ HaikuDataSource::~HaikuDataSource()
+ 		fToplevelDrag->SourceGone();
+ 		fToplevelDrag = NULL;
+ 	}
+-	if (fDataDevice != NULL && fDataDevice->fDataSource == this)
+-		fDataDevice->fDataSource = NULL;
++	if (fDataDevice != NULL) {
++		if (fDataDevice->fDragSource == this)
++			fDataDevice->fDragSource = NULL;
++		if (fDataDevice->fSelectionSource == this)
++			fDataDevice->fSelectionSource = NULL;
++	}
+ }
+ 
+ status_t HaikuDataSource::ReadData(std::vector<uint8> &data, const char *mimeType)
+@@ -510,7 +514,7 @@ void HaikuDataSource::HandleSetActions(uint32_t dndActions)
+ 
+ //#pragma mark - HaikuDataOffer
+ 
+-HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessage &data)
++HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessage &data, bool isDnd)
+ {
+ 	if (dataDevice == NULL)
+ 		return NULL;
+@@ -555,11 +559,17 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 		}
+ 	} else {
+ 		for (int32 i = 0; data.GetInfo(B_ANY_TYPE, i, &name, &type, &count) == B_OK; i++) {
+-			if (type == B_MIME_TYPE || type == B_STRING_TYPE) {
++			if (type == B_MIME_TYPE || type == B_STRING_TYPE || type == B_RAW_TYPE) {
++				if (strncmp(name, "META:", 5) == 0 || strncmp(name, "be:", 3) == 0 ||
++					strncmp(name, "wayland:", 8) == 0 || strcmp(name, "_data") == 0 ||
++					strcmp(name, "_frame") == 0) {
++					continue;
++				}
++
+ 				data.FindData(name, type, 0, &val, &size);
+ 				dataOffer->SendOffer(name);
+ 
+-				if (strcmp(name, "text/plain") == 0 && !data.HasData("text/plain;charset=utf-8", B_MIME_TYPE)) {
++				if (strcmp(name, "text/plain") == 0 && !data.HasData("text/plain;charset=utf-8", B_ANY_TYPE)) {
+ 					dataOffer->SendOffer("text/plain;charset=utf-8");
+ 				}
+ 			}
+@@ -604,27 +614,27 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 			if (metaTitle.IsEmpty())
+ 				metaTitle = metaUrl;
+ 
+-			if (!dataOffer->fData.HasData("text/plain", B_MIME_TYPE)) {
++			if (!dataOffer->fData.HasData("text/plain", B_ANY_TYPE)) {
+ 				dataOffer->fData.AddData("text/plain", B_MIME_TYPE, metaUrl.String(), metaUrl.Length());
+ 				dataOffer->SendOffer("text/plain");
+ 			}
+-			if (!dataOffer->fData.HasData("text/plain;charset=utf-8", B_MIME_TYPE)) {
++			if (!dataOffer->fData.HasData("text/plain;charset=utf-8", B_ANY_TYPE)) {
+ 				dataOffer->fData.AddData("text/plain;charset=utf-8", B_MIME_TYPE, metaUrl.String(), metaUrl.Length());
+ 				dataOffer->SendOffer("text/plain;charset=utf-8");
+ 			}
+-			if (!dataOffer->fData.HasData("text/uri-list", B_MIME_TYPE)) {
++			if (!dataOffer->fData.HasData("text/uri-list", B_ANY_TYPE)) {
+ 				BString uriList = metaUrl;
+ 				uriList << "\r\n";
+ 				dataOffer->fData.AddData("text/uri-list", B_MIME_TYPE, uriList.String(), uriList.Length());
+ 				dataOffer->SendOffer("text/uri-list");
+ 			}
+-			if (!dataOffer->fData.HasData("_NETSCAPE_URL", B_MIME_TYPE)) {
++			if (!dataOffer->fData.HasData("_NETSCAPE_URL", B_ANY_TYPE)) {
+ 				BString netscapeUrl = metaUrl;
+ 				netscapeUrl << "\n" << metaTitle;
+ 				dataOffer->fData.AddData("_NETSCAPE_URL", B_MIME_TYPE, netscapeUrl.String(), netscapeUrl.Length());
+ 				dataOffer->SendOffer("_NETSCAPE_URL");
+ 			}
+-			if (!dataOffer->fData.HasData("text/x-moz-url", B_MIME_TYPE)) {
++			if (!dataOffer->fData.HasData("text/x-moz-url", B_ANY_TYPE)) {
+ 				AddUTF16LEData(dataOffer->fData, "text/x-moz-url", metaUrl, metaTitle);
+ 				dataOffer->SendOffer("text/x-moz-url");
+ 			}
+@@ -643,27 +653,27 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 						BString url = attrBuf;
+ 						BString title = ref.name;
+ 
+-						if (!dataOffer->fData.HasData("text/plain", B_MIME_TYPE)) {
++						if (!dataOffer->fData.HasData("text/plain", B_ANY_TYPE)) {
+ 							dataOffer->fData.AddData("text/plain", B_MIME_TYPE, url.String(), url.Length());
+ 							dataOffer->SendOffer("text/plain");
+ 						}
+-						if (!dataOffer->fData.HasData("text/plain;charset=utf-8", B_MIME_TYPE)) {
++						if (!dataOffer->fData.HasData("text/plain;charset=utf-8", B_ANY_TYPE)) {
+ 							dataOffer->fData.AddData("text/plain;charset=utf-8", B_MIME_TYPE, url.String(), url.Length());
+ 							dataOffer->SendOffer("text/plain;charset=utf-8");
+ 						}
+-						if (!dataOffer->fData.HasData("text/uri-list", B_MIME_TYPE)) {
++						if (!dataOffer->fData.HasData("text/uri-list", B_ANY_TYPE)) {
+ 							BString uriList = url;
+ 							uriList << "\r\n";
+ 							dataOffer->fData.AddData("text/uri-list", B_MIME_TYPE, uriList.String(), uriList.Length());
+ 							dataOffer->SendOffer("text/uri-list");
+ 						}
+-						if (!dataOffer->fData.HasData("_NETSCAPE_URL", B_MIME_TYPE)) {
++						if (!dataOffer->fData.HasData("_NETSCAPE_URL", B_ANY_TYPE)) {
+ 							BString netscapeUrl = url;
+ 							netscapeUrl << "\n" << title;
+ 							dataOffer->fData.AddData("_NETSCAPE_URL", B_MIME_TYPE, netscapeUrl.String(), netscapeUrl.Length());
+ 							dataOffer->SendOffer("_NETSCAPE_URL");
+ 						}
+-						if (!dataOffer->fData.HasData("text/x-moz-url", B_MIME_TYPE)) {
++						if (!dataOffer->fData.HasData("text/x-moz-url", B_ANY_TYPE)) {
+ 							AddUTF16LEData(dataOffer->fData, "text/x-moz-url", url, title);
+ 							dataOffer->SendOffer("text/x-moz-url");
+ 						}
+@@ -676,11 +686,11 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 				dataOffer->fData.AddData("text/uri-list", B_MIME_TYPE, uriList.String(), uriList.Length());
+ 				dataOffer->SendOffer("text/uri-list");
+ 
+-				if (!dataOffer->fData.HasData("text/plain", B_MIME_TYPE)) {
++				if (!dataOffer->fData.HasData("text/plain", B_ANY_TYPE)) {
+ 					dataOffer->fData.AddData("text/plain", B_MIME_TYPE, uriList.String(), uriList.Length());
+ 					dataOffer->SendOffer("text/plain");
+ 				}
+-				if (!dataOffer->fData.HasData("text/plain;charset=utf-8", B_MIME_TYPE)) {
++				if (!dataOffer->fData.HasData("text/plain;charset=utf-8", B_ANY_TYPE)) {
+ 					dataOffer->fData.AddData("text/plain;charset=utf-8", B_MIME_TYPE, uriList.String(), uriList.Length());
+ 					dataOffer->SendOffer("text/plain;charset=utf-8");
+ 				}
+@@ -688,42 +698,54 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 		}
+ 
+ 		BMessage bitmapArchive;
+-		if (data.FindMessage("image/bitmap", &bitmapArchive) == B_OK) {
+-			BBitmap *bitmap = new(std::nothrow) BBitmap(&bitmapArchive);
+-			if (bitmap != NULL && bitmap->IsValid()) {
++		BBitmap *bitmap = NULL;
++
++		if (data.FindMessage("image/bitmap", &bitmapArchive) == B_OK ||
++			data.FindMessage("image/x-vnd.Be-bitmap", &bitmapArchive) == B_OK) {
++			bitmap = new(std::nothrow) BBitmap(&bitmapArchive);
++		} else if (data.HasData("_data", B_RAW_TYPE) || data.HasRect("_frame")) {
++			bitmap = new(std::nothrow) BBitmap(const_cast<BMessage*>(&data));
++		}
++
++		if (bitmap != NULL) {
++			if (bitmap->InitCheck() == B_OK && bitmap->IsValid()) {
+ 				std::vector<uint8> pngData;
+ 				if (ConvertBitmapToPNG(bitmap, pngData) == B_OK && !pngData.empty()) {
+-					dataOffer->fData.AddData("image/png", B_MIME_TYPE, pngData.data(), pngData.size());
+-					dataOffer->SendOffer("image/png");
++					if (!dataOffer->fData.HasData("image/png", B_ANY_TYPE)) {
++						dataOffer->fData.AddData("image/png", B_MIME_TYPE, pngData.data(), pngData.size());
++						dataOffer->SendOffer("image/png");
++					}
+ 				}
+-				delete bitmap;
+ 			}
++			delete bitmap;
+ 		}
+ 	}
+ 
+-	dataOffer->SendAction(0);
+-	dataOffer->SendSourceActions(7);
++	if (isDnd) {
++		dataOffer->SendAction(0);
++		dataOffer->SendSourceActions(7);
++	}
+ 	return dataOffer;
+ }
+ 
+ void HaikuDataOffer::HandleAccept(uint32_t serial, const char *mime_type)
+ {
+-	if (fDataDevice != NULL && fDataDevice->fDataSource != NULL) {
+-		fDataDevice->fDataSource->SendTarget(mime_type);
++	if (fDataDevice != NULL && fDataDevice->fDragSource != NULL) {
++		fDataDevice->fDragSource->SendTarget(mime_type);
+ 	}
+ }
+ 
+ void HaikuDataOffer::HandleReceive(const char *mimeType, int32_t fd)
+ {
+ 	if (strcmp(mimeType, "text/plain;charset=utf-8") == 0) {
+-		if (!fData.HasData("text/plain;charset=utf-8", B_MIME_TYPE)) {
++		if (!fData.HasData("text/plain;charset=utf-8", B_ANY_TYPE)) {
+ 			mimeType = "text/plain";
+ 		}
+ 	}
+ 
+ 	const uint8 *val;
+ 	ssize_t size;
+-	if (fData.FindData(mimeType, B_MIME_TYPE, 0, (const void**)&val, &size) == B_OK) {
++	if (fData.FindData(mimeType, B_ANY_TYPE, 0, (const void**)&val, &size) == B_OK) {
+ 		while (size > 0) {
+ 			ssize_t sizeWritten = write(fd, val, size);
+ 			if (sizeWritten < 0) {
+@@ -740,17 +762,17 @@ void HaikuDataOffer::HandleReceive(const char *mimeType, int32_t fd)
+ 
+ void HaikuDataOffer::HandleFinish()
+ {
+-	if (fDataDevice != NULL && fDataDevice->fDataSource != NULL) {
++	if (fDataDevice != NULL && fDataDevice->fDragSource != NULL) {
+ 		// A drop the target accepted. Do not activate the dragged window: the target keeps focus.
+-		if (fDataDevice->fDataSource->ToplevelDrag() != NULL)
+-			fDataDevice->fDataSource->ToplevelDrag()->OnSessionEnded(false);
+-		if (fDataDevice->fDataSource->Version() >= 3) {
+-			fDataDevice->fDataSource->SendDndFinished();
++		if (fDataDevice->fDragSource->ToplevelDrag() != NULL)
++			fDataDevice->fDragSource->ToplevelDrag()->OnSessionEnded(false);
++		if (fDataDevice->fDragSource->Version() >= 3) {
++			fDataDevice->fDragSource->SendDndFinished();
+ 		} else {
+-			fDataDevice->fDataSource->SendCancelled();
++			fDataDevice->fDragSource->SendCancelled();
+ 		}
+-		fDataDevice->fDataSource->fDataDevice = NULL;
+-		fDataDevice->fDataSource = NULL;
++		fDataDevice->fDragSource->fDataDevice = NULL;
++		fDataDevice->fDragSource = NULL;
+ 	}
+ }
+ 
+@@ -767,8 +789,8 @@ void HaikuDataOffer::HandleSetActions(uint32_t dnd_actions, uint32_t preferred_a
+ 
+ 	SendAction(action);
+ 
+-	if (fDataDevice != NULL && fDataDevice->fDataSource != NULL) {
+-		fDataDevice->fDataSource->SendAction(action);
++	if (fDataDevice != NULL && fDataDevice->fDragSource != NULL) {
++		fDataDevice->fDragSource->SendAction(action);
+ 	}
+ }
+ 
+@@ -783,16 +805,17 @@ void HaikuDataDevice::ClipboardWatcher::MessageReceived(BMessage *msg)
+ {
+ 	switch (msg->what) {
+ 	case B_CLIPBOARD_CHANGED: {
++		if (Base().fIgnoreClipboardChange) {
++			Base().fIgnoreClipboardChange = false;
++			return;
++		}
++
+ 		AutoLocker<BClipboard> clipboard(be_clipboard);
+ 		if (!clipboard.IsLocked()) return;
+ 
+-		if (Base().fDataSource != NULL) {
+-			if (Base().fDataSource->ToplevelDrag() != NULL) {
+-				Base().fDataSource->ToplevelDrag()->OnSessionEnded(false);
+-				Base().EndToplevelDragTracking();
+-			}
+-			Base().fDataSource->SendCancelled();
+-			Base().fDataSource = NULL;
++		if (Base().fSelectionSource != NULL) {
++			Base().fSelectionSource->SendCancelled();
++			Base().fSelectionSource = NULL;
+ 		}
+ 
+ 		HaikuDataDevice *dataDevice = &Base();
+@@ -855,17 +878,17 @@ void HaikuDataDevice::EndToplevelDragTracking()
+ void HaikuDataDevice::CancelDrag()
+ {
+ 	fDropPending = false;
+-	if (fDataSource != NULL) {
+-		bool toplevelDrag = fDataSource->ToplevelDrag() != NULL;
++	if (fDragSource != NULL) {
++		bool toplevelDrag = fDragSource->ToplevelDrag() != NULL;
+ 		if (toplevelDrag) {
+-			fDataSource->ToplevelDrag()->OnSessionEnded(false);
++			fDragSource->ToplevelDrag()->OnSessionEnded(false);
+ 			// Haiku keeps delivering the DragMessage until the button is released. Leave
+ 			// trackDrag now so those events are not wl_data_device motion/enter/drop.
+ 			EndToplevelDragTracking();
+ 		}
+-		fDataSource->SendCancelled();
+-		fDataSource->fDataDevice = NULL;
+-		fDataSource = NULL;
++		fDragSource->SendCancelled();
++		fDragSource->fDataDevice = NULL;
++		fDragSource = NULL;
+ 		if (toplevelDrag)
+ 			be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
+ 	}
+@@ -874,19 +897,19 @@ void HaikuDataDevice::CancelDrag()
+ void HaikuDataDevice::FinishDrag()
+ {
+ 	fDropPending = false;
+-	if (fDataSource != NULL) {
++	if (fDragSource != NULL) {
+ 		// No Wayland drop target (released over the attached window, the desktop, or another app).
+ 		// Chrome treats dnd_drop_performed as a completed window drag and keeps the new window.
+-		if (fDataSource->ToplevelDrag() != NULL)
+-			fDataSource->ToplevelDrag()->OnSessionEnded(true);
+-		if (fDataSource->Version() >= 3) {
+-			fDataSource->SendDndDropPerformed();
+-			fDataSource->SendDndFinished();
++		if (fDragSource->ToplevelDrag() != NULL)
++			fDragSource->ToplevelDrag()->OnSessionEnded(true);
++		if (fDragSource->Version() >= 3) {
++			fDragSource->SendDndDropPerformed();
++			fDragSource->SendDndFinished();
+ 		} else {
+-			fDataSource->SendCancelled();
++			fDragSource->SendCancelled();
+ 		}
+-		fDataSource->fDataDevice = NULL;
+-		fDataSource = NULL;
++		fDragSource->fDataDevice = NULL;
++		fDragSource = NULL;
+ 		be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
+ 	}
+ }
+@@ -941,7 +964,7 @@ void HaikuDataDevice::HandleStartDrag(struct wl_resource *_source, struct wl_res
+ 	ObjectDeleter<BMessage> dragMsg;
+ 	if (source != NULL) {
+ 		dragMsg.SetTo(source->ToMessage());
+-		fDataSource = source;
++		fDragSource = source;
+ 		source->fDataDevice = this;
+ 	} else {
+ 		dragMsg.SetTo(new BMessage(B_SIMPLE_DATA));
+@@ -998,7 +1021,16 @@ void HaikuDataDevice::HandleStartDrag(struct wl_resource *_source, struct wl_res
+ 
+ void HaikuDataDevice::HandleSetSelection(struct wl_resource *_source, uint32_t serial)
+ {
+-	if (_source == NULL) return;
++	if (_source == NULL) {
++		fSelectionSource = NULL;
++		AutoLocker<BClipboard> clipboard(be_clipboard);
++		if (clipboard.IsLocked()) {
++			fIgnoreClipboardChange = true;
++			clipboard.Get()->Clear();
++			clipboard.Get()->Commit();
++		}
++		return;
++	}
+ 
+ 	HaikuDataSource *source = HaikuDataSource::FromResource(_source);
+ 	if (source != NULL && source->ToplevelDrag() != NULL) {
+@@ -1007,7 +1039,6 @@ void HaikuDataDevice::HandleSetSelection(struct wl_resource *_source, uint32_t s
+ 		return;
+ 	}
+ 
+-
+ 	ObjectDeleter<BMessage> srcMsg(source->ToMessage());
+ 
+ 	AutoLocker<BClipboard> clipboard(be_clipboard);
+@@ -1017,9 +1048,11 @@ void HaikuDataDevice::HandleSetSelection(struct wl_resource *_source, uint32_t s
+ 	if (clipper == NULL) return;
+ 	*clipper = *srcMsg.Get();
+ 	clipper->what = B_MIME_DATA;
++
++	fIgnoreClipboardChange = true;
+ 	clipboard.Get()->Commit();
+ 
+-	fDataSource = source;
++	fSelectionSource = source;
+ 	source->fDataDevice = this;
+ }
+ 
+diff --git a/HaikuDataDeviceManager.h b/HaikuDataDeviceManager.h
+index 377ef3e..b335707 100644
+--- a/HaikuDataDeviceManager.h
++++ b/HaikuDataDeviceManager.h
+@@ -51,7 +51,7 @@ private:
+ 	BMessage fData;
+ 
+ public:
+-	static HaikuDataOffer *Create(HaikuDataDevice *dataDevice, const BMessage &data);
++	static HaikuDataOffer *Create(HaikuDataDevice *dataDevice, const BMessage &data, bool isDnd = false);
+ 	static HaikuDataOffer *FromResource(struct wl_resource *resource) {return (HaikuDataOffer*)WlResource::FromResource(resource);}
+ 
+ 	void HandleAccept(uint32_t serial, const char *mime_type) final;
+@@ -66,8 +66,10 @@ private:
+ 	friend class HaikuDataOffer;
+ 
+ 	HaikuSeat *fSeat{};
+-	HaikuDataSource *fDataSource{};
++	HaikuDataSource *fDragSource{};
++	HaikuDataSource *fSelectionSource{};
+ 	bool fDropPending = false;
++	bool fIgnoreClipboardChange = false;
+ 	BMessage fLastDragMessage;
+ 
+ 	class ClipboardWatcher: public BHandler {
+@@ -86,10 +88,11 @@ public:
+ 	static HaikuDataDevice *FromResource(struct wl_resource *resource) {return (HaikuDataDevice*)WlResource::FromResource(resource);}
+ 	virtual ~HaikuDataDevice();
+ 
+-	bool HasDataSource() const { return fDataSource != NULL; }
++	bool HasDragSource() const { return fDragSource != NULL; }
++	bool HasSelectionSource() const { return fSelectionSource != NULL; }
+ 	bool IsDropPending() const { return fDropPending; }
+ 	const BMessage &LastDragMessage() const {return fLastDragMessage;}
+-	HaikuXdgToplevelDrag *ToplevelDrag() const {return fDataSource != NULL ? fDataSource->ToplevelDrag() : NULL;}
++	HaikuXdgToplevelDrag *ToplevelDrag() const {return fDragSource != NULL ? fDragSource->ToplevelDrag() : NULL;}
+ 	void SetDropPending(bool pending) { fDropPending = pending; }
+ 
+ 	void CancelDrag();
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index dcf1a5a..7798973 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -356,7 +356,7 @@ void HaikuSeatGlobal::SetPointerFocus(HaikuSurface *surface, const BMessage &msg
+ 			if (fDataDevice != NULL) {
+ 				BMessage data;
+ 				msg.FindMessage("be:drag_message", &data);
+-				HaikuDataOffer *dataOffer = HaikuDataOffer::Create(fDataDevice, data);
++				HaikuDataOffer *dataOffer = HaikuDataOffer::Create(fDataDevice, data, true);
+ 				if (dataOffer != NULL) {
+ 					fDataDevice->SendEnter(NextSerial(), fPointerFocus->ToResource(), wl_fixed_from_double(where.x), wl_fixed_from_double(where.y), dataOffer->ToResource());
+ 				}
+@@ -535,7 +535,7 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 					UpdateAttachedDragTarget(*msg);
+ 				toplevelDrag->UpdateFromMessage(*msg);
+ 				toplevelDrag->StopFollowing();
+-				bool onTarget = fDataDevice->HasDataSource() && !fDataDevice->IsDropPending()
++				bool onTarget = fDataDevice->HasDragSource() && !fDataDevice->IsDropPending()
+ 					&& fPointerFocus != NULL && fTrack.id == trackDrag
+ 					&& !toplevelDrag->Contains(fPointerFocus);
+ 				if (onTarget) {
+@@ -548,7 +548,7 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 				} else {
+ 					if (fTrack.id == trackDrag)
+ 						SetPointerFocus(NULL, BMessage(), trackNone);
+-					if (fDataDevice->HasDataSource() && !fDataDevice->IsDropPending())
++					if (fDataDevice->HasDragSource() && !fDataDevice->IsDropPending())
+ 						fDataDevice->FinishDrag();
+ 					fTrack.captured = false;
+ 				}
+@@ -561,7 +561,7 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 			// The attached window is not a drop target. Finish as a drop with no Wayland target
+ 			// (dnd_drop_performed), and do not send wl_data_device.drop to it.
+ 			if (toplevelDrag != NULL && toplevelDrag->Contains(surface)) {
+-				if (fDataDevice->HasDataSource() && !fDataDevice->IsDropPending())
++				if (fDataDevice->HasDragSource() && !fDataDevice->IsDropPending())
+ 					fDataDevice->FinishDrag();
+ 				fTrack.captured = false;
+ 				if (fPointerFocus != NULL && toplevelDrag->Contains(fPointerFocus))
+@@ -797,7 +797,7 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 					}
+ 				}
+ 			}
+-			if (fDataDevice != NULL && fDataDevice->HasDataSource()) {
++			if (fDataDevice != NULL && fDataDevice->HasDragSource()) {
+ 				if (!fDataDevice->IsDropPending() && fTrack.id != trackDrag) {
+ 					fDataDevice->FinishDrag();
+ 				}
+-- 
+2.53.0
+

@@ -1,0 +1,1051 @@
+From 50eb449031e7dfd2cabd3760f0541b31a65a6f57 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 07:43:43 +0700
+Subject: [PATCH 121/129] haiku-native(11.3): popup, menu, tooltip and bubble
+ windows as borderless BWindow subsets, dismissal on outside press and parent
+ move/resize, file panel AddToSubset parent
+
+---
+ ui/haiku_native/BUILD.gn                      |   1 +
+ ui/haiku_native/haiku_native_api.h            | 103 ++++++++++-
+ ui/haiku_native/haiku_popup_unittest.cc       | 154 ++++++++++++++++
+ ui/ozone/platform/haiku/BUILD.gn              |   2 +
+ ui/ozone/platform/haiku/haiku_popup.cc        | 162 +++++++++++++++++
+ ui/ozone/platform/haiku/haiku_popup.h         |  79 ++++++++
+ ui/ozone/platform/haiku/haiku_window.cc       | 172 ++++++++++++++++--
+ ui/ozone/platform/haiku/haiku_window.h        |  34 +++-
+ .../platform/haiku/ozone_platform_haiku.cc    |   8 +-
+ ui/shell_dialogs/select_file_dialog_haiku.cc  |  14 ++
+ 10 files changed, 698 insertions(+), 31 deletions(-)
+ create mode 100644 ui/haiku_native/haiku_popup_unittest.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_popup.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_popup.h
+
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index bc92740b0bc..6b93453e6ad 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -30,6 +30,7 @@ component("haiku_native") {
+ test("haiku_native_unittests") {
+   sources = [
+     "haiku_input_unittest.cc",
++    "haiku_popup_unittest.cc",
+     "select_file_dialog_haiku_unittest.cc",
+   ]
+   # haiku_input.cc is already in //ui/ozone/platform/haiku:haiku, which this
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 0ac9d495125..a9f1789eb37 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -72,6 +72,11 @@ typedef struct hn_file_request {
+   const char* const* ext_groups;
+   int ext_group_count;
+   int parent_hint;               /* hn_parent_hint */
++  /* ---- stage 11.3. Appended. A reader checks struct_size before this field.
++   * 0: no native parent, keep B_MODAL_APP_WINDOW_FEEL. Otherwise the
++   * AcceleratedWidget of the owning HaikuWindow. The shim uses subset
++   * modality only when that id is a live window in its registry. */
++  uint32_t parent_widget;
+ } hn_file_request;
+ 
+ enum hn_key_status {
+@@ -159,7 +164,7 @@ typedef void (*hn_notify_click_fn)(void* ctx, const char* message_id);
+  * back into this API from the callback. The GPU process must not call any of
+  * these (they live in the browser, next to BApplication). */
+ 
+-#define HN_WINDOW_API_VERSION 2
++#define HN_WINDOW_API_VERSION 3
+ 
+ enum hn_window_event_kind {
+   HN_WINDOW_EVENT_BOUNDS = 1,
+@@ -345,8 +350,91 @@ typedef struct hn_window_api {
+   /* get_key_repeat_rate's int32 (microseconds between repeats; the kit's own
+    * fallback is 250000). 0 if the input server does not answer. */
+   int32_t (*key_repeat_rate)(void);
++
++  /* ---- version 3 (stage 11.3). Appended; v2 callers stop at key_repeat_rate.
++   * window_create stays and still makes a normal top-level window. */
++  int (*window_create_ex)(uint32_t id, const struct hn_window_create_params* params,
++                          hn_window_event_fn cb, void* ctx);
+ } hn_window_api;
+ 
++/* Values stored in hn_window_create_params::kind. */
++enum hn_window_kind {
++  HN_WINDOW_NORMAL = 0,
++  HN_WINDOW_POPUP = 1,
++  HN_WINDOW_MENU = 2,
++  HN_WINDOW_TOOLTIP = 3,
++  HN_WINDOW_BUBBLE = 4,
++  HN_WINDOW_DRAG = 5,
++  HN_WINDOW_MODAL = 6,
++};
++
++/* Haiku look, feel and flag numbers from os/interface/Window.h. Kept here so
++ * the style helper and the unit tests do not include libbe. */
++enum {
++  HN_LOOK_TITLED = 1,
++  HN_LOOK_NO_BORDER = 19,
++  HN_FEEL_NORMAL = 0,
++  HN_FEEL_MODAL_APP = 1,
++  HN_FEEL_MODAL_SUBSET = 2,
++  HN_FEEL_FLOATING_APP = 4,
++  HN_FEEL_FLOATING_SUBSET = 5,
++  HN_FLAG_NOT_RESIZABLE = 0x00000002,
++  HN_FLAG_ACCEPT_FIRST_CLICK = 0x00000010,
++  HN_FLAG_NOT_CLOSABLE = 0x00000020,
++  HN_FLAG_NOT_ZOOMABLE = 0x00000040,
++  HN_FLAG_AVOID_FRONT = 0x00000080,
++  HN_FLAG_NO_WORKSPACE_ACTIVATION = 0x00000100,
++  HN_FLAG_AVOID_FOCUS = 0x00002000,
++  HN_FLAG_NOT_MINIMIZABLE = 0x00004000,
++};
++
++typedef struct hn_window_create_params {
++  uint32_t struct_size;
++  uint32_t kind; /* hn_window_kind */
++  uint32_t parent_widget; /* 0: none */
++  int32_t activatable; /* 0: B_AVOID_FOCUS on a transient window */
++  int32_t native_frame; /* ignored for popup/menu/tooltip/bubble/drag */
++  int32_t x;
++  int32_t y;
++  int32_t width;
++  int32_t height;
++  const char* title;
++} hn_window_create_params;
++
++/* Look, feel and flags for one window. |parent_is_normal| is 1 when the
++ * parent chain reaches a live B_NORMAL_WINDOW_FEEL window (AddToSubset
++ * requires that). A parentless kPopup that can activate is treated as a
++ * frameless top-level (Views maps TYPE_WINDOW_FRAMELESS to kPopup). */
++static inline void hn_window_style(uint32_t kind, int parent_is_normal,
++                                   int activatable, int native_frame,
++                                   int* look, int* feel, uint32_t* flags) {
++  *look = HN_LOOK_TITLED;
++  *feel = HN_FEEL_NORMAL;
++  *flags = 0;
++  if (kind == HN_WINDOW_NORMAL) {
++    *look = native_frame ? HN_LOOK_TITLED : HN_LOOK_NO_BORDER;
++    return;
++  }
++  if (kind == HN_WINDOW_MODAL) {
++    *look = native_frame ? HN_LOOK_TITLED : HN_LOOK_NO_BORDER;
++    *feel = parent_is_normal ? HN_FEEL_MODAL_SUBSET : HN_FEEL_MODAL_APP;
++    return;
++  }
++  *look = HN_LOOK_NO_BORDER;
++  if (kind == HN_WINDOW_POPUP && !parent_is_normal && activatable) {
++    *feel = HN_FEEL_NORMAL;
++    return;
++  }
++  *feel = parent_is_normal ? HN_FEEL_FLOATING_SUBSET : HN_FEEL_FLOATING_APP;
++  *flags = HN_FLAG_NOT_RESIZABLE | HN_FLAG_NOT_ZOOMABLE |
++           HN_FLAG_NOT_MINIMIZABLE | HN_FLAG_NOT_CLOSABLE |
++           HN_FLAG_ACCEPT_FIRST_CLICK | HN_FLAG_NO_WORKSPACE_ACTIVATION;
++  if (!activatable)
++    *flags |= HN_FLAG_AVOID_FOCUS;
++  if (kind == HN_WINDOW_TOOLTIP || kind == HN_WINDOW_DRAG)
++    *flags |= HN_FLAG_AVOID_FRONT;
++}
++
+ typedef struct hn_api {
+   uint32_t struct_size;
+   uint32_t version;
+@@ -501,16 +589,17 @@ static inline int hn_has_window(const hn_api* api) {
+ }
+ 
+ /* The window group, or NULL if the hook is missing or the group is older than
+- * version 2. The native platform requires the input and state calls; a v1 shim
+- * makes --ozone-platform=haiku fail in InitializeUI instead of running a
+- * window that cannot take keys. Wayland does not call this. */
++ * version 3. The native platform requires window_create_ex; a v2 shim makes
++ * --ozone-platform=haiku fail in InitializeUI instead of opening popups as
++ * titled top-level windows. Wayland does not call this. */
+ static inline const hn_window_api* hn_window_api_get(const hn_api* api) {
+   if (!hn_has_window(api))
+     return NULL;
+   const hn_window_api* w = api->window_api();
+-  if (w == NULL || w->version < 2 ||
+-      w->struct_size < offsetof(hn_window_api, key_repeat_rate) +
+-                           sizeof(w->key_repeat_rate) ||
++  if (w == NULL || w->version < 3 ||
++      w->struct_size < offsetof(hn_window_api, window_create_ex) +
++                           sizeof(w->window_create_ex) ||
++      w->window_create_ex == NULL ||
+       w->app_start == NULL || w->app_stop == NULL ||
+       w->screen_refresh_interval_us == NULL || w->screen_frame == NULL ||
+       w->window_create == NULL || w->window_destroy == NULL ||
+diff --git a/ui/haiku_native/haiku_popup_unittest.cc b/ui/haiku_native/haiku_popup_unittest.cc
+new file mode 100644
+index 00000000000..433451fa4f4
+--- /dev/null
++++ b/ui/haiku_native/haiku_popup_unittest.cc
+@@ -0,0 +1,154 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_popup.h"
++
++#include <stddef.h>
++
++#include <vector>
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++namespace {
++
++void ExpectStyle(uint32_t kind,
++                 int parent_is_normal,
++                 int activatable,
++                 int native_frame,
++                 int look,
++                 int feel,
++                 uint32_t flags) {
++  int got_look = 0;
++  int got_feel = 0;
++  uint32_t got_flags = 0;
++  hn_window_style(kind, parent_is_normal, activatable, native_frame, &got_look,
++                  &got_feel, &got_flags);
++  EXPECT_EQ(look, got_look);
++  EXPECT_EQ(feel, got_feel);
++  EXPECT_EQ(flags, got_flags);
++}
++
++TEST(HaikuPopupTest, KindFollowsPlatformWindowType) {
++  PlatformWindowInitProperties properties;
++  properties.type = PlatformWindowType::kMenu;
++  EXPECT_EQ(HN_WINDOW_MENU, HaikuWindowKind(properties));
++  properties.type = PlatformWindowType::kTooltip;
++  EXPECT_EQ(HN_WINDOW_TOOLTIP, HaikuWindowKind(properties));
++  properties.type = PlatformWindowType::kBubble;
++  EXPECT_EQ(HN_WINDOW_BUBBLE, HaikuWindowKind(properties));
++  properties.type = PlatformWindowType::kDrag;
++  EXPECT_EQ(HN_WINDOW_DRAG, HaikuWindowKind(properties));
++  properties.type = PlatformWindowType::kPopup;
++  EXPECT_EQ(HN_WINDOW_POPUP, HaikuWindowKind(properties));
++
++  properties.type = PlatformWindowType::kWindow;
++  properties.parent_widget = gfx::kNullAcceleratedWidget;
++  EXPECT_EQ(HN_WINDOW_NORMAL, HaikuWindowKind(properties));
++
++  properties.parent_widget = 7;
++  EXPECT_EQ(HN_WINDOW_MODAL, HaikuWindowKind(properties));
++  properties.keep_on_top = true;
++  EXPECT_EQ(HN_WINDOW_NORMAL, HaikuWindowKind(properties));
++}
++
++TEST(HaikuPopupTest, StyleMatchesHaikuLookFeelAndFlags) {
++  const uint32_t kTransient =
++      HN_FLAG_NOT_RESIZABLE | HN_FLAG_NOT_ZOOMABLE | HN_FLAG_NOT_MINIMIZABLE |
++      HN_FLAG_NOT_CLOSABLE | HN_FLAG_ACCEPT_FIRST_CLICK |
++      HN_FLAG_NO_WORKSPACE_ACTIVATION | HN_FLAG_AVOID_FOCUS;
++
++  ExpectStyle(HN_WINDOW_MENU, 1, 0, 0, HN_LOOK_NO_BORDER,
++              HN_FEEL_FLOATING_SUBSET, kTransient);
++  ExpectStyle(HN_WINDOW_MENU, 0, 0, 0, HN_LOOK_NO_BORDER, HN_FEEL_FLOATING_APP,
++              kTransient);
++  ExpectStyle(HN_WINDOW_TOOLTIP, 1, 0, 1, HN_LOOK_NO_BORDER,
++              HN_FEEL_FLOATING_SUBSET, kTransient | HN_FLAG_AVOID_FRONT);
++  ExpectStyle(HN_WINDOW_DRAG, 1, 0, 0, HN_LOOK_NO_BORDER,
++              HN_FEEL_FLOATING_SUBSET, kTransient | HN_FLAG_AVOID_FRONT);
++  // An activatable bubble keeps focus: no B_AVOID_FOCUS.
++  ExpectStyle(HN_WINDOW_BUBBLE, 1, 1, 0, HN_LOOK_NO_BORDER,
++              HN_FEEL_FLOATING_SUBSET, kTransient & ~HN_FLAG_AVOID_FOCUS);
++  ExpectStyle(HN_WINDOW_MODAL, 1, 1, 1, HN_LOOK_TITLED, HN_FEEL_MODAL_SUBSET,
++              0);
++  ExpectStyle(HN_WINDOW_MODAL, 0, 1, 1, HN_LOOK_TITLED, HN_FEEL_MODAL_APP, 0);
++  ExpectStyle(HN_WINDOW_NORMAL, 0, 1, 1, HN_LOOK_TITLED, HN_FEEL_NORMAL, 0);
++  // TYPE_WINDOW_FRAMELESS arrives as an activatable kPopup with no parent.
++  ExpectStyle(HN_WINDOW_POPUP, 0, 1, 0, HN_LOOK_NO_BORDER, HN_FEEL_NORMAL, 0);
++  ExpectStyle(HN_WINDOW_POPUP, 1, 0, 0, HN_LOOK_NO_BORDER,
++              HN_FEEL_FLOATING_SUBSET, kTransient);
++}
++
++TEST(HaikuPopupTest, ChildActivationDoesNotDismissParentPopups) {
++  HaikuPopupGraph graph;
++  graph.Add(1, gfx::kNullAcceleratedWidget, HN_WINDOW_NORMAL);
++  graph.Add(2, 1, HN_WINDOW_MENU);
++  graph.Add(3, 2, HN_WINDOW_MENU);
++  graph.Add(4, 1, HN_WINDOW_BUBBLE);
++
++  EXPECT_FALSE(graph.ShouldDismissOnDeactivate(1, 2));
++  EXPECT_FALSE(graph.ShouldDismissOnDeactivate(1, 3));
++  EXPECT_FALSE(graph.ShouldDismissOnDeactivate(1, 4));
++  EXPECT_TRUE(graph.ShouldDismissOnDeactivate(1, gfx::kNullAcceleratedWidget));
++  EXPECT_TRUE(graph.ShouldDismissOnDeactivate(1, 9));
++}
++
++TEST(HaikuPopupTest, ParentMoveDismissesNestedMenusDeepestFirst) {
++  HaikuPopupGraph graph;
++  graph.Add(1, gfx::kNullAcceleratedWidget, HN_WINDOW_NORMAL);
++  graph.Add(2, 1, HN_WINDOW_MENU);
++  graph.Add(3, 2, HN_WINDOW_MENU);
++  graph.Add(5, 1, HN_WINDOW_MODAL);
++
++  EXPECT_TRUE(graph.ShouldDismissOnParentChange(1));
++  std::vector<gfx::AcceleratedWidget> children = graph.TransientChildren(1);
++  ASSERT_EQ(2u, children.size());
++  EXPECT_EQ(3u, children[0]);
++  EXPECT_EQ(2u, children[1]);
++}
++
++TEST(HaikuPopupTest, DestroyingParentClearsChildLinks) {
++  HaikuPopupGraph graph;
++  graph.Add(1, gfx::kNullAcceleratedWidget, HN_WINDOW_NORMAL);
++  graph.Add(2, 1, HN_WINDOW_TOOLTIP);
++  graph.Remove(1);
++  EXPECT_FALSE(graph.Contains(1));
++  EXPECT_EQ(gfx::kNullAcceleratedWidget, graph.parent(2));
++  EXPECT_TRUE(graph.TransientChildren(1).empty());
++}
++
++TEST(HaikuPopupTest, OutsidePressDismissesCaptureUnlessClickIsOnSubmenu) {
++  HaikuPopupGraph graph;
++  graph.Add(1, gfx::kNullAcceleratedWidget, HN_WINDOW_NORMAL);
++  graph.Add(2, 1, HN_WINDOW_MENU);
++  graph.Add(3, 2, HN_WINDOW_MENU);
++
++  EXPECT_TRUE(graph.ShouldDismissCaptureOnPress(2, 1));
++  EXPECT_FALSE(graph.ShouldDismissCaptureOnPress(2, 2));
++  EXPECT_FALSE(graph.ShouldDismissCaptureOnPress(2, 3));
++  EXPECT_FALSE(graph.ShouldDismissCaptureOnPress(1, 2));
++}
++
++TEST(HaikuPopupTest, WindowApiAndFileRequestStayBackwardCompatible) {
++  EXPECT_EQ(3, HN_WINDOW_API_VERSION);
++  EXPECT_EQ(6, HN_API_VERSION);
++  // A v1 request ends at parent_hint. parent_widget sits after that, so an
++  // old struct_size does not cover the new field.
++  hn_file_request request = {};
++  request.struct_size = offsetof(hn_file_request, parent_hint) + sizeof(int);
++  EXPECT_LT(request.struct_size,
++            offsetof(hn_file_request, parent_widget) +
++                sizeof(request.parent_widget));
++  request.struct_size = sizeof(request);
++  EXPECT_GE(request.struct_size,
++            offsetof(hn_file_request, parent_widget) +
++                sizeof(request.parent_widget));
++  EXPECT_GT(offsetof(hn_window_api, window_create_ex),
++            offsetof(hn_window_api, key_repeat_rate));
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+index 267d37a1077..8b4b3e547c5 100644
+--- a/ui/ozone/platform/haiku/BUILD.gn
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -18,6 +18,8 @@ source_set("haiku") {
+     "haiku_frame_host.h",
+     "haiku_input.cc",
+     "haiku_input.h",
++    "haiku_popup.cc",
++    "haiku_popup.h",
+     "haiku_screen.cc",
+     "haiku_screen.h",
+     "haiku_surface_factory.cc",
+diff --git a/ui/ozone/platform/haiku/haiku_popup.cc b/ui/ozone/platform/haiku/haiku_popup.cc
+new file mode 100644
+index 00000000000..2339168e359
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_popup.cc
+@@ -0,0 +1,162 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_popup.h"
++
++#include "ui/base/ui_base_types.h"
++
++namespace ui {
++
++uint32_t HaikuWindowKind(const PlatformWindowInitProperties& properties) {
++  switch (properties.type) {
++    case PlatformWindowType::kPopup:
++      return HN_WINDOW_POPUP;
++    case PlatformWindowType::kMenu:
++      return HN_WINDOW_MENU;
++    case PlatformWindowType::kTooltip:
++      return HN_WINDOW_TOOLTIP;
++    case PlatformWindowType::kBubble:
++      return HN_WINDOW_BUBBLE;
++    case PlatformWindowType::kDrag:
++      return HN_WINDOW_DRAG;
++    case PlatformWindowType::kWindow:
++      break;
++  }
++  // DesktopWindowTreeHostPlatform::InitModalType is unimplemented, so the
++  // modal bit never reaches PlatformWindow. An owned normal window that is
++  // not a floating tool window is the Views dialog case.
++  if (properties.parent_widget != gfx::kNullAcceleratedWidget &&
++      !properties.keep_on_top &&
++      properties.z_order == ZOrderLevel::kNormal) {
++    return HN_WINDOW_MODAL;
++  }
++  return HN_WINDOW_NORMAL;
++}
++
++HaikuPopupGraph::HaikuPopupGraph() = default;
++HaikuPopupGraph::~HaikuPopupGraph() = default;
++
++bool HaikuWindowKindIsTransient(uint32_t kind) {
++  return kind == HN_WINDOW_POPUP || kind == HN_WINDOW_MENU ||
++         kind == HN_WINDOW_TOOLTIP || kind == HN_WINDOW_BUBBLE ||
++         kind == HN_WINDOW_DRAG;
++}
++
++void HaikuPopupGraph::Add(gfx::AcceleratedWidget id,
++                          gfx::AcceleratedWidget parent,
++                          uint32_t kind) {
++  nodes_[id] = Node{parent, kind};
++}
++
++void HaikuPopupGraph::Remove(gfx::AcceleratedWidget id) {
++  nodes_.erase(id);
++  for (auto& entry : nodes_) {
++    if (entry.second.parent == id)
++      entry.second.parent = gfx::kNullAcceleratedWidget;
++  }
++}
++
++gfx::AcceleratedWidget HaikuPopupGraph::parent(
++    gfx::AcceleratedWidget id) const {
++  auto it = nodes_.find(id);
++  return it == nodes_.end() ? gfx::kNullAcceleratedWidget : it->second.parent;
++}
++
++uint32_t HaikuPopupGraph::kind(gfx::AcceleratedWidget id) const {
++  auto it = nodes_.find(id);
++  return it == nodes_.end() ? HN_WINDOW_NORMAL : it->second.kind;
++}
++
++bool HaikuPopupGraph::Contains(gfx::AcceleratedWidget id) const {
++  return nodes_.find(id) != nodes_.end();
++}
++
++bool HaikuPopupGraph::IsDescendant(gfx::AcceleratedWidget maybe_descendant,
++                                   gfx::AcceleratedWidget ancestor) const {
++  if (ancestor == gfx::kNullAcceleratedWidget)
++    return false;
++  gfx::AcceleratedWidget current = maybe_descendant;
++  for (int hops = 0; hops < 32 && current != gfx::kNullAcceleratedWidget;
++       hops++) {
++    if (current == ancestor)
++      return true;
++    current = parent(current);
++  }
++  return false;
++}
++
++std::vector<gfx::AcceleratedWidget> HaikuPopupGraph::TransientChildren(
++    gfx::AcceleratedWidget parent) const {
++  std::vector<gfx::AcceleratedWidget> out;
++  for (const auto& entry : nodes_) {
++    if (entry.first != parent && IsDescendant(entry.first, parent) &&
++        HaikuWindowKindIsTransient(entry.second.kind)) {
++      out.push_back(entry.first);
++    }
++  }
++  // Deepest first: a node that is a descendant of another listed node comes
++  // earlier, so a submenu closes before its parent menu.
++  std::vector<gfx::AcceleratedWidget> ordered;
++  for (gfx::AcceleratedWidget id : out) {
++    bool nested = false;
++    for (gfx::AcceleratedWidget other : out) {
++      if (other != id && IsDescendant(id, other))
++        nested = true;
++    }
++    if (nested)
++      ordered.push_back(id);
++  }
++  for (gfx::AcceleratedWidget id : out) {
++    bool seen_already = false;
++    for (gfx::AcceleratedWidget seen : ordered) {
++      if (seen == id)
++        seen_already = true;
++    }
++    if (!seen_already)
++      ordered.push_back(id);
++  }
++  return ordered;
++}
++
++std::vector<gfx::AcceleratedWidget> HaikuPopupGraph::AllChildren(
++    gfx::AcceleratedWidget parent) const {
++  std::vector<gfx::AcceleratedWidget> out;
++  for (const auto& entry : nodes_) {
++    if (entry.second.parent == parent)
++      out.push_back(entry.first);
++  }
++  return out;
++}
++
++bool HaikuPopupGraph::ShouldDismissOnParentChange(
++    gfx::AcceleratedWidget parent) const {
++  return !TransientChildren(parent).empty();
++}
++
++bool HaikuPopupGraph::ShouldDismissOnDeactivate(
++    gfx::AcceleratedWidget parent,
++    gfx::AcceleratedWidget newly_active) const {
++  if (!ShouldDismissOnParentChange(parent))
++    return false;
++  if (newly_active != gfx::kNullAcceleratedWidget &&
++      IsDescendant(newly_active, parent)) {
++    return false;
++  }
++  return true;
++}
++
++bool HaikuPopupGraph::ShouldDismissCaptureOnPress(
++    gfx::AcceleratedWidget capture,
++    gfx::AcceleratedWidget clicked) const {
++  if (capture == gfx::kNullAcceleratedWidget || capture == clicked)
++    return false;
++  if (!HaikuWindowKindIsTransient(kind(capture)))
++    return false;
++  // Clicking the submenu must not close the menu that holds capture.
++  if (IsDescendant(clicked, capture))
++    return false;
++  return true;
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_popup.h b/ui/ozone/platform/haiku/haiku_popup.h
+new file mode 100644
+index 00000000000..91cb856f450
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_popup.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_POPUP_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_POPUP_H_
++
++#include <cstdint>
++#include <map>
++#include <vector>
++
++#include "ui/gfx/native_ui_types.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++
++// Maps Chromium's window type onto the shim kind. A normal window that has a
++// parent and is not kept on top is a modal Views dialog: InitModalType is not
++// delivered to PlatformWindow on this host.
++uint32_t HaikuWindowKind(const PlatformWindowInitProperties& properties);
++
++bool HaikuWindowKindIsTransient(uint32_t kind);
++
++// Parent -> child links for popups, menus, tooltips, bubbles and drags.
++// Modal dialogs are tracked as children but are not dismissed when the parent
++// moves. No libbe: the unit test drives this class directly.
++class HaikuPopupGraph {
++ public:
++  HaikuPopupGraph();
++  HaikuPopupGraph(const HaikuPopupGraph&) = delete;
++  HaikuPopupGraph& operator=(const HaikuPopupGraph&) = delete;
++  ~HaikuPopupGraph();
++
++  void Add(gfx::AcceleratedWidget id,
++           gfx::AcceleratedWidget parent,
++           uint32_t kind);
++  void Remove(gfx::AcceleratedWidget id);
++
++  gfx::AcceleratedWidget parent(gfx::AcceleratedWidget id) const;
++  uint32_t kind(gfx::AcceleratedWidget id) const;
++  bool Contains(gfx::AcceleratedWidget id) const;
++
++  // True when |maybe_descendant| is |ancestor| or sits under it.
++  bool IsDescendant(gfx::AcceleratedWidget maybe_descendant,
++                    gfx::AcceleratedWidget ancestor) const;
++
++  // Transient descendants of |parent|, deepest first. Modal children are
++  // omitted. A submenu is included even when its direct parent is a menu.
++  std::vector<gfx::AcceleratedWidget> TransientChildren(
++      gfx::AcceleratedWidget parent) const;
++
++  // Every child, including modal dialogs. Used when the parent is destroyed.
++  std::vector<gfx::AcceleratedWidget> AllChildren(
++      gfx::AcceleratedWidget parent) const;
++
++  // A parent move, resize, minimize or hide dismisses transient children.
++  // Activation of a descendant does not. Activation that left the tree does.
++  bool ShouldDismissOnParentChange(gfx::AcceleratedWidget parent) const;
++  bool ShouldDismissOnDeactivate(gfx::AcceleratedWidget parent,
++                                 gfx::AcceleratedWidget newly_active) const;
++
++  // A press on |clicked| while |capture| holds the pointer: dismiss the
++  // capturing transient unless the click landed on it or on one of its
++  // descendants (a submenu). The click itself is still delivered to |clicked|.
++  bool ShouldDismissCaptureOnPress(gfx::AcceleratedWidget capture,
++                                   gfx::AcceleratedWidget clicked) const;
++
++ private:
++  struct Node {
++    gfx::AcceleratedWidget parent = gfx::kNullAcceleratedWidget;
++    uint32_t kind = HN_WINDOW_NORMAL;
++  };
++  std::map<gfx::AcceleratedWidget, Node> nodes_;
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_POPUP_H_
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 4bb66f2bb91..4030b5a2885 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -24,6 +24,7 @@
+ #include "ui/haiku_native/haiku_native.h"
+ #include "ui/ozone/common/bitmap_cursor.h"
+ #include "ui/ozone/platform/haiku/haiku_input.h"
++#include "ui/ozone/platform/haiku/haiku_popup.h"
+ #include "ui/platform_window/wm/wm_move_resize_handler.h"
+ 
+ namespace ui {
+@@ -101,6 +102,54 @@ void HaikuWindowManager::NoteCaptureLost(HaikuWindow* window) {
+     capture_ = nullptr;
+ }
+ 
++void HaikuWindowManager::TrackWindow(HaikuWindow* window) {
++  popups_.Add(window->widget(), window->parent_widget(), window->window_kind());
++}
++
++void HaikuWindowManager::UntrackWindow(gfx::AcceleratedWidget id) {
++  popups_.Remove(id);
++  if (active_widget_ == id)
++    active_widget_ = gfx::kNullAcceleratedWidget;
++}
++
++void HaikuWindowManager::DismissTransientChildren(
++    gfx::AcceleratedWidget parent) {
++  if (!popups_.ShouldDismissOnParentChange(parent))
++    return;
++  std::vector<gfx::AcceleratedWidget> children =
++      popups_.TransientChildren(parent);
++  for (gfx::AcceleratedWidget id : children) {
++    HaikuWindow* child = Find(id);
++    if (child)
++      child->RequestClose();
++  }
++}
++
++void HaikuWindowManager::OnWindowActivation(HaikuWindow* window, bool active) {
++  if (active) {
++    active_widget_ = window->widget();
++    return;
++  }
++  if (active_widget_ == window->widget())
++    active_widget_ = gfx::kNullAcceleratedWidget;
++  // Activation events are posted separately. A child bubble or submenu may
++  // activate in the next task, so decide after the current queue drains.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<HaikuWindowManager> manager,
++             gfx::AcceleratedWidget parent) {
++            if (!manager)
++              return;
++            if (!manager->popups_.ShouldDismissOnDeactivate(
++                    parent, manager->active_widget_)) {
++              return;
++            }
++            manager->DismissTransientChildren(parent);
++          },
++          weak_factory_.GetWeakPtr(), window->widget()));
++}
++
+ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+   // Window thread, BWindow lock held. Copy and post; do not call the shim.
+   if (!ctx || !event || event->struct_size < sizeof(hn_window_event))
+@@ -128,6 +177,21 @@ void HaikuWindowManager::Dispatch(hn_window_event event) {
+     return;
+   }
+   HaikuWindow* window = Find(event.window_id);
++  if (!window)
++    return;
++  // Haiku delivers a press to the window under the pointer. A menu holds
++  // Chromium capture, but the press on the parent never reaches the menu, so
++  // MenuController would not see it. Drop capture first (MenuHost closes the
++  // menu on capture loss) and then deliver the same press to the window that
++  // was clicked. A press on a submenu is left alone.
++  if (event.kind == HN_WINDOW_EVENT_POINTER && event.changed_buttons != 0 &&
++      (event.buttons & event.changed_buttons) != 0 && capture_ &&
++      capture_ != window &&
++      popups_.ShouldDismissCaptureOnPress(capture_->widget(),
++                                          window->widget())) {
++    capture_->ForceReleaseCapture(false);
++  }
++  window = Find(event.window_id);
+   if (!window)
+     return;
+   window->OnShimEvent(event);
+@@ -140,21 +204,37 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+       manager_(manager->GetWeakPtr()),
+       screen_origin_(manager->screen_origin()),
+       widget_(manager->AllocateWidget()) {
+-  // 11.1: every PlatformWindow is a titled top-level BWindow, including what
+-  // Chrome asked for as a popup. Child windows and transient parents are 11.3.
+-  // remove_standard_frame still selects a borderless look so a custom frame
+-  // is not stacked under a second title bar.
+-  use_native_frame_ = !properties.remove_standard_frame;
++  window_kind_ = HaikuWindowKind(properties);
++  parent_widget_ = properties.parent_widget;
++  activatable_ = properties.activatable;
++  // Transient windows never take Haiku's yellow tab. A normal window follows
++  // remove_standard_frame so a custom frame is not stacked under a second
++  // title bar.
++  use_native_frame_ =
++      !IsTransient() && window_kind_ != HN_WINDOW_POPUP &&
++      !properties.remove_standard_frame;
++  if (window_kind_ == HN_WINDOW_MODAL)
++    use_native_frame_ = !properties.remove_standard_frame;
+   title_ = std::u16string(u"Chromium");
+ 
+   bool picked_default = false;
+   bounds_px_ = delegate_->ConvertRectToPixels(properties.bounds);
+   if (bounds_px_.IsEmpty()) {
+-    bounds_px_ = DefaultBounds(manager->screen_size());
+-    picked_default = true;
++    if (IsTransient() || window_kind_ == HN_WINDOW_POPUP) {
++      // Keep the requested origin. A popup with an empty size still needs a
++      // 1x1 BWindow; the delegate keeps the size Chromium asked for until the
++      // shim reports the frame Haiku applied.
++      if (bounds_px_.width() < 1 || bounds_px_.height() < 1)
++        bounds_px_.set_size(gfx::Size(std::max(1, bounds_px_.width()),
++                                      std::max(1, bounds_px_.height())));
++    } else {
++      bounds_px_ = DefaultBounds(manager->screen_size());
++      picked_default = true;
++    }
+   }
+ 
+   manager->Register(widget_, this);
++  manager->TrackWindow(this);
+   const hn_window_api* api = WindowApi();
+   if (!api) {
+     LOG(ERROR) << "Haiku window API missing while creating a window";
+@@ -162,13 +242,23 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+     gfx::Rect screen = bounds_px_;
+     screen.Offset(screen_origin_.x(), screen_origin_.y());
+     std::string title = base::UTF16ToUTF8(title_);
+-    int rc = api->window_create(
+-        widget_, screen.x(), screen.y(), screen.width(), screen.height(),
+-        title.c_str(), use_native_frame_ ? 1 : 0,
+-        &HaikuWindowManager::OnShimEvent, manager->event_context());
++    hn_window_create_params params = {};
++    params.struct_size = sizeof(params);
++    params.kind = window_kind_;
++    params.parent_widget = static_cast<uint32_t>(parent_widget_);
++    params.activatable = activatable_ ? 1 : 0;
++    params.native_frame = use_native_frame_ ? 1 : 0;
++    params.x = screen.x();
++    params.y = screen.y();
++    params.width = std::max(1, screen.width());
++    params.height = std::max(1, screen.height());
++    params.title = title.c_str();
++    int rc = api->window_create_ex(widget_, &params,
++                                   &HaikuWindowManager::OnShimEvent,
++                                   manager->event_context());
+     shim_created_ = (rc == 0);
+     if (!shim_created_)
+-      LOG(ERROR) << "haiku window_create failed for widget " << widget_;
++      LOG(ERROR) << "haiku window_create_ex failed for widget " << widget_;
+   }
+ 
+   // The delegate may re-enter the window from this call. Registration and the
+@@ -177,15 +267,20 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+   if (picked_default)
+     delegate_->OnBoundsChanged({false});
+   z_order_ = properties.z_order;
+-  if (api && z_order_ != ZOrderLevel::kNormal)
++  // Menus already float as a subset. B_FLOATING_ALL would drop AddToSubset.
++  if (api && z_order_ != ZOrderLevel::kNormal && !IsTransient() &&
++      window_kind_ != HN_WINDOW_MODAL) {
+     api->window_set_floating(widget_, 1);
++  }
+   SetWmMoveResizeHandler(this, this);
+ }
+ 
+ HaikuWindow::~HaikuWindow() {
+   SetWmMoveResizeHandler(this, nullptr);
+   if (HaikuWindowManager* manager = manager_.get()) {
++    manager->DismissTransientChildren(widget_);
+     manager->NoteCaptureLost(this);
++    manager->UntrackWindow(widget_);
+     manager->Unregister(widget_);
+   }
+   // OnAcceleratedWidgetDestroyed must not run while the window is going away.
+@@ -225,6 +320,8 @@ void HaikuWindow::OnShimEvent(const hn_window_event& event) {
+     return;
+   }
+   if (event.kind == HN_WINDOW_EVENT_ACTIVATION) {
++    if (HaikuWindowManager* manager = manager_.get())
++      manager->OnWindowActivation(this, event.active != 0);
+     delegate_->OnActivationChanged(event.active != 0);
+     return;
+   }
+@@ -255,8 +352,16 @@ void HaikuWindow::OnShimEvent(const hn_window_event& event) {
+   if (reported == bounds_px_)
+     return;
+   bool origin_changed = reported.origin() != bounds_px_.origin();
++  bool size_changed = reported.size() != bounds_px_.size();
+   bounds_px_ = reported;
+   delegate_->OnBoundsChanged({origin_changed});
++  // A menu is placed in screen coordinates, so it stays put when Haiku moves
++  // the parent by the tab or the border. Close it, matching the Wayland
++  // server's popup dismissal on toplevel move and resize.
++  if ((origin_changed || size_changed) && !IsTransient()) {
++    if (HaikuWindowManager* manager = manager_.get())
++      manager->DismissTransientChildren(widget_);
++  }
+ }
+ 
+ void HaikuWindow::Show(bool inactive) {
+@@ -270,6 +375,10 @@ void HaikuWindow::Show(bool inactive) {
+ 
+ void HaikuWindow::Hide() {
+   visible_ = false;
++  if (!IsTransient()) {
++    if (HaikuWindowManager* manager = manager_.get())
++      manager->DismissTransientChildren(widget_);
++  }
+   if (const hn_window_api* api = WindowApi())
+     api->window_hide(widget_);
+ }
+@@ -285,7 +394,7 @@ bool HaikuWindow::IsVisible() const {
+ void HaikuWindow::PrepareForShutdown() {}
+ 
+ void HaikuWindow::SetBoundsInPixels(const gfx::Rect& bounds) {
+-  if (bounds.IsEmpty() || bounds == bounds_px_)
++  if (bounds == bounds_px_)
+     return;
+   // Leave bounds_px_ unchanged until the shim reports the size Haiku applied.
+   // WindowTreeHostPlatform updates its compositor size only from
+@@ -296,8 +405,11 @@ void HaikuWindow::SetBoundsInPixels(const gfx::Rect& bounds) {
+     return;
+   gfx::Rect screen = bounds;
+   screen.Offset(screen_origin_.x(), screen_origin_.y());
+-  api->window_set_bounds(widget_, screen.x(), screen.y(), screen.width(),
+-                         screen.height());
++  // BWindow cannot be smaller than 1x1. bounds_px_ stays at the size Chromium
++  // asked for until the shim reports what Haiku applied.
++  api->window_set_bounds(widget_, screen.x(), screen.y(),
++                         std::max(1, screen.width()),
++                         std::max(1, screen.height()));
+ }
+ 
+ gfx::Rect HaikuWindow::GetBoundsInPixels() const {
+@@ -389,6 +501,8 @@ void HaikuWindow::Deactivate() {
+ }
+ 
+ void HaikuWindow::SetUseNativeFrame(bool use_native_frame) {
++  if (IsTransient())
++    return;
+   if (use_native_frame_ == use_native_frame)
+     return;
+   use_native_frame_ = use_native_frame;
+@@ -397,9 +511,29 @@ void HaikuWindow::SetUseNativeFrame(bool use_native_frame) {
+ }
+ 
+ bool HaikuWindow::ShouldUseNativeFrame() const {
++  if (IsTransient())
++    return false;
+   return use_native_frame_;
+ }
+ 
++bool HaikuWindow::CanSetDecorationInsets() const {
++  return false;
++}
++
++bool HaikuWindow::IsTransient() const {
++  return HaikuWindowKindIsTransient(window_kind_);
++}
++
++void HaikuWindow::RequestClose() {
++  if (capture_)
++    ForceReleaseCapture(false);
++  delegate_->OnCloseRequest();
++}
++
++void HaikuWindow::NoteParentGone() {
++  parent_widget_ = gfx::kNullAcceleratedWidget;
++}
++
+ void HaikuWindow::SetCursor(scoped_refptr<PlatformCursor> cursor) {
+   ApplyCursor(std::move(cursor));
+ }
+@@ -456,6 +590,8 @@ void HaikuWindow::SizeConstraintsChanged() {
+ 
+ void HaikuWindow::SetZOrderLevel(ZOrderLevel order) {
+   z_order_ = order;
++  if (IsTransient() || window_kind_ == HN_WINDOW_MODAL)
++    return;
+   if (const hn_window_api* api = WindowApi())
+     api->window_set_floating(widget_, order == ZOrderLevel::kNormal ? 0 : 1);
+ }
+@@ -608,6 +744,10 @@ void HaikuWindow::DispatchState(const hn_window_event& event) {
+   // compositor on kMinimized; occlusion makes the page visibility hidden too.
+   if (next == PlatformWindowState::kMinimized) {
+     delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kOccluded);
++    if (!IsTransient()) {
++      if (HaikuWindowManager* manager = manager_.get())
++        manager->DismissTransientChildren(widget_);
++    }
+   } else if (old == PlatformWindowState::kMinimized) {
+     delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kVisible);
+   }
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 676ca4fb46b..84801c6aaf3 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -19,6 +19,7 @@
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/haiku_native/haiku_native_api.h"
++#include "ui/ozone/platform/haiku/haiku_popup.h"
+ #include "ui/platform_window/platform_window.h"
+ #include "ui/platform_window/platform_window_delegate.h"
+ #include "ui/platform_window/platform_window_init_properties.h"
+@@ -50,6 +51,17 @@ class HaikuWindowManager {
+   // Moves capture to |window|. The previous owner gets OnLostCapture.
+   void SetCaptureWindow(HaikuWindow* window);
+   void NoteCaptureLost(HaikuWindow* window);
++  HaikuWindow* capture_window() const { return capture_; }
++
++  void TrackWindow(HaikuWindow* window);
++  void UntrackWindow(gfx::AcceleratedWidget id);
++  const HaikuPopupGraph& popups() const { return popups_; }
++
++  // Close transient descendants of |parent|, deepest first. Modal dialogs stay.
++  void DismissTransientChildren(gfx::AcceleratedWidget parent);
++  // Parent lost activation. Dismiss only when the newly active window is not
++  // a descendant (a bubble or a submenu taking focus must not close itself).
++  void OnWindowActivation(HaikuWindow* window, bool active);
+ 
+   // Passed to the shim as the callback context. Stable for the manager life.
+   void* event_context() { return &event_target_; }
+@@ -71,14 +83,17 @@ class HaikuWindowManager {
+   uint32_t next_widget_ = 1;
+   std::map<gfx::AcceleratedWidget, raw_ptr<HaikuWindow>> windows_;
+   raw_ptr<HaikuWindow> capture_ = nullptr;
++  HaikuPopupGraph popups_;
++  gfx::AcceleratedWidget active_widget_ = gfx::kNullAcceleratedWidget;
+   EventTarget event_target_;
+   base::WeakPtrFactory<HaikuWindowManager> weak_factory_{this};
+ };
+ 
+-// One top-level BWindow, created through the shim. Popups are top-level too
+-// (phase 11.3). Keyboard, mouse, cursors and window state go through the
+-// version-2 window API. WmMoveResizeHandler drives borderless move/resize;
+-// the default frame is still Haiku's titled window.
++// One BWindow, created through the shim. Popups, menus, tooltips, bubbles and
++// drags are borderless floating windows (phase 11.3). Keyboard, mouse, cursors
++// and window state go through the window API. WmMoveResizeHandler drives
++// borderless move/resize; the default frame of a normal window is still
++// Haiku's titled window.
+ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+  public:
+   HaikuWindow(PlatformWindowDelegate* delegate,
+@@ -124,6 +139,7 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+   void Deactivate() override;
+   void SetUseNativeFrame(bool use_native_frame) override;
+   bool ShouldUseNativeFrame() const override;
++  bool CanSetDecorationInsets() const override;
+   void SetCursor(scoped_refptr<PlatformCursor> cursor) override;
+   void MoveCursorTo(const gfx::Point& location) override;
+   void ConfineCursorToBounds(const gfx::Rect& bounds) override;
+@@ -144,6 +160,13 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+   // Another window took capture, or the shim reported it lost.
+   void ForceReleaseCapture(bool from_shim);
+ 
++  gfx::AcceleratedWidget parent_widget() const { return parent_widget_; }
++  uint32_t window_kind() const { return window_kind_; }
++  bool IsTransient() const;
++  // Ask Chromium to close this popup. OnCloseRequest may delete |this|.
++  void RequestClose();
++  void NoteParentGone();
++
+  private:
+   const hn_window_api* WindowApi() const;
+   void PushTitleToShim();
+@@ -165,6 +188,9 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+   bool use_native_frame_ = true;
+   bool shim_created_ = false;
+   bool capture_ = false;
++  bool activatable_ = true;
++  uint32_t window_kind_ = HN_WINDOW_NORMAL;
++  gfx::AcceleratedWidget parent_widget_ = gfx::kNullAcceleratedWidget;
+   PlatformWindowState state_ = PlatformWindowState::kNormal;
+   ZOrderLevel z_order_ = ZOrderLevel::kNormal;
+ };
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.cc b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+index 17abe41ab1a..8383c1e3ce3 100644
+--- a/ui/ozone/platform/haiku/ozone_platform_haiku.cc
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+@@ -173,7 +173,7 @@ class OzonePlatformHaiku : public OzonePlatform {
+     if (!initialized) {
+       // System title bar, not Chrome's custom frame.
+       properties->custom_frame_pref_default = false;
+-      // 11.3 needs a parent hint. The flag does not create child windows yet.
++      // Parent widget is the AddToSubset target for popups and modal dialogs.
+       properties->set_parent_for_non_top_level_windows = true;
+       // Default is true, which would make Views skip its own drag image and
+       // hide the missing 11.4 path.
+@@ -210,9 +210,9 @@ class OzonePlatformHaiku : public OzonePlatform {
+     if (!api) {
+       LOG(ERROR)
+           << "Haiku native platform needs libchromium_haiku_native.so with "
+-             "the window API (HN_API_VERSION >= 6). This chrome was built "
+-             "with --ozone-platform=haiku, but the loaded shim is missing or "
+-             "older. Launch without that flag still uses Wayland.";
++             "the window API (HN_WINDOW_API_VERSION >= 3). This chrome was "
++             "built with --ozone-platform=haiku, but the loaded shim is "
++             "missing or older. Launch without that flag still uses Wayland.";
+       return false;
+     }
+     int started = api->app_start();
+diff --git a/ui/shell_dialogs/select_file_dialog_haiku.cc b/ui/shell_dialogs/select_file_dialog_haiku.cc
+index 8ab5576d384..d1b9394715e 100644
+--- a/ui/shell_dialogs/select_file_dialog_haiku.cc
++++ b/ui/shell_dialogs/select_file_dialog_haiku.cc
+@@ -15,6 +15,8 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "ui/aura/window.h"
++#include "ui/aura/window_tree_host.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/haiku_native/haiku_native.h"
+ #include "ui/shell_dialogs/select_file_policy.h"
+@@ -168,6 +170,18 @@ void SelectFileDialogHaiku::SelectFileImpl(
+   request.ext_groups = group_ptrs.empty() ? nullptr : group_ptrs.data();
+   request.ext_group_count = static_cast<int>(group_ptrs.size());
+   request.parent_hint = HN_PARENT_NONE;
++  request.parent_widget = 0;
++  // Aura widget id. On --ozone-platform=haiku this is the shim window id.
++  // On Wayland the id is not in the shim registry, and the panel stays
++  // app-modal.
++  if (owning_window && owning_window->GetHost()) {
++    gfx::AcceleratedWidget widget =
++        owning_window->GetHost()->GetAcceleratedWidget();
++    if (widget != gfx::kNullAcceleratedWidget) {
++      request.parent_widget = static_cast<uint32_t>(widget);
++      request.parent_hint = HN_PARENT_ACTIVE_WINDOW;
++    }
++  }
+ 
+   auto* pending = new Pending{scoped_refptr<SelectFileDialogHaiku>(this),
+                               base::SequencedTaskRunner::GetCurrentDefault()};
+-- 
+2.53.0
+

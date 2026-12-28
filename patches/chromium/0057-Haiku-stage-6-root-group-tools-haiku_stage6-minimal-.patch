@@ -1,0 +1,30 @@
+From 199883f84630849648084bf603d3cf6b1b7db4ca Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 19:20:30 +0700
+Subject: [PATCH 057/129] Haiku: stage 6 root group //tools/haiku_stage6
+ (minimal chrome, ADR-0017)
+
+Reviewed patch; gn-work/stage6/regen-gn-edits.sh in haiku-port is only a rebase helper to re-derive and diff it.
+---
+ tools/haiku_stage6/BUILD.gn | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+ create mode 100644 tools/haiku_stage6/BUILD.gn
+
+diff --git a/tools/haiku_stage6/BUILD.gn b/tools/haiku_stage6/BUILD.gn
+new file mode 100644
+index 00000000000..c2feb445b30
+--- /dev/null
++++ b/tools/haiku_stage6/BUILD.gn
+@@ -0,0 +1,9 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Root group for the Haiku stage 6 build: minimal full chrome on Ozone-Wayland (ADR-0017).
++# gn gen --root-target=//tools/haiku_stage6 --root-pattern=//tools/haiku_stage6
++group("haiku_stage6") {
++  deps = [ "//chrome" ]
++}
+-- 
+2.53.0
+

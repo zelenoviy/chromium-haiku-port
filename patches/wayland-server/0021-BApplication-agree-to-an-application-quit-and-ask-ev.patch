@@ -1,0 +1,94 @@
+From d09a5275ded7769a44e049a4b27ff0f33f8c3e0e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 21 Dec 2026 10:21:53 +0700
+Subject: [PATCH] BApplication: agree to an application quit and ask every
+ window to close
+
+At shutdown the registrar sends B_QUIT_REQUESTED to the application, and
+BApplication::QuitRequested() asks every window through QuitRequested().
+WaylandWindow::QuitRequested() sends xdg_toplevel.close to the client and
+returns false, because the client decides and destroys the window itself.
+BApplication then returns false, and the registrar takes that reply as a
+refusal and cancels the shutdown with the dialog that the app prevents it,
+although the client closes its windows and exits (hey <team> quit gets the
+reply result FALSE, then chrome exits).
+
+Application::DispatchMessage() now handles B_QUIT_REQUESTED addressed to the
+application itself: it posts B_QUIT_REQUESTED to every window, which makes
+each WaylandWindow send xdg_toplevel.close as before, and replies result
+TRUE when the sender waits or the message is the registrar's shutdown
+request. It does not quit the BApplication: returning true from
+QuitRequested() would end the application loop and disconnect the team from
+app_server while the windows still exist, which crashed chrome in a test.
+The client closes its windows and exits by itself. The close button of a
+window still goes to the window only.
+---
+ WaylandServer.cpp | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/WaylandServer.cpp b/WaylandServer.cpp
+index c69b8db..e4331ed 100644
+--- a/WaylandServer.cpp
++++ b/WaylandServer.cpp
+@@ -28,6 +28,8 @@
+ #include <new>
+ 
+ #include <Application.h>
++#include <Window.h>
++#include <Message.h>
+ #include <String.h>
+ #include <File.h>
+ #include <OS.h>
+@@ -86,6 +88,7 @@ public:
+ 
+ 	thread_id Run() override;
+ 	void MessageReceived(BMessage *msg) override;
++	void DispatchMessage(BMessage *msg, BHandler *target) override;
+ };
+ 
+ Application::Application(const char *signature): BApplication(signature)
+@@ -102,6 +105,41 @@ thread_id Application::Run()
+ 	return BLooper::Run();
+ }
+ 
++void Application::DispatchMessage(BMessage *msg, BHandler *target)
++{
++	if (msg->what != B_QUIT_REQUESTED || target != this) {
++		BApplication::DispatchMessage(msg, target);
++		return;
++	}
++	// A quit of the whole application: the registrar at shutdown (B_QUIT_REQUESTED
++	// with "_shutdown_"), "hey <app> quit", or the Deskbar. BApplication asks every
++	// window through QuitRequested(). WaylandWindow answers the close by sending
++	// xdg_toplevel.close to the client and returns false, because the client
++	// decides and destroys the window itself. BApplication then returns false too,
++	// and the registrar takes that reply as a refusal and cancels the shutdown
++	// ("<app> is preventing the shutdown"), although the client closes its windows
++	// and exits.
++	// So ask every window to close the same way the close button does, reply that
++	// the application agrees to quit, and do not quit the BApplication: ending its
++	// loop disconnects the team from app_server while the windows still exist.
++	// The client closes its windows and exits by itself. The close button of a
++	// window still goes to the window only.
++	int32 count = CountWindows();
++	for (int32 i = 0; i < count; i++) {
++		BWindow *window = WindowAt(i);
++		if (window != NULL)
++			window->PostMessage(B_QUIT_REQUESTED);
++	}
++	bool shutdown;
++	if (msg->IsSourceWaiting()
++		|| (msg->FindBool("_shutdown_", &shutdown) == B_OK && shutdown)) {
++		BMessage reply(B_REPLY);
++		reply.AddBool("result", true);
++		reply.AddInt32("thread", find_thread(NULL));
++		msg->SendReply(&reply);
++	}
++}
++
+ void Application::MessageReceived(BMessage *msg)
+ {
+ 	switch (msg->what) {
+-- 
+2.53.0
+

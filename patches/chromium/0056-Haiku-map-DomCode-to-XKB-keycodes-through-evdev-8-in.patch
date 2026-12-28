@@ -1,0 +1,90 @@
+From cca90a92db5d421234cf1a1fdefe7af1a0fe934c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 16:09:52 +0700
+Subject: [PATCH 056/129] Haiku: map DomCode to XKB keycodes through evdev+8 in
+ the xkb layout engine (stage 5.7)
+
+On Haiku the native keycode is the USB usage, not the XKB keycode, so
+XkbEvdevCodes::DomCodeToXkbKeyCode and the keysym-to-DomCode lookups never
+matched the keymap sent by the Wayland server: every key had key=Unidentified
+and no text was typed. Use KeycodeConverter::DomCodeToXkbKeycode /
+XkbKeycodeToDomCode on Haiku. Linux code path unchanged.
+---
+ ui/events/ozone/layout/xkb/xkb_evdev_codes.cc   |  8 ++++++++
+ .../layout/xkb/xkb_keyboard_layout_engine.cc    | 17 +++++++++++++++--
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/ui/events/ozone/layout/xkb/xkb_evdev_codes.cc b/ui/events/ozone/layout/xkb/xkb_evdev_codes.cc
+index af43d4b1768..885409588d8 100644
+--- a/ui/events/ozone/layout/xkb/xkb_evdev_codes.cc
++++ b/ui/events/ozone/layout/xkb/xkb_evdev_codes.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/events/ozone/layout/xkb/xkb_evdev_codes.h"
+ 
++#include "build/build_config.h"
+ #include "ui/events/keycodes/dom/keycode_converter.h"
+ 
+ namespace ui {
+@@ -17,9 +18,16 @@ XkbEvdevCodes::~XkbEvdevCodes() {
+ }
+ 
+ xkb_keycode_t XkbEvdevCodes::DomCodeToXkbKeyCode(DomCode dom_code) const {
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku's native keycodes are USB usages; the Wayland server speaks evdev,
++  // XKB keycode = evdev + 8.
++  return static_cast<xkb_keycode_t>(
++      KeycodeConverter::DomCodeToXkbKeycode(dom_code));
++#else
+   // This assumes KeycodeConverter has been built with evdev/xkb codes.
+   return static_cast<xkb_keycode_t>(
+       KeycodeConverter::DomCodeToNativeKeycode(dom_code));
++#endif
+ }
+ 
+ }  // namespace ui
+diff --git a/ui/events/ozone/layout/xkb/xkb_keyboard_layout_engine.cc b/ui/events/ozone/layout/xkb/xkb_keyboard_layout_engine.cc
+index ef934cfd96a..2ed10be5d6f 100644
+--- a/ui/events/ozone/layout/xkb/xkb_keyboard_layout_engine.cc
++++ b/ui/events/ozone/layout/xkb/xkb_keyboard_layout_engine.cc
+@@ -34,6 +34,19 @@
+ 
+ namespace ui {
+ 
++namespace {
++// XKB keycode (as in the Wayland keymap) to DomCode. Haiku's native keycodes
++// are USB usages, so go through the evdev + 8 mapping there.
++DomCode XkbKeycodeToDomCodeForLayout(xkb_keycode_t xkb_keycode) {
++#if BUILDFLAG(IS_HAIKU)
++  return KeycodeConverter::XkbKeycodeToDomCode(xkb_keycode);
++#else
++  return KeycodeConverter::NativeKeycodeToDomCode(xkb_keycode);
++#endif
++}
++}  // namespace
++
++
+ namespace {
+ 
+ typedef base::OnceCallback<void(const std::string&,
+@@ -1021,7 +1034,7 @@ DomCode XkbKeyboardLayoutEngine::GetDomCodeByKeysym(
+     // If modifier is not given, use the first entry, which is smallest keycode.
+     // This is just for backward compatibility.
+     if (!modifiers.has_value())
+-      return KeycodeConverter::NativeKeycodeToDomCode(range.first->xkb_keycode);
++      return XkbKeycodeToDomCodeForLayout(range.first->xkb_keycode);
+     xkb_mod_mask_t xkb_modifiers =
+         xkb_modifier_converter_.MaskFromNames(*modifiers);
+     // Note: value is already in the lexicographical order, so smaller keycode
+@@ -1042,7 +1055,7 @@ DomCode XkbKeyboardLayoutEngine::GetDomCodeByKeysym(
+           xkb_state_key_get_syms(xkb_state.get(), xkb_keycode, &out_keysyms);
+       for (int i = 0; i < num_syms; ++i) {
+         if (UNSAFE_TODO(out_keysyms[i]) == keysym) {
+-          return KeycodeConverter::NativeKeycodeToDomCode(xkb_keycode);
++          return XkbKeycodeToDomCodeForLayout(xkb_keycode);
+         }
+       }
+     }
+-- 
+2.53.0
+

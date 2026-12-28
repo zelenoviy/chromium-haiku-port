@@ -1,0 +1,163 @@
+From 3eaf52d04b6569905ff47a56b8cdd64041e30f51 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 04:34:49 +0700
+Subject: [PATCH 039/129] Haiku: Blink and media platform arms: stack bounds
+ via get_thread_info, desktop AGC, frozen Linux UA/navigator tokens, FontCache
+ DSF (step 4.1)
+
+(cherry picked from commit 7af1e76b3e47ec67fe9686368d41f18872d2429e)
+
+Informed by R Chromium (rainygirl) and qtwebengine-haiku (Jonata Bolzan
+  Loss): Blink stack bounds through get_thread_info.
+Informed by R Chromium (rainygirl): desktop AGC2 configuration in
+  media/webrtc/helpers.cc, FontCache::DeviceScaleFactor.
+Informed by FreeBSD ports www/chromium: the frozen Linux tokens in the User-
+  Agent.
+---
+ components/embedder_support/user_agent_utils.cc |  6 ++++--
+ media/webrtc/helpers.cc                         |  5 +++--
+ .../core/execution_context/navigator_base.cc    |  4 +++-
+ .../blink/renderer/platform/fonts/font_cache.cc |  2 +-
+ .../blink/renderer/platform/fonts/font_cache.h  |  4 ++--
+ .../blink/renderer/platform/wtf/stack_util.cc   | 17 +++++++++++++++++
+ 6 files changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 833293873f5..02ac15f3782 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -260,7 +260,9 @@ std::string GetUserAgentPlatform() {
+   return "";
+ #elif BUILDFLAG(IS_MAC)
+   return "Macintosh; ";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
++  // Haiku uses the frozen Linux tokens (as FreeBSD does); see
++  // GetReducedNavigatorPlatform() in blink's navigator_base.cc.
+   return "X11; ";  // strange, but that's what Firefox uses
+ #elif BUILDFLAG(IS_ANDROID)
+   return "Linux; ";
+@@ -300,7 +302,7 @@ std::string GetUnifiedPlatform() {
+   return "Windows NT 10.0; Win64; x64";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   return "X11; Linux x86_64";
+ #elif BUILDFLAG(IS_IOS)
+   if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
+diff --git a/media/webrtc/helpers.cc b/media/webrtc/helpers.cc
+index 2be0defec93..44fdd8ce75f 100644
+--- a/media/webrtc/helpers.cc
++++ b/media/webrtc/helpers.cc
+@@ -68,12 +68,13 @@ void ConfigAutomaticGainControl(const AudioProcessingSettings& settings,
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+   const bool kInputVolumeAdjustmentOverrideAllowed = true;
+-#elif BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
++  // Haiku has no legacy input volume behaviour to keep behind the feature.
+   const bool kInputVolumeAdjustmentOverrideAllowed = false;
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   // Use AGC2 digital and input volume controller.
+   // TODO(crbug.com/40872787): Remove `kWebRtcAllowInputVolumeAdjustment` safely
+   // and set `input_volume_controller.enabled` true.
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c5ec9..1a05f24fb9e 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -47,7 +47,9 @@ String GetReducedNavigatorPlatform() {
+   return "Win32";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
++  // Haiku reports the frozen Linux token like FreeBSD does: the reduced
++  // platform is a fixed web-compat value, not a description of the system.
+   return kLinuxX86_64;
+ #elif BUILDFLAG(IS_IOS)
+   return "iPhone";
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_party/blink/renderer/platform/fonts/font_cache.cc
+index 36cc5f5ab54..fa3ac867f7a 100644
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -87,7 +87,7 @@ const char kMonoEmojiLocale[] = "und-Zsym";
+ extern const char kNotoColorEmojiCompat[] = "Noto Color Emoji Compat";
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ float FontCache::device_scale_factor_ = 1.0;
+ #endif
+ 
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache.h b/third_party/blink/renderer/platform/fonts/font_cache.h
+index a93983864b6..3f5686d3af5 100644
+--- a/third_party/blink/renderer/platform/fonts/font_cache.h
++++ b/third_party/blink/renderer/platform/fonts/font_cache.h
+@@ -150,7 +150,7 @@ class PLATFORM_EXPORT FontCache final {
+ 
+   static void MaybePreloadSystemFonts();
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   // These are needed for calling QueryRenderStyleForStrike, since
+   // gfx::GetFontRenderParams makes distinctions based on DSF.
+   static float DeviceScaleFactor() { return device_scale_factor_; }
+@@ -328,7 +328,7 @@ class PLATFORM_EXPORT FontCache final {
+   static int32_t status_font_height_;
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   static float device_scale_factor_;
+ #endif
+ 
+diff --git a/third_party/blink/renderer/platform/wtf/stack_util.cc b/third_party/blink/renderer/platform/wtf/stack_util.cc
+index 975302fa56c..c91aa65eacd 100644
+--- a/third_party/blink/renderer/platform/wtf/stack_util.cc
++++ b/third_party/blink/renderer/platform/wtf/stack_util.cc
+@@ -20,6 +20,9 @@
+ #include <winnt.h>
+ #elif BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
+ #include <pthread.h>
++#if BUILDFLAG(IS_HAIKU)
++#include <OS.h>
++#endif
+ #if defined(__GLIBC__)
+ extern "C" void* __libc_stack_end;  // NOLINT
+ #endif
+@@ -141,6 +144,15 @@ size_t GetUnderestimatedStackSize() {
+     thread_stack_size = ThreadStackSize();
+   }
+   return thread_stack_size;
++#elif BUILDFLAG(IS_HAIKU)
++  // No pthread_getattr_np() on Haiku; the kernel reports the stack area of
++  // every thread, the main thread included.
++  thread_info info;
++  if (get_thread_info(find_thread(nullptr), &info) != B_OK) {
++    return 512 * 1024;  // Same conservative fallback as above.
++  }
++  return static_cast<size_t>(static_cast<uint8_t*>(info.stack_end) -
++                             static_cast<uint8_t*>(info.stack_base));
+ #else
+ #error "Stack frame size estimation not supported on this platform."
+   return 0;
+@@ -204,6 +216,11 @@ void* GetStackStartImpl() {
+   ::GetCurrentThreadStackLimits(&low_limit, &high_limit);
+   return reinterpret_cast<void*>(high_limit);
+ #endif
++#elif BUILDFLAG(IS_HAIKU)
++  // Stacks grow down, so the start is the high end of the stack area.
++  thread_info info;
++  CHECK_EQ(get_thread_info(find_thread(nullptr), &info), B_OK);
++  return info.stack_end;
+ #else
+ #error Unsupported getStackStart on this platform.
+ #endif
+-- 
+2.53.0
+

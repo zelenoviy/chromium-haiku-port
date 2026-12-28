@@ -1,0 +1,21 @@
+From 4a23b917441637c3b1ce67445405d113481ca6ea Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 13:57:08 +0700
+Subject: [PATCH 011/129] Haiku: point third_party/perfetto at its haiku-port
+ branch (local gitlink)
+
+(cherry picked from commit 791c97ce507e08d4df9e864e9a71e3c201efa342)
+---
+ third_party/perfetto | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/third_party/perfetto b/third_party/perfetto
+index b6533c5df14..c09368fbebc 160000
+--- a/third_party/perfetto
++++ b/third_party/perfetto
+@@ -1 +1 @@
+-Subproject commit b6533c5df1422eae58d2d3212510d47483d2631c
++Subproject commit c09368fbebca7228368353e330a7ceaa26b1ccf6
+-- 
+2.53.0
+

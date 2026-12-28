@@ -1,0 +1,28 @@
+From d46b498306b064dfb5dfd3b414006b708160ee7e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:26:47 +0700
+Subject: [PATCH 069/129] Haiku: enterprise_watermark on by default for Haiku
+
+chrome/browser/enterprise data_protection_ui_controller.cc is built whatever enterprise_watermark says
+and includes the watermark mojom, so the flag cannot be turned off for //chrome; Haiku joins the
+desktop default (stage-6.1 feature-flag patch 0061 style).
+---
+ components/enterprise/buildflags/buildflags.gni | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/components/enterprise/buildflags/buildflags.gni b/components/enterprise/buildflags/buildflags.gni
+index 21ff7600411..3cceb921ba7 100644
+--- a/components/enterprise/buildflags/buildflags.gni
++++ b/components/enterprise/buildflags/buildflags.gni
+@@ -22,7 +22,7 @@ declare_args() {
+ 
+   # Indicates support for watermark.
+   enterprise_watermark =
+-      (is_win || is_mac || is_linux || is_chromeos || is_ios) && !is_castos
++      (is_win || is_mac || is_linux || is_haiku || is_chromeos || is_ios) && !is_castos
+ 
+   enterprise_screenshot_protection = is_win || is_mac || is_ios || is_android
+ 
+-- 
+2.53.0
+

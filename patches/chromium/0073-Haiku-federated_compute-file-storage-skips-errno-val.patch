@@ -1,0 +1,48 @@
+From bf85e7d07a08d50a050520b53158fdabeda65692 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:56:08 +0700
+Subject: [PATCH 073/129] Haiku: federated_compute file-storage skips errno
+ values Haiku lacks (ENOTBLK, EUSERS, ENONET)
+
+Same approach as the FreeBSD port (they extend the ENONET guard); Haiku has none of the three.
+
+Informed by FreeBSD ports www/chromium: the extended ENONET guard (same one-
+  line approach).
+---
+ .../protodatastore-cpp/src/protostore/file-storage.cc       | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/third_party/federated_compute/third_party/protodatastore-cpp/src/protostore/file-storage.cc b/third_party/federated_compute/third_party/protodatastore-cpp/src/protostore/file-storage.cc
+index 7ffe8244ec6..7cba044f6b4 100644
+--- a/third_party/federated_compute/third_party/protodatastore-cpp/src/protostore/file-storage.cc
++++ b/third_party/federated_compute/third_party/protodatastore-cpp/src/protostore/file-storage.cc
+@@ -71,7 +71,7 @@ absl::Status IOError(absl::string_view context) {
+     case EBUSY:       // Device or resource busy
+     case ECHILD:      // No child processes
+     case EISCONN:     // Socket is connected
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__HAIKU__)
+     case ENOTBLK:     // Block device required
+ #endif
+     case ENOTCONN:    // The socket is not connected
+@@ -93,7 +93,7 @@ absl::Status IOError(absl::string_view context) {
+     case ENODATA:  // No message is available on the STREAM read queue
+     case ENOMEM:   // Not enough space
+     case ENOSR:    // No STREAM resources
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__HAIKU__)
+     case EUSERS:   // Too many users
+ #endif
+       return absl::ResourceExhaustedError(message);
+@@ -130,7 +130,7 @@ absl::Status IOError(absl::string_view context) {
+     case ENETUNREACH:   // Network unreachable
+     case ENOLCK:        // No locks available
+     case ENOLINK:       // Link has been severed
+-#if !(defined(__APPLE__) || defined(__FreeBSD__) || defined(_WIN32))
++#if !(defined(__APPLE__) || defined(__FreeBSD__) || defined(_WIN32) || defined(__HAIKU__))
+     case ENONET:  // Machine is not on the network
+ #endif
+       return absl::UnavailableError(message);
+-- 
+2.53.0
+

@@ -1,0 +1,268 @@
+From d18c91eaaea76ae71cfdbdeb5cede06adef7ccc6 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 22:54:50 +0700
+Subject: [PATCH 081/129] haiku: link round 5: Linux Aura host and frame
+ helpers in ui/views, shell_integration_linux window-identity helpers
+
+---
+ chrome/browser/shell_integration_haiku.cc     | 70 +++++++++++++++++++
+ .../browser/ui/views/chrome_views_delegate.h  |  2 -
+ .../ui/views/chrome_views_delegate_linux.cc   |  8 +--
+ ui/native_theme/native_theme.h                |  2 +-
+ ui/native_theme/native_theme_base.cc          |  2 +-
+ ui/views/BUILD.gn                             | 10 +--
+ ui/views/views_delegate.cc                    |  2 +-
+ ui/views/views_delegate.h                     |  2 +-
+ .../desktop_window_tree_host_platform.cc      |  4 +-
+ ui/views/window/frame_background.cc           |  2 +-
+ 10 files changed, 84 insertions(+), 20 deletions(-)
+
+diff --git a/chrome/browser/shell_integration_haiku.cc b/chrome/browser/shell_integration_haiku.cc
+index 53e0a77fda6..319179cf046 100644
+--- a/chrome/browser/shell_integration_haiku.cc
++++ b/chrome/browser/shell_integration_haiku.cc
+@@ -2,9 +2,20 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include <memory>
+ #include <string>
+ 
++#include "base/callback_list.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/i18n/file_util_icu.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
+ #include "chrome/browser/shell_integration.h"
++#include "chrome/browser/shell_integration_linux.h"
++#include "chrome/common/chrome_switches.h"
++#include "content/public/browser/browser_thread.h"
+ #include "url/gurl.h"
+ 
+ // Haiku: default browser / URL handler registration is postponed (native way:
+@@ -52,3 +63,62 @@ DefaultWebClientSetPermission GetPlatformSpecificDefaultWebClientSetPermission(
+ }  // namespace internal
+ 
+ }  // namespace shell_integration
++
++// The window-identity helpers that BrowserNativeWidgetAuraLinux needs. Haiku has
++// no .desktop files, so there are no per-profile desktop entries and the names
++// are fixed strings instead of desktop file names.
++namespace shell_integration_linux {
++
++namespace {
++
++base::RepeatingCallbackList<void(const base::FilePath&)>&
++PerProfileDesktopEntryChangedCallbacks() {
++  static base::NoDestructor<
++      base::RepeatingCallbackList<void(const base::FilePath&)>>
++      callbacks;
++  return *callbacks;
++}
++
++}  // namespace
++
++std::string GetProgramClassName() {
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  std::string user_data_dir =
++      command_line.GetSwitchValueNative(switches::kUserDataDir);
++  return user_data_dir.empty() ? "chromium"
++                               : "chromium (" + user_data_dir + ")";
++}
++
++std::string GetProgramClassClass() {
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  if (command_line.HasSwitch(switches::kWmClass)) {
++    return command_line.GetSwitchValueASCII(switches::kWmClass);
++  }
++  return "Chromium";
++}
++
++std::string GetWMClassFromAppName(std::string app_name) {
++  base::i18n::ReplaceIllegalCharactersInPath(&app_name, '_');
++  base::TrimString(app_name, "_", &app_name);
++  return app_name;
++}
++
++std::string GetXdgAppIdForWebApp(std::string app_name,
++                                 const base::FilePath& profile_path) {
++  return "chromium-" + GetWMClassFromAppName(std::move(app_name));
++}
++
++std::string GetInstalledPerProfileDesktopId(
++    const base::FilePath& profile_path) {
++  return std::string();
++}
++
++base::CallbackListSubscription RegisterPerProfileDesktopEntryChangedCallback(
++    base::RepeatingCallback<void(const base::FilePath&)> callback) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  return PerProfileDesktopEntryChangedCallbacks().Add(std::move(callback));
++}
++
++}  // namespace shell_integration_linux
+diff --git a/chrome/browser/ui/views/chrome_views_delegate.h b/chrome/browser/ui/views/chrome_views_delegate.h
+index ccae08af663..d389d3083b2 100644
+--- a/chrome/browser/ui/views/chrome_views_delegate.h
++++ b/chrome/browser/ui/views/chrome_views_delegate.h
+@@ -54,8 +54,6 @@ class ChromeViewsDelegate : public views::ViewsDelegate {
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   bool WindowManagerProvidesTitleBar(bool maximized) override;
+-#endif
+-#if BUILDFLAG(IS_LINUX)  // views::ViewsDelegate has no default window icon on Haiku.
+   gfx::ImageSkia* GetDefaultWindowIcon() const override;
+ #endif
+ 
+diff --git a/chrome/browser/ui/views/chrome_views_delegate_linux.cc b/chrome/browser/ui/views/chrome_views_delegate_linux.cc
+index 4835c7c9dda..cbab57a0b00 100644
+--- a/chrome/browser/ui/views/chrome_views_delegate_linux.cc
++++ b/chrome/browser/ui/views/chrome_views_delegate_linux.cc
+@@ -44,7 +44,7 @@ bool WindowManagerDrawsTitleBarOverMaximizedWindows() {
+   return desktop_env == base::nix::DESKTOP_ENVIRONMENT_UNITY;
+ }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ int GetWindowIconResourceId() {
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   switch (chrome::GetChannel()) {
+@@ -58,7 +58,7 @@ int GetWindowIconResourceId() {
+ #endif
+   return IDR_PRODUCT_LOGO_128;
+ }
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ NativeWidgetType GetNativeWidgetTypeForInitParams(
+     const views::Widget::InitParams& params) {
+@@ -102,12 +102,12 @@ views::NativeWidget* ChromeViewsDelegate::CreateNativeWidget(
+                               delegate);
+ }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ gfx::ImageSkia* ChromeViewsDelegate::GetDefaultWindowIcon() const {
+   ui::ResourceBundle& rb = ui::ResourceBundle::GetSharedInstance();
+   return rb.GetImageSkiaNamed(GetWindowIconResourceId());
+ }
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ bool ChromeViewsDelegate::WindowManagerProvidesTitleBar(bool maximized) {
+   // On Ubuntu Unity, the system always provides a title bar for
+diff --git a/ui/native_theme/native_theme.h b/ui/native_theme/native_theme.h
+index 5d29b7bd2d2..201590afba5 100644
+--- a/ui/native_theme/native_theme.h
++++ b/ui/native_theme/native_theme.h
+@@ -64,7 +64,7 @@ class COMPONENT_EXPORT(NATIVE_THEME) NativeTheme {
+   // A part being sized or painted.
+   enum Part {
+     kCheckbox,
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     kFrameTopArea,
+ #endif
+     kInnerSpinButton,
+diff --git a/ui/native_theme/native_theme_base.cc b/ui/native_theme/native_theme_base.cc
+index 40cead38299..1b49118bdbd 100644
+--- a/ui/native_theme/native_theme_base.cc
++++ b/ui/native_theme/native_theme_base.cc
+@@ -167,7 +167,7 @@ void NativeThemeBase::PaintImpl(cc::PaintCanvas* canvas,
+                     std::get<ButtonExtraParams>(extra_params), dark_mode,
+                     contrast, accent_color);
+       break;
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     case kFrameTopArea:
+       PaintFrameTopArea(canvas, state, rect,
+                         std::get<FrameTopAreaExtraParams>(extra_params));
+diff --git a/ui/views/BUILD.gn b/ui/views/BUILD.gn
+index 55818e436da..9fd3695ed00 100644
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -709,12 +709,8 @@ component("views") {
+     ]
+   }
+ 
+-  if (is_haiku) {
+-    # Haiku: same menu config as Linux on Ozone (bubble border only).
+-    sources += [ "controls/menu/menu_config_linux.cc" ]
+-  }
+-
+-  if (is_linux) {
++  if (is_linux || is_haiku) {
++    # Haiku: the Linux frame/menu code on Ozone-Wayland.
+     public_deps += [ "//ui/linux:linux_ui" ]
+     deps += [ "//ui/base/ime/linux" ]
+     public += [
+@@ -979,7 +975,7 @@ component("views") {
+         public += [ "widget/desktop_aura/desktop_screen_ozone.h" ]
+         sources += [ "widget/desktop_aura/desktop_screen_ozone.cc" ]
+       }
+-      if (is_linux) {
++      if (is_linux || is_haiku) {
+         public += [ "widget/desktop_aura/desktop_window_tree_host_linux.h" ]
+         sources += [
+           "widget/desktop_aura/desktop_window_tree_host_linux.cc",
+diff --git a/ui/views/views_delegate.cc b/ui/views/views_delegate.cc
+index 90fdd14e459..e6b2fe1f4e8 100644
+--- a/ui/views/views_delegate.cc
++++ b/ui/views/views_delegate.cc
+@@ -92,7 +92,7 @@ bool ViewsDelegate::IsWindowInMetro(gfx::NativeWindow window) const {
+   return false;
+ }
+ #elif BUILDFLAG(ENABLE_DESKTOP_AURA) && \
+-    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU))
+ gfx::ImageSkia* ViewsDelegate::GetDefaultWindowIcon() const {
+   return nullptr;
+ }
+diff --git a/ui/views/views_delegate.h b/ui/views/views_delegate.h
+index 5505bfb43e2..4ee3e6f751e 100644
+--- a/ui/views/views_delegate.h
++++ b/ui/views/views_delegate.h
+@@ -139,7 +139,7 @@ class VIEWS_EXPORT ViewsDelegate {
+   // environment.
+   virtual bool IsWindowInMetro(gfx::NativeWindow window) const;
+ #elif BUILDFLAG(ENABLE_DESKTOP_AURA) && \
+-    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU))
+   virtual gfx::ImageSkia* GetDefaultWindowIcon() const;
+ #endif
+ 
+diff --git a/ui/views/widget/desktop_aura/desktop_window_tree_host_platform.cc b/ui/views/widget/desktop_aura/desktop_window_tree_host_platform.cc
+index fb96d560d48..f7ca83c016b 100644
+--- a/ui/views/widget/desktop_aura/desktop_window_tree_host_platform.cc
++++ b/ui/views/widget/desktop_aura/desktop_window_tree_host_platform.cc
+@@ -1342,8 +1342,8 @@ bool DesktopWindowTreeHostPlatform::RotateFocusForWidget(
+ ////////////////////////////////////////////////////////////////////////////////
+ // DesktopWindowTreeHost:
+ 
+-// Linux subclasses this host and adds some Linux specific bits.
+-#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
++// Linux (and Haiku) subclass this host and add some Linux specific bits.
++#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_HAIKU)
+ // static
+ DesktopWindowTreeHost* DesktopWindowTreeHost::Create(
+     internal::NativeWidgetDelegate* native_widget_delegate,
+diff --git a/ui/views/window/frame_background.cc b/ui/views/window/frame_background.cc
+index f65d51d7658..dbd28c15302 100644
+--- a/ui/views/window/frame_background.cc
++++ b/ui/views/window/frame_background.cc
+@@ -110,7 +110,7 @@ void FrameBackground::PaintMaximized(gfx::Canvas* canvas,
+                                      int width) const {
+ // Fill the top with the frame color first so we have a constant background
+ // for areas not covered by the theme image.
+-#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && \
++#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)) && \
+     BUILDFLAG(ENABLE_DESKTOP_AURA)
+   ui::NativeTheme::FrameTopAreaExtraParams frame_top_area;
+   frame_top_area.use_custom_frame = use_custom_frame_;
+-- 
+2.53.0
+

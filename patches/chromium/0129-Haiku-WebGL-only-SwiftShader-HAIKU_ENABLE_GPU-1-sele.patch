@@ -1,0 +1,105 @@
+From a9465d2d2c02822b6cc3b0bc4c2a8d81664b71bb Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 03:18:47 +0700
+Subject: [PATCH 129/129] Haiku: WebGL-only SwiftShader (HAIKU_ENABLE_GPU=1
+ selects --use-angle=swiftshader-webgl) with ANGLE, SwiftShader and Vulkan
+ loader Haiku ports
+
+---
+ chrome/BUILD.gn                    |  5 +++++
+ chrome/app/BUILD.gn                |  5 +++++
+ chrome/app/chrome_main_delegate.cc | 15 +++++++++++++++
+ third_party/angle                  |  2 +-
+ third_party/swiftshader            |  2 +-
+ third_party/vulkan-loader/src      |  2 +-
+ 6 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index f068f3ba994..a6a7aff4f79 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -339,6 +339,11 @@ if (!is_android && !is_mac) {
+         data_deps += [ "//components/crash/core/app:chrome_crashpad_handler" ]
+       }
+ 
++      if (is_haiku) {
++        # chrome_main_delegate.cc names --use-angle when HAIKU_ENABLE_GPU is set.
++        deps += [ "//ui/gl" ]
++      }
++
+       ldflags = []
+ 
+       # On Chrome OS builds put priority to the library in the installed
+diff --git a/chrome/app/BUILD.gn b/chrome/app/BUILD.gn
+index 94da2594ed0..40111ac6246 100644
+--- a/chrome/app/BUILD.gn
++++ b/chrome/app/BUILD.gn
+@@ -202,6 +202,11 @@ static_library("test_support") {
+   ]
+   public_deps = [ "//ui/lottie" ]
+ 
++  if (is_haiku) {
++    # chrome_main_delegate.cc names --use-angle when HAIKU_ENABLE_GPU is set.
++    deps += [ "//ui/gl" ]
++  }
++
+   if (is_mac || is_win || is_linux || is_haiku || is_chromeos) {
+     deps += [ "//components/webapps/isolated_web_apps:scheme" ]
+   }
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index d2b3568991d..42be2cd17ed 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -93,6 +93,10 @@
+ #include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/resource/scoped_startup_resource_bundle.h"
+ #include "ui/base/ui_base_switches.h"
++
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/gl/gl_switches.h"
++#endif
+ #include "ui/webui/buildflags.h"
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_CHROMEOS) || \
+@@ -1284,6 +1288,17 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+     if (!getenv("HAIKU_ENABLE_GPU")) {
+       base::CommandLine::ForCurrentProcess()->AppendSwitch(
+           switches::kDisableGpu);
++    } else if (!command_line.HasSwitch(switches::kUseGL) &&
++               !command_line.HasSwitch(switches::kUseANGLE)) {
++      // SwiftShader is the GL on Haiku, not a fallback after a failed
++      // hardware driver. Naming it with --use-angle=swiftshader-webgl is the
++      // existing opt-in that makes IsSwiftShaderAllowed() true without
++      // --enable-unsafe-swiftshader. WebGL-only: compositing and 2D canvas
++      // stay on Skia CPU (software compositing), only WebGL runs on
++      // ANGLE/SwiftShader. Children inherit the switch from the browser.
++      base::CommandLine::ForCurrentProcess()->AppendSwitchASCII(
++          switches::kUseANGLE,
++          gl::kANGLEImplementationSwiftShaderForWebGLName);
+     }
+     // No process sandbox on Haiku until stage 9 (deferred.md "Sandbox"): the
+     // child delegates are stubs, so --no-sandbox is not needed and not passed.
+diff --git a/third_party/angle b/third_party/angle
+index a5d85222cbb..ab3ebb4212e 160000
+--- a/third_party/angle
++++ b/third_party/angle
+@@ -1 +1 @@
+-Subproject commit a5d85222cbb83e902d7e9e096ab8bf6db5f66ae7
++Subproject commit ab3ebb4212eedb244e444ec7eaf57e01189d79d8
+diff --git a/third_party/swiftshader b/third_party/swiftshader
+index cddb5c91b23..6be622d97ad 160000
+--- a/third_party/swiftshader
++++ b/third_party/swiftshader
+@@ -1 +1 @@
+-Subproject commit cddb5c91b23ff70a1f607ea31610aa0d7f4b5ad5
++Subproject commit 6be622d97ad57c8f5023198f5b32735d7eedfe5a
+diff --git a/third_party/vulkan-loader/src b/third_party/vulkan-loader/src
+index f61c41f6b4c..c99002b5130 160000
+--- a/third_party/vulkan-loader/src
++++ b/third_party/vulkan-loader/src
+@@ -1 +1 @@
+-Subproject commit f61c41f6b4c0a2fa3d2b900ab690febbf3235172
++Subproject commit c99002b51300dde08ca5e31a648408e6b489274d
+-- 
+2.53.0
+

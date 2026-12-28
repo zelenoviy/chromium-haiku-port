@@ -1,0 +1,29 @@
+From a4b8d6a1c7182e4e6dbd5bbdda4b7b2acce88d28 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 03:24:59 +0700
+Subject: [PATCH 038/129] Haiku: roll haiku-port submodules (webrtc, dawn,
+ pthreadpool, farmhash, ffmpeg) (step 4.1)
+
+(cherry picked from commit 14bec6932e7a55bd2b146a471807e3296202ce63)
+---
+ third_party/pthreadpool/src | 2 +-
+ third_party/webrtc          | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/third_party/pthreadpool/src b/third_party/pthreadpool/src
+index 15a6644ba1c..3d6a545dd87 160000
+--- a/third_party/pthreadpool/src
++++ b/third_party/pthreadpool/src
+@@ -1 +1 @@
+-Subproject commit 15a6644ba1c45f1acc16ac1e883efc3e56c6bed2
++Subproject commit 3d6a545dd8730d8b4c58fe08a8233a7a7f6436e2
+diff --git a/third_party/webrtc b/third_party/webrtc
+index e4a7ca72d35..b2ce69df42b 160000
+--- a/third_party/webrtc
++++ b/third_party/webrtc
+@@ -1 +1 @@
+-Subproject commit e4a7ca72d35873b589b3b5cb85bb016c60b2534d
++Subproject commit b2ce69df42b5d5d418183229a8211a7546f2164b
+-- 
+2.53.0
+

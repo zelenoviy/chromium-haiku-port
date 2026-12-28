@@ -1,0 +1,30 @@
+From 5ec19c04422a80bb90a128e8fbc3f2d6fa05a786 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sat, 26 Dec 2026 01:07:20 +0700
+Subject: [PATCH] wayland-client: dlopen libchromium_wayland_server_inproc.so
+
+Use a private Chromium-prefixed SONAME for the bundled in-process Wayland
+server so Haiku runtime_loader never collides with a system-installed
+wayland_server package.
+
+Signed-off-by: zelenoviy <zelenoviy@gmail.com>
+---
+ src/wayland-client.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/wayland-client.c b/src/wayland-client.c
+index dfff0ed..d9de516 100644
+--- a/src/wayland-client.c
++++ b/src/wayland-client.c
+@@ -1253,7 +1253,7 @@ wl_display_connect_to_fd(int fd)
+ 		goto err_connection;
+ 
+ #ifdef __HAIKU__
+-	display->ips = dlopen("wayland-server-inproc.so", 0);
++	display->ips = dlopen("libchromium_wayland_server_inproc.so", 0);
+ 	if (display->ips == NULL)
+ 		goto err_connection;
+ 
+-- 
+2.53.0
+

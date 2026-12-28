@@ -1,0 +1,1073 @@
+From 160297d5f71624aabfd8f13202130ddced4b0d44 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:54:18 +0700
+Subject: [PATCH 08/11] kernel/vm: Store the page protections of an area
+ sparsely.
+
+An area with per-page protections kept them in one array of four bits
+per page for the whole area. Changing the protection of a single page
+of a large reservation allocated the array for all of it (128 MB for
+1 TB), and cut_area() reallocated, copied and bit-shifted the array on
+every munmap(), MAP_FIXED mapping and mprotect() that cut the area.
+V8 reserves 1 TB or more as PROT_NONE | MAP_NORESERVE (pointer
+compression cage, sandbox, WebAssembly memories) and then maps and
+protects small pieces of it, so 64 such operations in a 4 TB
+reservation took 3.6 s, and an idle d8 held 220 MB of kernel heap.
+
+Add VMAreaPageProtections. It keeps the protections in chunks of 512
+pages (2 MB), allocated only for chunks in which a page differs from the
+default protection of the area, in an array sorted by chunk index.
+Chunks are indexed relative to the area base at the time the protections
+were created, so resizing or cutting the beginning of an area doesn't
+shift anything: the cut just drops the chunks that are no longer needed
+(Trim), a split hands the second area its chunks (PrepareSplit/Split),
+and fork()/clone use Clone() and Relocate(). Allocations that can fail
+are done in a Prepare step before the state is changed, as with the
+array before.
+
+Only the user protection bits are stored (the kernel bits of a
+protection passed to mprotect() are masked out; they would otherwise
+spill into the neighbouring page's four bits).
+---
+ headers/private/kernel/vm/VMArea.h            |   3 +-
+ src/system/kernel/vm/Jamfile                  |   1 +
+ src/system/kernel/vm/VMArea.cpp               |   7 +-
+ .../kernel/vm/VMAreaPageProtections.cpp       | 419 ++++++++++++++++++
+ src/system/kernel/vm/VMAreaPageProtections.h  | 103 +++++
+ src/system/kernel/vm/vm.cpp                   | 259 ++++-------
+ 6 files changed, 625 insertions(+), 167 deletions(-)
+ create mode 100644 src/system/kernel/vm/VMAreaPageProtections.cpp
+ create mode 100644 src/system/kernel/vm/VMAreaPageProtections.h
+
+diff --git a/headers/private/kernel/vm/VMArea.h b/headers/private/kernel/vm/VMArea.h
+index 22d65d84c01..1e20c87b08e 100644
+--- a/headers/private/kernel/vm/VMArea.h
++++ b/headers/private/kernel/vm/VMArea.h
+@@ -20,6 +20,7 @@
+ 
+ 
+ struct VMAddressSpace;
++class VMAreaPageProtections;
+ struct VMCache;
+ struct VMKernelAddressSpace;
+ struct VMUserAddressSpace;
+@@ -116,7 +117,7 @@ public:
+ 	off_t					cache_offset;
+ 	uint32					cache_type;
+ 	VMAreaMappings			mappings;		// protected by the TranslationMap lock
+-	uint8*					page_protections; // protected by cache lock
++	VMAreaPageProtections*	page_protections; // protected by cache lock
+ 
+ 	struct VMAddressSpace*	address_space;
+ 
+diff --git a/src/system/kernel/vm/Jamfile b/src/system/kernel/vm/Jamfile
+index bb5fef77761..5d74eaef2ba 100644
+--- a/src/system/kernel/vm/Jamfile
++++ b/src/system/kernel/vm/Jamfile
+@@ -18,6 +18,7 @@ KernelMergeObject kernel_vm.o :
+ 	VMAnonymousCache.cpp
+ 	VMAnonymousNoSwapCache.cpp
+ 	VMArea.cpp
++	VMAreaPageProtections.cpp
+ 	VMCache.cpp
+ 	VMDeviceCache.cpp
+ 	VMKernelAddressSpace.cpp
+diff --git a/src/system/kernel/vm/VMArea.cpp b/src/system/kernel/vm/VMArea.cpp
+index 723c804a109..607a70ab4e2 100644
+--- a/src/system/kernel/vm/VMArea.cpp
++++ b/src/system/kernel/vm/VMArea.cpp
+@@ -15,6 +15,8 @@
+ #include <heap.h>
+ #include <vm/VMAddressSpace.h>
+ 
++#include "VMAreaPageProtections.h"
++
+ 
+ rw_lock VMAreas::sLock = RW_LOCK_INITIALIZER("areas tree");
+ VMAreasTree VMAreas::sTree;
+@@ -42,8 +44,9 @@ VMArea::VMArea(VMAddressSpace* addressSpace, uint32 wiring, uint32 protection)
+ 
+ VMArea::~VMArea()
+ {
+-	free_etc(page_protections, address_space == VMAddressSpace::Kernel()
+-		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0);
++	VMAreaPageProtections::Delete(page_protections,
++		address_space == VMAddressSpace::Kernel()
++			? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0);
+ 	address_space->Put();
+ }
+ 
+diff --git a/src/system/kernel/vm/VMAreaPageProtections.cpp b/src/system/kernel/vm/VMAreaPageProtections.cpp
+new file mode 100644
+index 00000000000..0c3a3c30cc3
+--- /dev/null
++++ b/src/system/kernel/vm/VMAreaPageProtections.cpp
+@@ -0,0 +1,419 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ */
++
++
++#include "VMAreaPageProtections.h"
++
++#include <new>
++#include <string.h>
++
++#include <debug.h>
++#include <heap.h>
++#include <vm/vm.h>
++
++
++VMAreaPageProtections::VMAreaPageProtections(addr_t origin,
++	uint8 defaultProtection)
++	:
++	fOrigin(origin),
++	fDefault(defaultProtection),
++	fCount(0),
++	fChunks(NULL),
++	fSpare(NULL)
++{
++}
++
++
++/*static*/ VMAreaPageProtections*
++VMAreaPageProtections::Create(addr_t origin, uint8 defaultProtection,
++	uint32 allocationFlags)
++{
++	void* memory = malloc_etc(sizeof(VMAreaPageProtections), allocationFlags);
++	if (memory == NULL)
++		return NULL;
++
++	return new(memory) VMAreaPageProtections(origin, defaultProtection);
++}
++
++
++/*static*/ void
++VMAreaPageProtections::Delete(VMAreaPageProtections* protections,
++	uint32 allocationFlags)
++{
++	if (protections == NULL)
++		return;
++
++	for (size_t i = 0; i < protections->fCount; i++)
++		free_etc(protections->fChunks[i], allocationFlags);
++	free_etc(protections->fChunks, allocationFlags);
++	free_etc(protections->fSpare, allocationFlags);
++	free_etc(protections, allocationFlags);
++}
++
++
++uint8
++VMAreaPageProtections::Get(addr_t address) const
++{
++	const page_num_t page = _Page(address);
++	const size_t i = _LowerBound(page >> kChunkShift);
++	if (i == fCount || fChunks[i]->index != (page >> kChunkShift))
++		return fDefault;
++
++	const uint32 entry = page % kChunkPages;
++	const uint8 protections = fChunks[i]->entries[entry / 2];
++	return (entry % 2 == 0) ? (protections & 0x0f) : (protections >> 4);
++}
++
++
++/*!	Allocates the chunks needed to set the protection of the given range to
++	\a protection. Doesn't change any protections.
++*/
++status_t
++VMAreaPageProtections::PrepareSet(addr_t address, size_t size,
++	uint8 protection, uint32 allocationFlags)
++{
++	ASSERT((protection & ~0x0f) == 0);
++	if (size == 0 || protection == fDefault)
++		return B_OK;
++
++	const page_num_t first = _FirstChunk(address);
++	const page_num_t last = _LastChunk(address, size);
++
++	size_t missing = 0;
++	size_t i = _LowerBound(first);
++	for (page_num_t index = first; index <= last; index++) {
++		if (i < fCount && fChunks[i]->index == index)
++			i++;
++		else
++			missing++;
++	}
++	if (missing == 0)
++		return B_OK;
++
++	Chunk** chunks = (Chunk**)malloc_etc((fCount + missing) * sizeof(Chunk*),
++		allocationFlags);
++	if (chunks == NULL)
++		return B_NO_MEMORY;
++
++	// Merge the existing chunks with new ones for the missing indices.
++	size_t source = 0, target = 0;
++	while (source < fCount && fChunks[source]->index < first)
++		chunks[target++] = fChunks[source++];
++
++	for (page_num_t index = first; index <= last; index++) {
++		if (source < fCount && fChunks[source]->index == index) {
++			chunks[target++] = fChunks[source++];
++			continue;
++		}
++
++		Chunk* chunk = _AllocateChunk(index, allocationFlags);
++		if (chunk == NULL) {
++			// Free the chunks allocated so far. The existing ones are in the
++			// same order in both arrays.
++			for (size_t k = 0, j = 0; k < target; k++) {
++				if (j < fCount && chunks[k] == fChunks[j])
++					j++;
++				else
++					free_etc(chunks[k], allocationFlags);
++			}
++			free_etc(chunks, allocationFlags);
++			return B_NO_MEMORY;
++		}
++		chunks[target++] = chunk;
++	}
++
++	while (source < fCount)
++		chunks[target++] = fChunks[source++];
++
++	ASSERT(target == fCount + missing);
++	free_etc(fChunks, allocationFlags);
++	fChunks = chunks;
++	fCount = target;
++	return B_OK;
++}
++
++
++void
++VMAreaPageProtections::Set(addr_t address, size_t size, uint8 protection)
++{
++	ASSERT((protection & ~0x0f) == 0);
++	if (size == 0)
++		return;
++
++	const page_num_t first = _FirstChunk(address);
++	const page_num_t last = _LastChunk(address, size);
++	const page_num_t firstPage = _Page(address);
++	const page_num_t lastPage = firstPage + size / B_PAGE_SIZE - 1;
++	for (size_t i = _LowerBound(first); i < fCount && fChunks[i]->index <= last;
++			i++) {
++		_SetEntries(fChunks[i], firstPage, lastPage, protection);
++	}
++
++	// Pages without a chunk keep the default protection.
++	ASSERT(protection == fDefault
++		|| _LowerBound(last + 1) - _LowerBound(first) == last - first + 1);
++}
++
++
++/*!	Returns whether any page in the given range has any of the protection
++	bits in \a protectionMask.
++*/
++bool
++VMAreaPageProtections::AnyPageHas(addr_t address, size_t size,
++	uint8 protectionMask) const
++{
++	if (size == 0)
++		return false;
++
++	const page_num_t first = _FirstChunk(address);
++	const page_num_t last = _LastChunk(address, size);
++	const size_t start = _LowerBound(first);
++	const size_t end = _LowerBound(last + 1);
++
++	if ((fDefault & protectionMask) != 0 && end - start < last - first + 1)
++		return true;
++
++	const page_num_t firstPage = _Page(address);
++	const page_num_t lastPage = firstPage + size / B_PAGE_SIZE - 1;
++	for (size_t i = start; i < end; i++) {
++		const Chunk* chunk = fChunks[i];
++		page_num_t page = chunk->index << kChunkShift;
++		page_num_t chunkLast = page + kChunkPages - 1;
++		if (page < firstPage)
++			page = firstPage;
++		if (chunkLast > lastPage)
++			chunkLast = lastPage;
++
++		for (; page <= chunkLast; page++) {
++			const uint32 entry = page % kChunkPages;
++			uint8 protection = chunk->entries[entry / 2];
++			protection = (entry % 2 == 0) ? (protection & 0x0f) : (protection >> 4);
++			if ((protection & protectionMask) != 0)
++				return true;
++		}
++	}
++
++	return false;
++}
++
++
++/*!	Frees all chunks that don't intersect with the given range. */
++void
++VMAreaPageProtections::Trim(addr_t address, size_t size,
++	uint32 allocationFlags)
++{
++	const page_num_t first = _FirstChunk(address);
++	const page_num_t last = _LastChunk(address, size);
++
++	size_t target = 0;
++	for (size_t i = 0; i < fCount; i++) {
++		if (size == 0 || fChunks[i]->index < first || fChunks[i]->index > last)
++			free_etc(fChunks[i], allocationFlags);
++		else
++			fChunks[target++] = fChunks[i];
++	}
++	fCount = target;
++}
++
++
++/*!	Creates the (empty) protections object for the second part of a split
++	area, allocating everything Split() will need for it.
++*/
++status_t
++VMAreaPageProtections::PrepareSplit(addr_t secondAddress, size_t secondSize,
++	VMAreaPageProtections** _second, uint32 allocationFlags) const
++{
++	VMAreaPageProtections* second = Create(fOrigin, fDefault, allocationFlags);
++	if (second == NULL)
++		return B_NO_MEMORY;
++
++	const page_num_t first = _FirstChunk(secondAddress);
++	const page_num_t last = _LastChunk(secondAddress, secondSize);
++	const size_t start = _LowerBound(first);
++	const size_t count = _LowerBound(last + 1) - start;
++
++	if (count > 0) {
++		second->fChunks = (Chunk**)malloc_etc(count * sizeof(Chunk*),
++			allocationFlags);
++
++		// The first chunk might be needed by both parts.
++		if (second->fChunks != NULL && fChunks[start]->index == first)
++			second->fSpare = _AllocateChunk(first, allocationFlags);
++
++		if (second->fChunks == NULL
++			|| (fChunks[start]->index == first && second->fSpare == NULL)) {
++			Delete(second, allocationFlags);
++			return B_NO_MEMORY;
++		}
++	}
++
++	*_second = second;
++	return B_OK;
++}
++
++
++/*!	Moves the protections of the second part of an area that was split into
++	\a second, which must have been created by PrepareSplit() with the same
++	range, and frees those that are no longer needed by either part.
++	This object is left with the protections of the first part.
++*/
++void
++VMAreaPageProtections::Split(addr_t firstAddress, size_t firstSize,
++	addr_t secondAddress, size_t secondSize, VMAreaPageProtections* second,
++	uint32 allocationFlags)
++{
++	const page_num_t firstFirst = _FirstChunk(firstAddress);
++	const page_num_t firstLast = _LastChunk(firstAddress, firstSize);
++	const page_num_t secondFirst = _FirstChunk(secondAddress);
++	const page_num_t secondLast = _LastChunk(secondAddress, secondSize);
++
++	ASSERT(second->fCount == 0);
++
++	size_t target = 0;
++	for (size_t i = 0; i < fCount; i++) {
++		Chunk* chunk = fChunks[i];
++		const bool inFirst = firstSize > 0 && chunk->index >= firstFirst
++			&& chunk->index <= firstLast;
++		const bool inSecond = secondSize > 0 && chunk->index >= secondFirst
++			&& chunk->index <= secondLast;
++
++		if (inSecond) {
++			if (inFirst) {
++				ASSERT(second->fSpare != NULL
++					&& second->fSpare->index == chunk->index);
++				memcpy(second->fSpare->entries, chunk->entries,
++					sizeof(chunk->entries));
++				second->fChunks[second->fCount++] = second->fSpare;
++				second->fSpare = NULL;
++			} else
++				second->fChunks[second->fCount++] = chunk;
++		}
++
++		if (inFirst)
++			fChunks[target++] = chunk;
++		else if (!inSecond)
++			free_etc(chunk, allocationFlags);
++	}
++	fCount = target;
++
++	// The spare chunk wasn't needed, if the parts don't share a chunk.
++	free_etc(second->fSpare, allocationFlags);
++	second->fSpare = NULL;
++}
++
++
++status_t
++VMAreaPageProtections::Clone(VMAreaPageProtections** _clone,
++	uint32 allocationFlags) const
++{
++	VMAreaPageProtections* clone = Create(fOrigin, fDefault, allocationFlags);
++	if (clone == NULL)
++		return B_NO_MEMORY;
++
++	if (fCount > 0) {
++		clone->fChunks = (Chunk**)malloc_etc(fCount * sizeof(Chunk*),
++			allocationFlags);
++		if (clone->fChunks == NULL) {
++			Delete(clone, allocationFlags);
++			return B_NO_MEMORY;
++		}
++
++		for (size_t i = 0; i < fCount; i++) {
++			Chunk* chunk = (Chunk*)malloc_etc(sizeof(Chunk), allocationFlags);
++			if (chunk == NULL) {
++				Delete(clone, allocationFlags);
++				return B_NO_MEMORY;
++			}
++			memcpy(chunk, fChunks[i], sizeof(Chunk));
++			clone->fChunks[clone->fCount++] = chunk;
++		}
++	}
++
++	*_clone = clone;
++	return B_OK;
++}
++
++
++void
++VMAreaPageProtections::Relocate(addr_t oldBase, addr_t newBase)
++{
++	// Moving the origin along with the area keeps the chunks valid.
++	fOrigin = fOrigin - oldBase + newBase;
++}
++
++
++inline page_num_t
++VMAreaPageProtections::_Page(addr_t address) const
++{
++	// The origin is never above the area base, but might have wrapped around
++	// when the protections were relocated; the difference is right anyway.
++	return (address - fOrigin) / B_PAGE_SIZE;
++}
++
++
++inline page_num_t
++VMAreaPageProtections::_FirstChunk(addr_t address) const
++{
++	return _Page(address) >> kChunkShift;
++}
++
++
++inline page_num_t
++VMAreaPageProtections::_LastChunk(addr_t address, size_t size) const
++{
++	return (_Page(address) + size / B_PAGE_SIZE - 1) >> kChunkShift;
++}
++
++
++/*!	Returns the position of the first chunk with an index >= \a index. */
++size_t
++VMAreaPageProtections::_LowerBound(page_num_t index) const
++{
++	size_t lower = 0, upper = fCount;
++	while (lower < upper) {
++		const size_t middle = (lower + upper) / 2;
++		if (fChunks[middle]->index < index)
++			lower = middle + 1;
++		else
++			upper = middle;
++	}
++	return lower;
++}
++
++
++VMAreaPageProtections::Chunk*
++VMAreaPageProtections::_AllocateChunk(page_num_t index,
++	uint32 allocationFlags) const
++{
++	Chunk* chunk = (Chunk*)malloc_etc(sizeof(Chunk), allocationFlags);
++	if (chunk == NULL)
++		return NULL;
++
++	chunk->index = index;
++	memset(chunk->entries, fDefault | (fDefault << 4), sizeof(chunk->entries));
++	return chunk;
++}
++
++
++/*static*/ void
++VMAreaPageProtections::_SetEntries(Chunk* chunk, page_num_t firstPage,
++	page_num_t lastPage, uint8 protection)
++{
++	page_num_t page = chunk->index << kChunkShift;
++	page_num_t chunkLast = page + kChunkPages - 1;
++	if (page < firstPage)
++		page = firstPage;
++	if (chunkLast > lastPage)
++		chunkLast = lastPage;
++
++	for (; page <= chunkLast; page++) {
++		const uint32 entry = page % kChunkPages;
++		uint8& protections = chunk->entries[entry / 2];
++		if (entry % 2 == 0)
++			protections = (protections & 0xf0) | protection;
++		else
++			protections = (protections & 0x0f) | (protection << 4);
++	}
++}
+diff --git a/src/system/kernel/vm/VMAreaPageProtections.h b/src/system/kernel/vm/VMAreaPageProtections.h
+new file mode 100644
+index 00000000000..da08363babb
+--- /dev/null
++++ b/src/system/kernel/vm/VMAreaPageProtections.h
+@@ -0,0 +1,103 @@
++/*
++ * Copyright 2026, Haiku, Inc. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ */
++#ifndef _KERNEL_VM_VM_AREA_PAGE_PROTECTIONS_H
++#define _KERNEL_VM_VM_AREA_PAGE_PROTECTIONS_H
++
++
++#include <SupportDefs.h>
++
++#include <vm/vm_types.h>
++
++
++/*!	The per-page user protections (B_READ_AREA, B_WRITE_AREA and
++	B_EXECUTE_AREA) of an area, 4 bits per page.
++
++	The pages are grouped into chunks of kChunkPages pages, aligned relative
++	to an origin address that never changes (the area base at the time the
++	protections were created), so that the protections never have to be
++	shifted when the area is resized or cut. Only chunks
++	with pages whose protection was changed are allocated, all other pages
++	have the default protection. This keeps the size of the protections
++	proportional to the parts of the area that were actually changed, rather
++	than to the size of the area, which matters for large reservations.
++
++	Chunks at the edges of the area may contain stale entries for pages
++	outside of the area; Set() must be used for pages that become part of
++	the area again.
++
++	All addresses and sizes must be page aligned. The caller is responsible
++	for locking (the protections are protected by the area's cache lock).
++*/
++class VMAreaPageProtections {
++public:
++	static	VMAreaPageProtections* Create(addr_t origin,
++									uint8 defaultProtection,
++									uint32 allocationFlags);
++	static	void				Delete(VMAreaPageProtections* protections,
++									uint32 allocationFlags);
++
++			uint8				Get(addr_t address) const;
++
++			status_t			PrepareSet(addr_t address, size_t size,
++									uint8 protection, uint32 allocationFlags);
++			void				Set(addr_t address, size_t size,
++									uint8 protection);
++									// PrepareSet() must have succeeded for
++									// the range before
++
++			bool				AnyPageHas(addr_t address, size_t size,
++									uint8 protectionMask) const;
++
++			void				Trim(addr_t address, size_t size,
++									uint32 allocationFlags);
++
++			status_t			PrepareSplit(addr_t secondAddress,
++									size_t secondSize,
++									VMAreaPageProtections** _second,
++									uint32 allocationFlags) const;
++			void				Split(addr_t firstAddress, size_t firstSize,
++									addr_t secondAddress, size_t secondSize,
++									VMAreaPageProtections* second,
++									uint32 allocationFlags);
++
++			status_t			Clone(VMAreaPageProtections** _clone,
++									uint32 allocationFlags) const;
++			void				Relocate(addr_t oldBase, addr_t newBase);
++									// for a copy of the area at another
++									// address
++
++private:
++	static	const uint32		kChunkShift = 9;
++	static	const uint32		kChunkPages = 1 << kChunkShift;
++
++	struct Chunk {
++		page_num_t				index;
++		uint8					entries[kChunkPages / 2];
++	};
++
++								VMAreaPageProtections(addr_t origin,
++									uint8 defaultProtection);
++
++	inline	page_num_t			_Page(addr_t address) const;
++	inline	page_num_t			_FirstChunk(addr_t address) const;
++	inline	page_num_t			_LastChunk(addr_t address, size_t size) const;
++			size_t				_LowerBound(page_num_t index) const;
++			Chunk*				_AllocateChunk(page_num_t index,
++									uint32 allocationFlags) const;
++	static	void				_SetEntries(Chunk* chunk, page_num_t firstPage,
++									page_num_t lastPage, uint8 protection);
++
++private:
++			addr_t				fOrigin;
++			uint8				fDefault;
++			size_t				fCount;
++			Chunk**				fChunks;
++				// sorted by index
++			Chunk*				fSpare;
++				// preallocated by PrepareSplit()
++};
++
++
++#endif	// _KERNEL_VM_VM_AREA_PAGE_PROTECTIONS_H
+diff --git a/src/system/kernel/vm/vm.cpp b/src/system/kernel/vm/vm.cpp
+index a1989089017..c371934292a 100644
+--- a/src/system/kernel/vm/vm.cpp
++++ b/src/system/kernel/vm/vm.cpp
+@@ -58,6 +58,7 @@
+ #include "VMAddressSpaceLocking.h"
+ #include "VMAnonymousCache.h"
+ #include "VMAnonymousNoSwapCache.h"
++#include "VMAreaPageProtections.h"
+ #include "IORequest.h"
+ 
+ 
+@@ -507,29 +508,24 @@ lookup_area(VMAddressSpace* addressSpace, area_id id)
+ }
+ 
+ 
+-static inline size_t
+-area_page_protections_size(size_t areaSize)
++static inline uint32
++area_page_protections_allocation_flags(VMArea* area)
+ {
+-	// In the page protections we store only the three user protections,
+-	// so we use 4 bits per page.
+-	return (areaSize / B_PAGE_SIZE + 1) / 2;
++	return area->address_space == VMAddressSpace::Kernel()
++		? HEAP_DONT_LOCK_KERNEL_SPACE : 0;
+ }
+ 
+ 
+ static status_t
+ allocate_area_page_protections(VMArea* area)
+ {
+-	size_t bytes = area_page_protections_size(area->Size());
+-	area->page_protections = (uint8*)malloc_etc(bytes,
+-		area->address_space == VMAddressSpace::Kernel()
+-			? HEAP_DONT_LOCK_KERNEL_SPACE : 0);
+-	if (area->page_protections == NULL)
+-		return B_NO_MEMORY;
+-
+ 	// init the page protections for all pages to that of the area
+ 	uint32 areaProtection = area->protection
+ 		& (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
+-	memset(area->page_protections, areaProtection | (areaProtection << 4), bytes);
++	area->page_protections = VMAreaPageProtections::Create(area->Base(),
++		areaProtection, area_page_protections_allocation_flags(area));
++	if (area->page_protections == NULL)
++		return B_NO_MEMORY;
+ 
+ 	// clear protections from the area
+ 	area->protection &= ~(B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA
+@@ -538,40 +534,13 @@ allocate_area_page_protections(VMArea* area)
+ }
+ 
+ 
+-static inline uint8*
+-realloc_area_page_protections(uint8* pageProtections, size_t areaSize,
+-	uint32 allocationFlags)
+-{
+-	size_t bytes = area_page_protections_size(areaSize);
+-	return (uint8*)realloc_etc(pageProtections, bytes, allocationFlags);
+-}
+-
+-
+-static inline void
+-set_area_page_protection(VMArea* area, addr_t pageAddress, uint32 protection)
+-{
+-	protection &= B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA;
+-	addr_t pageIndex = (pageAddress - area->Base()) / B_PAGE_SIZE;
+-	uint8& entry = area->page_protections[pageIndex / 2];
+-	if (pageIndex % 2 == 0)
+-		entry = (entry & 0xf0) | protection;
+-	else
+-		entry = (entry & 0x0f) | (protection << 4);
+-}
+-
+-
+ static inline uint32
+ get_area_page_protection(VMArea* area, addr_t pageAddress)
+ {
+ 	if (area->page_protections == NULL)
+ 		return area->protection;
+ 
+-	uint32 pageIndex = (pageAddress - area->Base()) / B_PAGE_SIZE;
+-	uint32 protection = area->page_protections[pageIndex / 2];
+-	if (pageIndex % 2 == 0)
+-		protection &= 0x0f;
+-	else
+-		protection >>= 4;
++	uint32 protection = area->page_protections->Get(pageAddress);
+ 
+ 	uint32 kernelProtection = 0;
+ 	if ((protection & B_READ_AREA) != 0)
+@@ -605,26 +574,17 @@ compute_area_page_commitment(VMArea* area)
+ 		return area->cache->page_count;
+ 	}
+ 
+-	const size_t bytes = area_page_protections_size(area->Size());
+-	const bool oddPageCount = ((area->Size() / B_PAGE_SIZE) % 2) != 0;
++	const size_t pageCount = area->Size() / B_PAGE_SIZE;
+ 	size_t pages = 0;
+-	for (size_t i = 0; i < bytes; i++) {
+-		const uint8 protection = area->page_protections[i];
+-		const off_t pageOffset = area->cache_offset + (i * 2 * B_PAGE_SIZE);
++	for (size_t i = 0; i < pageCount; i++) {
++		const off_t pageOffset = area->cache_offset + i * B_PAGE_SIZE;
+ 		if (area->cache->LookupPage(pageOffset) != NULL
+-				|| area->cache->StoreHasPage(pageOffset))
++				|| area->cache->StoreHasPage(pageOffset)) {
+ 			pages++;
+-		else
+-			pages += ((protection & (commitProtection << 0)) != 0) ? 1 : 0;
+-
+-		if (i == (bytes - 1) && oddPageCount)
+-			break;
+-
+-		if (area->cache->LookupPage(pageOffset + B_PAGE_SIZE) != NULL
+-				|| area->cache->StoreHasPage(pageOffset + B_PAGE_SIZE))
++		} else if ((get_area_page_protection(area, area->Base() + i * B_PAGE_SIZE)
++				& commitProtection) != 0) {
+ 			pages++;
+-		else
+-			pages += ((protection & (commitProtection << 4)) != 0) ? 1 : 0;
++		}
+ 	}
+ 	return pages;
+ }
+@@ -750,6 +710,24 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
+ }
+ 
+ 
++/*!	Moves the page protections of \a secondArea, which was split off \a area,
++	from \a area to \a secondProtections (prepared by
++	VMAreaPageProtections::PrepareSplit()) and sets them for \a secondArea.
++*/
++static void
++split_area_page_protections(VMArea* area, VMArea* secondArea,
++	VMAreaPageProtections* secondProtections, uint32 allocationFlags)
++{
++	if (secondProtections == NULL)
++		return;
++
++	area->page_protections->Split(area->Base(), area->Size(),
++		secondArea->Base(), secondArea->Size(), secondProtections,
++		allocationFlags);
++	secondArea->page_protections = secondProtections;
++}
++
++
+ /*!	Cuts a piece out of an area. If the given cut range covers the complete
+ 	area, it is deleted. If it covers the beginning or the end, the area is
+ 	resized accordingly. If the range covers some part in the middle of the
+@@ -809,15 +787,8 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
+ 			return error;
+ 
+ 		if (area->page_protections != NULL) {
+-			uint8* newProtections = realloc_area_page_protections(
+-				area->page_protections, area->Size(), allocationFlags);
+-
+-			if (newProtections == NULL) {
+-				addressSpace->ResizeArea(area, oldSize, allocationFlags);
+-				return B_NO_MEMORY;
+-			}
+-
+-			area->page_protections = newProtections;
++			area->page_protections->Trim(area->Base(), area->Size(),
++				allocationFlags);
+ 		}
+ 
+ 		// unmap pages
+@@ -847,33 +818,15 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
+ 
+ 	// Cut the beginning only?
+ 	if (area->Base() == address) {
+-		uint8* newProtections = NULL;
+-		if (area->page_protections != NULL) {
+-			// Allocate all memory before shifting, as the shift might lose some bits.
+-			newProtections = realloc_area_page_protections(NULL, area->Size(),
+-				allocationFlags);
+-
+-			if (newProtections == NULL)
+-				return B_NO_MEMORY;
+-		}
+-
+ 		// resize the area
+ 		status_t error = addressSpace->ShrinkAreaHead(area, area->Size() - size,
+ 			allocationFlags);
+-		if (error != B_OK) {
+-			free_etc(newProtections, allocationFlags);
++		if (error != B_OK)
+ 			return error;
+-		}
+ 
+ 		if (area->page_protections != NULL) {
+-			size_t oldBytes = area_page_protections_size(oldSize);
+-			ssize_t pagesShifted = (oldSize - area->Size()) / B_PAGE_SIZE;
+-			bitmap_shift<uint8>(area->page_protections, oldBytes * 8, -(pagesShifted * 4));
+-
+-			size_t bytes = area_page_protections_size(area->Size());
+-			memcpy(newProtections, area->page_protections, bytes);
+-			free_etc(area->page_protections, allocationFlags);
+-			area->page_protections = newProtections;
++			area->page_protections->Trim(area->Base(), area->Size(),
++				allocationFlags);
+ 		}
+ 
+ 		// unmap pages
+@@ -919,22 +872,16 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
+ 	if (error != B_OK)
+ 		return error;
+ 
+-	uint8* areaNewProtections = NULL;
+-	uint8* secondAreaNewProtections = NULL;
++	VMAreaPageProtections* secondProtections = NULL;
+ 
+ 	// Try to allocate the new memory before making some hard to reverse
+ 	// changes.
+ 	if (area->page_protections != NULL) {
+-		areaNewProtections = realloc_area_page_protections(NULL, area->Size(),
+-			allocationFlags);
+-		secondAreaNewProtections = realloc_area_page_protections(NULL, secondSize,
+-			allocationFlags);
+-
+-		if (areaNewProtections == NULL || secondAreaNewProtections == NULL) {
++		error = area->page_protections->PrepareSplit(secondBase, secondSize,
++			&secondProtections, allocationFlags);
++		if (error != B_OK) {
+ 			addressSpace->ResizeArea(area, oldSize, allocationFlags);
+-			free_etc(areaNewProtections, allocationFlags);
+-			free_etc(secondAreaNewProtections, allocationFlags);
+-			return B_NO_MEMORY;
++			return error;
+ 		}
+ 	}
+ 
+@@ -952,8 +899,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
+ 			dynamic_cast<VMAnonymousNoSwapCache*>(cache) == NULL, priority);
+ 		if (error != B_OK) {
+ 			addressSpace->ResizeArea(area, oldSize, allocationFlags);
+-			free_etc(areaNewProtections, allocationFlags);
+-			free_etc(secondAreaNewProtections, allocationFlags);
++			VMAreaPageProtections::Delete(secondProtections, allocationFlags);
+ 			return error;
+ 		}
+ 
+@@ -1014,11 +960,14 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
+ 
+ 			secondCache->ReleaseRefLocked();
+ 			addressSpace->ResizeArea(area, oldSize, allocationFlags);
+-			free_etc(areaNewProtections, allocationFlags);
+-			free_etc(secondAreaNewProtections, allocationFlags);
++			VMAreaPageProtections::Delete(secondProtections, allocationFlags);
+ 			return error;
+ 		}
+ 
++		// The commitments below depend on the protections of both areas.
++		split_area_page_protections(area, secondArea, secondProtections,
++			allocationFlags);
++
+ 		// If the cache had other users before, it may have the wrong base.
+ 		// (Let Resize() change commitment, so we don't try to increase
+ 		// it in this step if we've taken some from this cache already.)
+@@ -1048,36 +997,15 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
+ 			&addressRestrictions, kernel, &secondArea, NULL);
+ 		if (error != B_OK) {
+ 			addressSpace->ResizeArea(area, oldSize, allocationFlags);
+-			free_etc(areaNewProtections, allocationFlags);
+-			free_etc(secondAreaNewProtections, allocationFlags);
++			VMAreaPageProtections::Delete(secondProtections, allocationFlags);
+ 			return error;
+ 		}
+ 
+ 		// We need a cache reference for the new area.
+ 		cache->AcquireRefLocked();
+-	}
+-
+-	if (area->page_protections != NULL) {
+-		// Copy the protection bits of the first area.
+-		const size_t areaBytes = area_page_protections_size(area->Size());
+-		memcpy(areaNewProtections, area->page_protections, areaBytes);
+-		uint8* areaOldProtections = area->page_protections;
+-		area->page_protections = areaNewProtections;
+-
+-		// Shift the protection bits of the second area to the start of
+-		// the old array.
+-		const size_t oldBytes = area_page_protections_size(oldSize);
+-		addr_t secondAreaOffset = secondBase - area->Base();
+-		ssize_t secondAreaPagesShifted = secondAreaOffset / B_PAGE_SIZE;
+-		bitmap_shift<uint8>(areaOldProtections, oldBytes * 8, -(secondAreaPagesShifted * 4));
+ 
+-		// Copy the protection bits of the second area.
+-		const size_t secondAreaBytes = area_page_protections_size(secondSize);
+-		memcpy(secondAreaNewProtections, areaOldProtections, secondAreaBytes);
+-		secondArea->page_protections = secondAreaNewProtections;
+-
+-		// We don't need this anymore.
+-		free_etc(areaOldProtections, allocationFlags);
++		split_area_page_protections(area, secondArea, secondProtections,
++			allocationFlags);
+ 	}
+ 
+ 	if (_secondArea != NULL)
+@@ -3069,25 +2997,19 @@ vm_copy_area(team_id team, const char* name, void** _address,
+ 
+ 	bool writableCopy
+ 		= (source->protection & (B_KERNEL_WRITE_AREA | B_WRITE_AREA)) != 0;
+-	uint8* targetPageProtections = NULL;
++	VMAreaPageProtections* targetPageProtections = NULL;
+ 
+ 	if (source->page_protections != NULL) {
+-		const size_t bytes = area_page_protections_size(source->Size());
+-		targetPageProtections = (uint8*)malloc_etc(bytes,
++		status_t error = source->page_protections->Clone(&targetPageProtections,
+ 			(source->address_space == VMAddressSpace::Kernel()
+ 					|| targetAddressSpace == VMAddressSpace::Kernel())
+ 				? HEAP_DONT_LOCK_KERNEL_SPACE : 0);
+-		if (targetPageProtections == NULL)
+-			return B_NO_MEMORY;
+-
+-		memcpy(targetPageProtections, source->page_protections, bytes);
++		if (error != B_OK)
++			return error;
+ 
+-		for (size_t i = 0; i < bytes; i++) {
+-			if ((targetPageProtections[i]
+-					& (B_WRITE_AREA | (B_WRITE_AREA << 4))) != 0) {
+-				writableCopy = true;
+-				break;
+-			}
++		if (targetPageProtections->AnyPageHas(source->Base(), source->Size(),
++				B_WRITE_AREA)) {
++			writableCopy = true;
+ 		}
+ 	}
+ 
+@@ -3110,11 +3032,13 @@ vm_copy_area(team_id team, const char* name, void** _address,
+ 		(!sharedArea && writableCopy) ? 0 : CREATE_AREA_DONT_COMMIT_MEMORY,
+ 		&addressRestrictions, true, &target, _address);
+ 	if (status < B_OK) {
+-		free_etc(targetPageProtections, HEAP_DONT_LOCK_KERNEL_SPACE);
++		VMAreaPageProtections::Delete(targetPageProtections,
++			HEAP_DONT_LOCK_KERNEL_SPACE);
+ 		return status;
+ 	}
+ 
+ 	if (targetPageProtections != NULL) {
++		targetPageProtections->Relocate(source->Base(), target->Base());
+ 		target->page_protections = targetPageProtections;
+ 
+ 		if (!sharedArea) {
+@@ -3239,8 +3163,8 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
+ 
+ 	if (area->page_protections != NULL) {
+ 		// Get rid of the per-page protections.
+-		free_etc(area->page_protections,
+-			area->address_space == VMAddressSpace::Kernel() ? HEAP_DONT_LOCK_KERNEL_SPACE : 0);
++		VMAreaPageProtections::Delete(area->page_protections,
++			area_page_protections_allocation_flags(area));
+ 		area->page_protections = NULL;
+ 
+ 		// Assume the existing protections don't match the new ones.
+@@ -4787,26 +4711,20 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
+ 	if (status == B_OK) {
+ 		// Shrink or grow individual page protections if in use.
+ 		if (area->page_protections != NULL) {
+-			size_t bytes = area_page_protections_size(newSize);
+-			uint8* newProtections
+-				= (uint8*)realloc(area->page_protections, bytes);
+-			if (newProtections == NULL)
+-				status = B_NO_MEMORY;
+-			else {
+-				area->page_protections = newProtections;
+-
+-				if (oldSize < newSize) {
+-					// init the additional page protections to that of the area
+-					uint32 offset = area_page_protections_size(oldSize);
+-					uint32 areaProtection = area->protection
+-						& (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
+-					memset(area->page_protections + offset,
+-						areaProtection | (areaProtection << 4), bytes - offset);
+-					if ((oldSize / B_PAGE_SIZE) % 2 != 0) {
+-						uint8& entry = area->page_protections[offset - 1];
+-						entry = (entry & 0x0f) | (areaProtection << 4);
+-					}
++			if (oldSize < newSize) {
++				// init the additional page protections to that of the area
++				const uint32 areaProtection = area->protection
++					& (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
++				status = area->page_protections->PrepareSet(
++					area->Base() + oldSize, newSize - oldSize, areaProtection,
++					area_page_protections_allocation_flags(area));
++				if (status == B_OK) {
++					area->page_protections->Set(area->Base() + oldSize,
++						newSize - oldSize, areaProtection);
+ 				}
++			} else {
++				area->page_protections->Trim(area->Base(), newSize,
++					area_page_protections_allocation_flags(area));
+ 			}
+ 		}
+ 	}
+@@ -6221,6 +6139,17 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
+ 		VMCache* topCache = vm_area_get_locked_cache(area);
+ 		AreaCacheLocker cacheLocker(topCache);
+ 
++		// The page protections only contain the user protections.
++		const uint8 userProtection
++			= protection & (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
++		if (area->page_protections != NULL) {
++			status_t status = area->page_protections->PrepareSet(
++				area->Base() + offset, rangeSize, userProtection,
++				area_page_protections_allocation_flags(area));
++			if (status != B_OK)
++				return status;
++		}
++
+ 		// Adjust the committed size, if necessary.
+ 		if (is_area_only_cache_user(area) && !topCache->CanOvercommit()) {
+ 			uint8 commitProtection = B_WRITE_AREA;
+@@ -6271,13 +6200,15 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
+ 			area->protection = (area->protection & ~protectionMask) | protection;
+ 		}
+ 
++		if (area->page_protections != NULL) {
++			area->page_protections->Set(area->Base() + offset, rangeSize,
++				userProtection);
++		}
++
+ 		map->Lock();
+ 		const uint32 readOnlyProtection = protection & ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA);
+ 		for (addr_t pageAddress = area->Base() + offset;
+ 				pageAddress < currentAddress; pageAddress += B_PAGE_SIZE) {
+-			if (area->page_protections != NULL)
+-				set_area_page_protection(area, pageAddress, protection);
+-
+ 			phys_addr_t physicalAddress;
+ 			uint32 flags;
+ 
+-- 
+2.98.0
+

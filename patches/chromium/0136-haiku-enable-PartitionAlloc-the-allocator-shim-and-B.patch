@@ -1,0 +1,442 @@
+From 260e392ff2061ad07a16f315a35ef44e6a2d1439 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sun, 27 Dec 2026 16:58:00 +0700
+Subject: [PATCH 136/140] haiku: enable PartitionAlloc, the allocator shim and
+ BackupRefPtr (stage 8.1)
+
+Drop the Haiku override that forced use_allocator_shim_default = false
+(ADR-0009); Haiku now follows the Fuchsia rule and only turns the shim off
+when PartitionAlloc-Everywhere is disabled. Build the glibc/C++ shim
+overrides for Haiku.
+
+Fork safety on Haiku:
+- register the pthread_atfork handler from a constructor, because Haiku
+  pthread_atfork() takes libroot non-recursive sForkLock and calls malloc();
+- in the child, clear disallow_allocations of the TLS that pthread_self()
+  resolves to (a child forked from a worker thread gets sMainThread);
+- SpinningMutex::Reinit() reinitializes pthread_mutex_t, whose owner
+  thread_id changes in the forked child (unlock would return EPERM).
+
+The shim C++ new/delete overrides use noexcept on Haiku, matching <new>.
+Unchecked malloc/calloc/free and the new handler go through the shim.
+Tests: skip pvalloc checks (no pvalloc on Haiku) and disable
+SamplingHeapProfilerTest.GetSamplesWithResidency (no mincore).
+
+Verified on Haiku: base_unittests 9042/9050 (the 8 failures are the
+known ones), AllocatorShim 54/54, PartitionAlloc/BackupRefPtr 161/161;
+chrome with PA runs, heap area shrinks to 80 KB; 10 rounds of tab churn
+return the browser from 259 areas back to 259. External HTTPS loads the
+same as the installed chrome without PA.
+---
+ .../src/partition_alloc/BUILD.gn              |  2 +-
+ .../partition_alloc/partition_alloc_config.h  |  2 +-
+ .../src/partition_alloc/partition_root.cc     | 27 +++++++++++-
+ .../allocator_shim_override_cpp_symbols.h     | 41 +++++++++++--------
+ .../shim/allocator_shim_unittest.cc           |  4 +-
+ .../src/partition_alloc/spinning_mutex.cc     | 12 ++++--
+ base/process/memory_haiku.cc                  | 30 ++++++++++++--
+ .../sampling_heap_profiler_unittest.cc        |  4 +-
+ build_overrides/partition_alloc.gni           | 10 +----
+ 9 files changed, 93 insertions(+), 39 deletions(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+index 48e8f6a3e8..343b6e5eec 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
++++ b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+@@ -973,7 +973,7 @@ if (is_clang_or_gcc) {
+         configs -= [ partition_alloc_enable_arc_config ]
+       }
+     }
+-    if (is_chromeos || is_linux) {
++    if (is_chromeos || is_linux || is_haiku) {
+       shim_headers += [
+         "shim/allocator_shim_override_cpp_symbols.h",
+         "shim/allocator_shim_override_glibc_weak_symbols.h",
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h
+index 58b66e834a..d4abc90758 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h
+@@ -176,7 +176,7 @@ constexpr bool kUseFewerMemoryRegions =
+ // This may be required on more platforms in the future.
+ #define PA_CONFIG_HAS_ATFORK_HANDLER()                 \
+   (PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_LINUX) || \
+-   PA_BUILDFLAG(IS_CHROMEOS))
++   PA_BUILDFLAG(IS_CHROMEOS) || PA_BUILDFLAG(IS_HAIKU))
+ 
+ #if PA_BUILDFLAG(MOVE_METADATA_OUT_OF_GIGACAGE_FOR_64_BITS_POINTERS) && \
+     PA_BUILDFLAG(HAS_64_BIT_POINTERS)
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+index 5bc7ccd877..b6a4824cf9 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+@@ -54,7 +54,7 @@
+ #include "wow64apiset.h"
+ #endif
+ 
+-#if PA_BUILDFLAG(IS_LINUX) || PA_BUILDFLAG(IS_CHROMEOS)
++#if PA_BUILDFLAG(IS_LINUX) || PA_BUILDFLAG(IS_CHROMEOS) || PA_BUILDFLAG(IS_HAIKU)
+ #include <pthread.h>
+ #endif  // PA_BUILDFLAG(IS_LINUX) || PA_BUILDFLAG(IS_CHROMEOS)
+ 
+@@ -274,6 +274,18 @@ void AfterForkInChild() {
+   // really an issue if we fork() a multi-threaded process without calling
+   // exec() right away, which is discouraged.
+   internal::ThreadCache::ForcePurgeAllThreadAfterForkUnsafe();
++#if PA_BUILDFLAG(IS_HAIKU) && PA_CONFIG(HAS_ALLOCATION_GUARD)
++  // Haiku's fork_team() allocates a fresh zeroed user_thread for the child's
++  // main thread (user_thread->pthread == nullptr), so pthread_self() in a
++  // child forked from a worker thread resolves to sMainThread. If the parent's
++  // main thread was inside malloc() at fork() time, sMainThread's PartitionTls
++  // has disallow_allocations == true, which would crash when Haiku's exec*()
++  // calls malloc() in __flatten_process_args(). Clear it now while we are the
++  // sole thread in the child.
++  if (auto* tls = internal::GetTls()) {
++    tls->disallow_allocations = false;
++  }
++#endif
+ }
+ #endif  // PA_CONFIG(HAS_ATFORK_HANDLER)
+ 
+@@ -330,6 +342,19 @@ void PartitionAllocMallocHookOnAfterForkInChild() {
+ }
+ #endif  // PA_BUILDFLAG(IS_APPLE)
+ 
++#if PA_BUILDFLAG(IS_HAIKU)
++// On Haiku, pthread_atfork() acquires libroot's non-recursive sForkLock and
++// calls malloc() to allocate the hook node. Registering from PartitionRoot::Init
++// or Allocator() would deadlock if the first malloc() in the process came from
++// libroot's own pthread_atfork() call during library init. A constructor runs
++// after libroot init completes and before main().
++__attribute__((constructor)) void RegisterHaikuAtForkHandler() {
++  int err =
++      pthread_atfork(BeforeForkInParent, AfterForkInParent, AfterForkInChild);
++  PA_CHECK(err == 0);
++}
++#endif  // PA_BUILDFLAG(IS_HAIKU)
++
+ #endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+ 
+ namespace internal {
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_cpp_symbols.h b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_cpp_symbols.h
+index 62d5c25c16..8dc79b7155 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_cpp_symbols.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_override_cpp_symbols.h
+@@ -22,6 +22,15 @@
+ #include "partition_alloc/partition_alloc_base/compiler_specific.h"
+ #include "partition_alloc/shim/allocator_shim_internals.h"
+ 
++// Haiku's <sys/cdefs.h> defines __THROW as empty, which matches Haiku's
++// <malloc.h> in allocator_shim_override_libc_symbols.h, while C++ <new>
++// declares nothrow operator new and operator delete as noexcept.
++#if PA_BUILDFLAG(IS_HAIKU)
++#define SHIM_CPP_THROW noexcept
++#else
++#define SHIM_CPP_THROW __THROW
++#endif
++
+ #if !PA_BUILDFLAG(IS_APPLE)
+ #define SHIM_CPP_SYMBOLS_EXPORT SHIM_ALWAYS_EXPORT
+ #else
+@@ -42,7 +51,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new(size_t size) {
+ #endif
+ }
+ 
+-SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p) __THROW {
++SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #else
+@@ -58,7 +67,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new[](size_t size) {
+ #endif
+ }
+ 
+-SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p) __THROW {
++SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #else
+@@ -67,7 +76,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p) __THROW {
+ }
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void* operator new(size_t size,
+-                                           const std::nothrow_t&) __THROW {
++                                           const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   return malloc(size);
+ #else
+@@ -76,7 +85,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new(size_t size,
+ }
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void* operator new[](size_t size,
+-                                             const std::nothrow_t&) __THROW {
++                                             const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   return malloc(size);
+ #else
+@@ -85,7 +94,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new[](size_t size,
+ }
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p,
+-                                             const std::nothrow_t&) __THROW {
++                                             const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #else
+@@ -94,7 +103,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p,
+ }
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p,
+-                                               const std::nothrow_t&) __THROW {
++                                               const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #else
+@@ -102,7 +111,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p,
+ #endif
+ }
+ 
+-SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p, size_t size) __THROW {
++SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p, size_t size) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -112,7 +121,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p, size_t size) __THROW {
+ #endif
+ }
+ 
+-SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p, size_t size) __THROW {
++SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p, size_t size) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -133,7 +142,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new(std::size_t size,
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void* operator new(std::size_t size,
+                                            std::align_val_t alignment,
+-                                           const std::nothrow_t&) __THROW {
++                                           const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   return aligned_alloc(static_cast<size_t>(alignment), size);
+ #else
+@@ -143,7 +152,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new(std::size_t size,
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete(
+     void* p,
+-    std::align_val_t alignment) __THROW {
++    std::align_val_t alignment) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -154,7 +163,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete(
+ }
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void
+-operator delete(void* p, std::size_t size, std::align_val_t alignment) __THROW {
++operator delete(void* p, std::size_t size, std::align_val_t alignment) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -166,7 +175,7 @@ operator delete(void* p, std::size_t size, std::align_val_t alignment) __THROW {
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete(void* p,
+                                              std::align_val_t alignment,
+-                                             const std::nothrow_t&) __THROW {
++                                             const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -187,7 +196,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new[](std::size_t size,
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void* operator new[](std::size_t size,
+                                              std::align_val_t alignment,
+-                                             const std::nothrow_t&) __THROW {
++                                             const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   return aligned_alloc(static_cast<size_t>(alignment), size);
+ #else
+@@ -197,7 +206,7 @@ SHIM_CPP_SYMBOLS_EXPORT void* operator new[](std::size_t size,
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](
+     void* p,
+-    std::align_val_t alignment) __THROW {
++    std::align_val_t alignment) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -210,7 +219,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](
+     void* p,
+     std::size_t size,
+-    std::align_val_t alignment) __THROW {
++    std::align_val_t alignment) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+@@ -222,7 +231,7 @@ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](
+ 
+ SHIM_CPP_SYMBOLS_EXPORT void operator delete[](void* p,
+                                                std::align_val_t alignment,
+-                                               const std::nothrow_t&) __THROW {
++                                               const std::nothrow_t&) SHIM_CPP_THROW {
+ #if PA_BUILDFLAG(FORWARD_THROUGH_MALLOC)
+   free(p);
+ #elif PA_BUILDFLAG(SHIM_SUPPORTS_SIZED_DEALLOC)
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_unittest.cc b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_unittest.cc
+index 0c4305b98e..379f5973d0 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_unittest.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_unittest.cc
+@@ -541,7 +541,7 @@ TEST_F(AllocatorShimTest, InterceptLibcSymbols) {
+   ASSERT_GE(allocs_intercepted_by_alignment[128], 1u);
+   ASSERT_GE(allocs_intercepted_by_size[53], 1u);
+ 
+-#if PA_BUILDFLAG(IS_POSIX) && !PA_BUILDFLAG(IS_ANDROID)
++#if PA_BUILDFLAG(IS_POSIX) && !PA_BUILDFLAG(IS_ANDROID) && !PA_BUILDFLAG(IS_HAIKU)
+   void* pvalloc_ptr = pvalloc(67);
+   ASSERT_NE(nullptr, pvalloc_ptr);
+   ASSERT_EQ(0u, reinterpret_cast<uintptr_t>(pvalloc_ptr) % kPageSize);
+@@ -595,7 +595,7 @@ TEST_F(AllocatorShimTest, InterceptLibcSymbols) {
+   free(memalign_ptr);
+   ASSERT_GE(frees_intercepted_by_addr[Hash(memalign_ptr)], 1u);
+ 
+-#if PA_BUILDFLAG(IS_POSIX) && !PA_BUILDFLAG(IS_ANDROID)
++#if PA_BUILDFLAG(IS_POSIX) && !PA_BUILDFLAG(IS_ANDROID) && !PA_BUILDFLAG(IS_HAIKU)
+   free(pvalloc_ptr);
+   ASSERT_GE(frees_intercepted_by_addr[Hash(pvalloc_ptr)], 1u);
+ #endif  // PA_BUILDFLAG(IS_POSIX) && !PA_BUILDFLAG(IS_ANDROID)
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/spinning_mutex.cc b/base/allocator/partition_allocator/src/partition_alloc/spinning_mutex.cc
+index edb2c47a7e..6e2894d534 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/spinning_mutex.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/spinning_mutex.cc
+@@ -101,12 +101,16 @@ void SpinningMutex::SetLockMetricsRecorderForTesting(
+ }
+ 
+ void SpinningMutex::Reinit() {
+-#if !PA_BUILDFLAG(IS_APPLE)
++#if PA_BUILDFLAG(IS_APPLE)
++  unfair_lock_ = OS_UNFAIR_LOCK_INIT;
++#elif PA_BUILDFLAG(IS_HAIKU)
++  // On Haiku, pthread_mutex_t tracks the owning thread_id, which changes in
++  // the forked child, so pthread_mutex_unlock() returns EPERM.
++  lock_ = PTHREAD_MUTEX_INITIALIZER;
++#else
+   // On most platforms, no need to re-init the lock, can just unlock it.
+   Release();
+-#else
+-  unfair_lock_ = OS_UNFAIR_LOCK_INIT;
+-#endif  // PA_BUILDFLAG(IS_APPLE)
++#endif
+ }
+ 
+ void SpinningMutex::AcquireSpinThenBlock() {
+diff --git a/base/process/memory_haiku.cc b/base/process/memory_haiku.cc
+index 2fc1fe28a0..fef08fe1b8 100644
+--- a/base/process/memory_haiku.cc
++++ b/base/process/memory_haiku.cc
+@@ -8,11 +8,20 @@
+ 
+ #include <new>
+ 
++#include "partition_alloc/buildflags.h"
++
++#if PA_BUILDFLAG(USE_ALLOCATOR_SHIM)
++#include "partition_alloc/shim/allocator_shim.h"  // nogncheck
++#endif
++
+ namespace base {
+ 
+ namespace {
+ 
+-void OnNoMemory() {
++void ReleaseReservationOrTerminate() {
++  if (internal::ReleaseAddressSpaceReservation()) {
++    return;
++  }
+   TerminateBecauseOutOfMemory(0);
+ }
+ 
+@@ -23,23 +32,36 @@ void EnableTerminationOnHeapCorruption() {
+ }
+ 
+ void EnableTerminationOnOutOfMemory() {
+-  // Without the allocator shim only operator new can be hooked.
+-  std::set_new_handler(&OnNoMemory);
++  std::set_new_handler(&ReleaseReservationOrTerminate);
++#if PA_BUILDFLAG(USE_ALLOCATOR_SHIM)
++  allocator_shim::SetCallNewHandlerOnMallocFailure(true);
++#endif
+ }
+ 
+-// Without the allocator shim (ADR-0009) malloc is the system one.
+ bool UncheckedMalloc(size_t size, void** result) {
++#if PA_BUILDFLAG(USE_ALLOCATOR_SHIM)
++  *result = allocator_shim::UncheckedAlloc(size);
++#else
+   *result = malloc(size);
++#endif
+   return *result != nullptr;
+ }
+ 
+ bool UncheckedCalloc(size_t num_items, size_t size, void** result) {
++#if PA_BUILDFLAG(USE_ALLOCATOR_SHIM)
++  *result = allocator_shim::UncheckedCalloc(num_items, size);
++#else
+   *result = calloc(num_items, size);
++#endif
+   return *result != nullptr;
+ }
+ 
+ void UncheckedFree(void* ptr) {
++#if PA_BUILDFLAG(USE_ALLOCATOR_SHIM)
++  allocator_shim::UncheckedFree(ptr);
++#else
+   free(ptr);
++#endif
+ }
+ 
+ }  // namespace base
+diff --git a/base/sampling_heap_profiler/sampling_heap_profiler_unittest.cc b/base/sampling_heap_profiler/sampling_heap_profiler_unittest.cc
+index 52bc7f4574..a136eb8a67 100644
+--- a/base/sampling_heap_profiler/sampling_heap_profiler_unittest.cc
++++ b/base/sampling_heap_profiler/sampling_heap_profiler_unittest.cc
+@@ -429,8 +429,8 @@ TEST_F(SamplingHeapProfilerTest, HookedAllocatorMuted) {
+   EXPECT_TRUE(collector.sample_removed);
+ }
+ 
+-// Counting resident bytes is not implemented on Fuchsia.
+-#if BUILDFLAG(IS_FUCHSIA)
++// Counting resident bytes is not implemented on Fuchsia or Haiku (no mincore).
++#if BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+ #define MAYBE_GetSamplesWithResidency DISABLED_GetSamplesWithResidency
+ #else
+ #define MAYBE_GetSamplesWithResidency GetSamplesWithResidency
+diff --git a/build_overrides/partition_alloc.gni b/build_overrides/partition_alloc.gni
+index 48f3d9b2fc..7a33abcc3b 100644
+--- a/build_overrides/partition_alloc.gni
++++ b/build_overrides/partition_alloc.gni
+@@ -83,8 +83,8 @@ if (is_asan || is_hwasan || is_lsan || is_tsan || is_msan) {
+   use_allocator_shim_default = false
+ }
+ 
+-# Under Fuchsia, the allocator shim is only required for PA-E.
+-if (is_fuchsia && _disable_partition_alloc_everywhere) {
++# Under Fuchsia and Haiku, the allocator shim is only required for PA-E.
++if ((is_fuchsia || is_haiku) && _disable_partition_alloc_everywhere) {
+   use_allocator_shim_default = false
+ }
+ 
+@@ -103,12 +103,6 @@ if (is_cronet_for_aosp_build) {
+   use_allocator_shim_default = false
+ }
+ 
+-# Haiku: no allocator shim (and so no PartitionAlloc-Everywhere / BRP) until
+-# the port is far enough to bring them up.
+-if (is_haiku) {
+-  use_allocator_shim_default = false
+-}
+-
+ shim_supports_sized_dealloc_default = use_sized_deallocation
+ 
+ shim_supports_alloc_token_default = use_alloc_token
+-- 
+2.98.0
+

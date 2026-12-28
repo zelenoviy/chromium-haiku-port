@@ -1,0 +1,643 @@
+From 7c4a78f7a6ffe1f4bdfa0c7b96f84976c5a5e301 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 28 Dec 2026 14:14:59 +0700
+Subject: [PATCH 137/140] haiku: enable process sandbox dynamically when kernel
+ APIs are available
+
+Detect enter_team_jail() and restrict_syscalls() at runtime with dlsym.
+When both are available, as on RenkuOS, place child processes in a team
+jail and restrict their syscalls according to the process type. When the
+APIs are absent, keep the existing warning that the sandbox is unavailable.
+--no-sandbox continues to disable the sandbox.
+
+Verified on RenkuOS with GUI windows, WebGL via Wayland and SwiftShader,
+local WebM video and audio, and the optional audio and network service
+sandboxes. Verified the fallback on vanilla Haiku with the same binary.
+---
+ chrome/app/BUILD.gn                           |   5 +-
+ chrome/app/chrome_main_delegate.cc            |  20 +-
+ .../sandbox_internals/sandbox_internals.ts    |  27 ++-
+ .../ui/webui/sandbox/sandbox_internals_ui.cc  |  27 ++-
+ .../public/mojom/storage_service.mojom        |   4 +-
+ content/gpu/gpu_main.cc                       |   9 +
+ content/renderer/BUILD.gn                     |   4 +
+ .../renderer_main_platform_delegate_haiku.cc  |  12 +-
+ content/utility/BUILD.gn                      |   1 +
+ content/utility/utility_main.cc               |   6 +
+ sandbox/policy/BUILD.gn                       |   6 +
+ sandbox/policy/haiku/sandbox_haiku.cc         | 205 ++++++++++++++++++
+ sandbox/policy/haiku/sandbox_haiku.h          |  38 ++++
+ sandbox/policy/sandbox.cc                     |  12 +
+ sandbox/policy/sandbox.h                      |   4 +
+ 15 files changed, 361 insertions(+), 19 deletions(-)
+ create mode 100644 sandbox/policy/haiku/sandbox_haiku.cc
+ create mode 100644 sandbox/policy/haiku/sandbox_haiku.h
+
+diff --git a/chrome/app/BUILD.gn b/chrome/app/BUILD.gn
+index 40111ac624..7dd1b355d5 100644
+--- a/chrome/app/BUILD.gn
++++ b/chrome/app/BUILD.gn
+@@ -204,7 +204,10 @@ static_library("test_support") {
+ 
+   if (is_haiku) {
+     # chrome_main_delegate.cc names --use-angle when HAIKU_ENABLE_GPU is set.
+-    deps += [ "//ui/gl" ]
++    deps += [
++      "//sandbox/policy",
++      "//ui/gl",
++    ]
+   }
+ 
+   if (is_mac || is_win || is_linux || is_haiku || is_chromeos) {
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 33d790030d..8d7b1cf8bd 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -95,6 +95,8 @@
+ #include "ui/base/ui_base_switches.h"
+ 
+ #if BUILDFLAG(IS_HAIKU)
++#include "sandbox/policy/haiku/sandbox_haiku.h"
++#include "sandbox/policy/switches.h"
+ #include "ui/gl/gl_switches.h"
+ #endif
+ #include "ui/webui/buildflags.h"
+@@ -1300,10 +1302,20 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+           switches::kUseANGLE,
+           gl::kANGLEImplementationSwiftShaderForWebGLName);
+     }
+-    // No process sandbox on Haiku until stage 9 (deferred.md "Sandbox"): the
+-    // child delegates are stubs, so --no-sandbox is not needed and not passed.
+-    LOG(WARNING) << "Haiku: process sandbox not implemented, browser children "
+-                    "run unsandboxed";
++    // Runtime-detect RenkuOS jail/filter. When those APIs are missing, keep
++    // the historical unsandboxed warning unchanged so vanilla Haiku, the
++    // custom fork, R5 and air/OS behave as before. --no-sandbox still skips
++    // the child engage path.
++    if (!sandbox::policy::HaikuSandboxApisAvailable()) {
++      LOG(WARNING) << "Haiku: process sandbox not implemented, browser children "
++                      "run unsandboxed";
++    } else if (command_line.HasSwitch(
++                   sandbox::policy::switches::kNoSandbox)) {
++      LOG(WARNING) << "Haiku: --no-sandbox specified, browser children run "
++                      "unsandboxed";
++    } else {
++      LOG(INFO) << "Haiku: process sandbox active (team jail + syscall filter)";
++    }
+   }
+ #endif  // BUILDFLAG(IS_HAIKU) && !defined(BUILDING_CHROME_RENDERER)
+ 
+diff --git a/chrome/browser/resources/sandbox_internals/sandbox_internals.ts b/chrome/browser/resources/sandbox_internals/sandbox_internals.ts
+index 9273695331..3e85230e4d 100644
+--- a/chrome/browser/resources/sandbox_internals/sandbox_internals.ts
++++ b/chrome/browser/resources/sandbox_internals/sandbox_internals.ts
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-// <if expr="is_linux or is_chromeos">
++// <if expr="is_linux or is_chromeos or is_haiku">
+ import '/strings.m.js';
+ 
+ import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
+@@ -123,7 +123,7 @@ function androidHandler() {
+ }
+ // </if>
+ 
+-// <if expr="is_linux or is_chromeos">
++// <if expr="is_linux or is_chromeos or is_haiku">
+ 
+ /**
+  * Adds a status row that reports either Yes or No.
+@@ -178,13 +178,34 @@ function linuxHandler() {
+ 
+   setEvaluation(loadTimeData.getBoolean('sandboxGood'));
+ }
++
++/**
++ * Haiku: keep the historical Linux-shaped "NOT adequately sandboxed" page
++ * when the RenkuOS APIs are missing. When they are present, report jail and
++ * syscall-filter status instead of claiming seccomp.
++ */
++function haikuHandler() {
++  if (!loadTimeData.getBoolean('haikuSandboxApis') ||
++      !loadTimeData.getBoolean('sandboxGood')) {
++    linuxHandler();
++    return;
++  }
++
++  addGoodBadRow('Haiku team jail', loadTimeData.getBoolean('haikuTeamJail'));
++  addGoodBadRow(
++      'Haiku syscall filter', loadTimeData.getBoolean('haikuSyscallFilter'));
++  setEvaluation(loadTimeData.getBoolean('sandboxGood'));
++}
+ // </if>
+ 
+ document.addEventListener('DOMContentLoaded', () => {
+   // <if expr="is_android">
+   androidHandler();
+   // </if>
+-  // <if expr="is_linux or is_chromeos">
++  // <if expr="(is_linux or is_chromeos) and not is_haiku">
+   linuxHandler();
+   // </if>
++  // <if expr="is_haiku">
++  haikuHandler();
++  // </if>
+ });
+diff --git a/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc b/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc
+index b1d114b4bb..61f806e435 100644
+--- a/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc
++++ b/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc
+@@ -31,6 +31,12 @@
+ #include "sandbox/policy/sandbox.h"
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "base/command_line.h"
++#include "sandbox/policy/haiku/sandbox_haiku.h"
++#include "sandbox/policy/switches.h"
++#endif
++
+ namespace {
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+@@ -66,15 +72,28 @@ static void SetSandboxStatusData(content::WebUIDataSource* source) {
+   source->AddBoolean("sandboxGood", good_layer1 && good_layer2);
+ }
+ #elif BUILDFLAG(IS_HAIKU)
+-// The page's resources are built with grit's is_linux on Haiku, so it reads the
+-// Linux keys. Haiku has no renderer sandbox yet (deferred, see deferred.md):
+-// report every layer as absent instead of leaving the keys undefined.
++// The page's resources are built with grit's is_linux on Haiku (the host
++// sys.platform), so the Linux keys must still be populated. There is no
++// seccomp/user-ns layer here. When the RenkuOS APIs are missing, keep every
++// key false so chrome://sandbox stays "You are NOT adequately sandboxed."
+ static void SetSandboxStatusData(content::WebUIDataSource* source) {
+   for (const char* key :
+        {"suid", "userNs", "pidNs", "netNs", "seccompBpf", "seccompTsync",
+-        "yamaBroker", "yamaNonbroker", "sandboxGood"}) {
++        "yamaBroker", "yamaNonbroker"}) {
+     source->AddBoolean(key, false);
+   }
++
++  const bool apis = sandbox::policy::HaikuSandboxApisAvailable();
++  const bool no_sandbox =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          sandbox::policy::switches::kNoSandbox);
++  // The browser process itself is never jailed. Report whether sandboxed
++  // children will actually engage jail+filter.
++  const bool children_sandboxed = apis && !no_sandbox;
++  source->AddBoolean("haikuSandboxApis", apis);
++  source->AddBoolean("haikuTeamJail", children_sandboxed);
++  source->AddBoolean("haikuSyscallFilter", children_sandboxed);
++  source->AddBoolean("sandboxGood", children_sandboxed);
+ }
+ #endif
+ 
+diff --git a/components/services/storage/public/mojom/storage_service.mojom b/components/services/storage/public/mojom/storage_service.mojom
+index c647f34f3e..2c4ff4a722 100644
+--- a/components/services/storage/public/mojom/storage_service.mojom
++++ b/components/services/storage/public/mojom/storage_service.mojom
+@@ -12,10 +12,10 @@ import "sandbox/policy/mojom/sandbox.mojom";
+ [EnableIfNot=is_android]
+ import "components/services/storage/public/mojom/filesystem/directory.mojom";
+ 
+-[EnableIf=is_chromeos|is_linux]
++[EnableIf=is_chromeos|is_linux|is_haiku]
+ const sandbox.mojom.Sandbox kStorageSandbox = sandbox.mojom.Sandbox.kUtility;
+ 
+-[EnableIfNot=is_chromeos|is_linux]
++[EnableIfNot=is_chromeos|is_linux|is_haiku]
+ const sandbox.mojom.Sandbox kStorageSandbox = sandbox.mojom.Sandbox.kService;
+ 
+ // The main interface into the Storage Service. The browser maintains a single
+diff --git a/content/gpu/gpu_main.cc b/content/gpu/gpu_main.cc
+index 3448a2c75b..07f5154312 100644
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -131,6 +131,11 @@
+ #include "sandbox/policy/sandbox_type.h"
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "sandbox/policy/sandbox.h"
++#include "sandbox/policy/sandbox_type.h"
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+ #include "base/message_loop/message_pump_apple.h"
+ #include "components/metal_util/device_removal.h"
+@@ -243,6 +248,10 @@ class ContentSandboxHelper : public gpu::GpuSandboxHelper {
+     }
+ #endif
+     return landlock_res && seccomp_res;
++#elif BUILDFLAG(IS_HAIKU)
++    return sandbox::policy::Sandbox::Initialize(
++        sandbox::policy::SandboxTypeFromCommandLine(
++            *base::CommandLine::ForCurrentProcess()));
+ #else
+     return false;
+ #endif
+diff --git a/content/renderer/BUILD.gn b/content/renderer/BUILD.gn
+index 487227422c..46e3aee752 100644
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -402,6 +402,10 @@ target(link_target_type, "renderer") {
+     deps += [ "//sandbox:sandbox_buildflags" ]
+   }
+ 
++  if (is_haiku) {
++    deps += [ "//sandbox/policy" ]
++  }
++
+   if (is_chromeos) {
+     deps += [
+       "//chromeos:chromeos_export",
+diff --git a/content/renderer/renderer_main_platform_delegate_haiku.cc b/content/renderer/renderer_main_platform_delegate_haiku.cc
+index 53ef06a178..ec2276ba9d 100644
+--- a/content/renderer/renderer_main_platform_delegate_haiku.cc
++++ b/content/renderer/renderer_main_platform_delegate_haiku.cc
+@@ -4,12 +4,11 @@
+ 
+ #include "content/renderer/renderer_main_platform_delegate.h"
+ 
+-namespace content {
++#include "base/command_line.h"
++#include "sandbox/policy/sandbox.h"
++#include "sandbox/policy/sandbox_type.h"
+ 
+-// The renderer sandbox is stage 9 (deferred.md); renderers run with
+-// --no-sandbox until then, so there is nothing to set up here. R Chromium
+-// drops to uid 65534 and calls a RenkuOS-only restrict_syscalls(); that is
+-// input for the stage 9 design, not for this stub.
++namespace content {
+ 
+ RendererMainPlatformDelegate::RendererMainPlatformDelegate(
+     const MainFunctionParams& parameters) {}
+@@ -21,6 +20,9 @@ void RendererMainPlatformDelegate::PlatformInitialize() {}
+ void RendererMainPlatformDelegate::PlatformUninitialize() {}
+ 
+ bool RendererMainPlatformDelegate::EnableSandbox() {
++  sandbox::policy::Sandbox::Initialize(
++      sandbox::policy::SandboxTypeFromCommandLine(
++          *base::CommandLine::ForCurrentProcess()));
+   return true;
+ }
+ 
+diff --git a/content/utility/BUILD.gn b/content/utility/BUILD.gn
+index b1d418e84f..dfdc1fd048 100644
+--- a/content/utility/BUILD.gn
++++ b/content/utility/BUILD.gn
+@@ -55,6 +55,7 @@ source_set("utility") {
+     "//net",
+     "//printing/buildflags",
+     "//sandbox",
++    "//sandbox/policy",
+     "//services/audio",
+     "//services/data_decoder:lib",
+     "//services/data_decoder/public/cpp",
+diff --git a/content/utility/utility_main.cc b/content/utility/utility_main.cc
+index 7439e6276c..b271cf4b61 100644
+--- a/content/utility/utility_main.cc
++++ b/content/utility/utility_main.cc
+@@ -512,6 +512,12 @@ int UtilityMain(MainFunctionParams parameters) {
+   }
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++  // Engage after warmup and before ChildProcess starts the IO thread.
++  sandbox::policy::Sandbox::Initialize(
++      sandbox::policy::SandboxTypeFromCommandLine(*parameters.command_line));
++#endif
++
+   base::ThreadType io_thread_type = base::ThreadType::kDefault;
+   // The video capture service's IO thread carries time-sensitive video frame
+   // deliveries over mojo channels.
+diff --git a/sandbox/policy/BUILD.gn b/sandbox/policy/BUILD.gn
+index 4af7b9f9d4..6871a06ce1 100644
+--- a/sandbox/policy/BUILD.gn
++++ b/sandbox/policy/BUILD.gn
+@@ -172,6 +172,12 @@ component("policy") {
+       "//sandbox/win:sandbox",
+     ]
+   }
++  if (is_haiku) {
++    sources += [
++      "haiku/sandbox_haiku.cc",
++      "haiku/sandbox_haiku.h",
++    ]
++  }
+   if (is_fuchsia) {
+     sources += [
+       "fuchsia/sandbox_policy_fuchsia.cc",
+diff --git a/sandbox/policy/haiku/sandbox_haiku.cc b/sandbox/policy/haiku/sandbox_haiku.cc
+new file mode 100644
+index 0000000000..754420c189
+--- /dev/null
++++ b/sandbox/policy/haiku/sandbox_haiku.cc
+@@ -0,0 +1,205 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "sandbox/policy/haiku/sandbox_haiku.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <OS.h>
++
++#include "base/check.h"
++#include "base/command_line.h"
++#include "base/logging.h"
++#include "sandbox/policy/mojom/sandbox.mojom.h"
++#include "sandbox/policy/sandbox_type.h"
++#include "sandbox/policy/switches.h"
++
++namespace sandbox {
++namespace policy {
++namespace {
++
++// Local copies of the RenkuOS OS.h values. This file must not include a
++// RenkuOS-only header and must not mention the symbols at link time.
++constexpr uint32_t kGroupBasic = 0x0001;
++constexpr uint32_t kGroupFileRead = 0x0002;
++constexpr uint32_t kGroupFileWrite = 0x0004;
++constexpr uint32_t kGroupSocket = 0x0008;
++constexpr uint32_t kGroupPort = 0x0020;
++constexpr uint32_t kGroupAreaShare = 0x0040;
++
++using EnterTeamJailFn = status_t (*)();
++using RestrictSyscallsFn = status_t (*)(uint32_t allowed_groups);
++
++struct HaikuSandboxApis {
++  EnterTeamJailFn enter_team_jail = nullptr;
++  RestrictSyscallsFn restrict_syscalls = nullptr;
++};
++
++HaikuSandboxApis ResolveApis() {
++  HaikuSandboxApis apis;
++  apis.enter_team_jail = reinterpret_cast<EnterTeamJailFn>(
++      dlsym(RTLD_DEFAULT, "enter_team_jail"));
++  apis.restrict_syscalls = reinterpret_cast<RestrictSyscallsFn>(
++      dlsym(RTLD_DEFAULT, "restrict_syscalls"));
++  return apis;
++}
++
++const HaikuSandboxApis& GetApis() {
++  static const HaikuSandboxApis apis = ResolveApis();
++  return apis;
++}
++
++bool g_jail_active = false;
++bool g_filter_active = false;
++
++uint32_t AllowedGroupsForType(sandbox::mojom::Sandbox sandbox_type) {
++  constexpr uint32_t kRendererMask = kGroupBasic | kGroupFileRead;
++  constexpr uint32_t kUtilityMask =
++      kGroupBasic | kGroupFileRead | kGroupFileWrite;
++  // Haiku DNS and FilePathWatcher talk to system services through ports.
++  // SOCKET alone left NetworkServiceSandbox with net::ERR_INTERNET_DISCONNECTED
++  // because create_port()/find_port() returned B_NOT_ALLOWED.
++  constexpr uint32_t kNetworkMask = kUtilityMask | kGroupSocket | kGroupPort;
++  // Out-of-process audio talks to media_server through a named port and
++  // shares Media Kit buffers with clone_area/transfer_area. PORT alone
++  // engaged, but BSoundPlayer never received buffers and playback stalled.
++  // The default Haiku launch keeps audio in-process; this mask is only used
++  // if an audio utility is actually started. SOCKET and FILE_WRITE stay denied.
++  constexpr uint32_t kAudioMask =
++      kGroupBasic | kGroupFileRead | kGroupPort | kGroupAreaShare;
++
++  switch (sandbox_type) {
++    case sandbox::mojom::Sandbox::kRenderer:
++    case sandbox::mojom::Sandbox::kService:
++    case sandbox::mojom::Sandbox::kServiceWithJit:
++    case sandbox::mojom::Sandbox::kPrintCompositor:
++    case sandbox::mojom::Sandbox::kCdm:
++    case sandbox::mojom::Sandbox::kOnDeviceModelExecution:
++    case sandbox::mojom::Sandbox::kScreenAI:
++    case sandbox::mojom::Sandbox::kPlatformRuntime:
++    case sandbox::mojom::Sandbox::kSpeechRecognition:
++      return kRendererMask;
++    case sandbox::mojom::Sandbox::kUtility:
++    case sandbox::mojom::Sandbox::kPrintBackend:
++    case sandbox::mojom::Sandbox::kGpu:
++      // GPU persistent cache writes shader files after lockdown. FILE_WRITE is
++      // required; SOCKET/PORT/AREA_SHARE stay denied.
++      return kUtilityMask;
++    case sandbox::mojom::Sandbox::kNetwork:
++      return kNetworkMask;
++    case sandbox::mojom::Sandbox::kAudio:
++      return kAudioMask;
++    case sandbox::mojom::Sandbox::kNoSandbox:
++      return 0;
++  }
++  return kRendererMask;
++}
++
++void SelfTestEngagedSandbox(uint32_t allowed_groups) {
++  // Defensive checks modelled on Linux EnableSandbox(): prove the filter and
++  // jail actually deny the operations this mask claims to drop.
++  if ((allowed_groups & kGroupSocket) == 0) {
++    errno = 0;
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    PCHECK(fd < 0);
++    CHECK_EQ(errno, EPERM);
++  }
++
++  if ((allowed_groups & kGroupPort) == 0) {
++    port_id port = find_port("system:roster");
++    CHECK_LT(port, 0);
++  }
++
++  if ((allowed_groups & kGroupFileWrite) == 0) {
++    errno = 0;
++    int fd = open("/tmp/haiku-sandbox-write-probe", O_WRONLY | O_CREAT, 0600);
++    PCHECK(fd < 0);
++    CHECK_EQ(errno, EPERM);
++  }
++
++  if ((allowed_groups & kGroupAreaShare) == 0) {
++    void* address = nullptr;
++    area_id area = create_area("haiku sandbox self-test", &address,
++                               B_ANY_ADDRESS, B_PAGE_SIZE, B_NO_LOCK,
++                               B_READ_AREA | B_WRITE_AREA);
++    CHECK_GE(area, 0);
++    area_id cloned =
++        clone_area("haiku sandbox clone", &address, B_ANY_ADDRESS,
++                   B_READ_AREA | B_WRITE_AREA, area);
++    CHECK_LT(cloned, 0);
++    CHECK_EQ(delete_area(area), B_OK);
++  }
++
++  // The jail hides the parent (browser) team. getppid() is the browser after
++  // the Haiku fork+exec launch.
++  team_info info;
++  CHECK_NE(get_team_info(getppid(), &info), B_OK);
++  CHECK_EQ(get_team_info(getpid(), &info), B_OK);
++}
++
++}  // namespace
++
++bool HaikuSandboxApisAvailable() {
++  const HaikuSandboxApis& apis = GetApis();
++  return apis.enter_team_jail && apis.restrict_syscalls;
++}
++
++bool HaikuSandboxActive() {
++  return g_jail_active && g_filter_active;
++}
++
++bool HaikuTeamJailActive() {
++  return g_jail_active;
++}
++
++bool HaikuSyscallFilterActive() {
++  return g_filter_active;
++}
++
++bool EngageHaikuSandbox(sandbox::mojom::Sandbox sandbox_type) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kNoSandbox) ||
++      IsUnsandboxedSandboxType(sandbox_type)) {
++    return false;
++  }
++
++  if (!HaikuSandboxApisAvailable()) {
++    return false;
++  }
++
++  if (HaikuSandboxActive()) {
++    return true;
++  }
++
++  // enter_team_jail() may only be called from the team's main thread. On
++  // Haiku the main thread id equals the team id.
++  CHECK_EQ(find_thread(nullptr), getpid());
++
++  const HaikuSandboxApis& apis = GetApis();
++  status_t jail_status = apis.enter_team_jail();
++  CHECK_EQ(jail_status, B_OK) << "enter_team_jail failed: " << jail_status;
++  g_jail_active = true;
++
++  uint32_t allowed_groups = AllowedGroupsForType(sandbox_type);
++  CHECK_NE(allowed_groups, 0u);
++  status_t filter_status = apis.restrict_syscalls(allowed_groups);
++  CHECK_EQ(filter_status, B_OK)
++      << "restrict_syscalls failed: " << filter_status;
++  g_filter_active = true;
++
++  SelfTestEngagedSandbox(allowed_groups);
++
++  LOG(INFO) << "Haiku sandbox: jail+filter engaged type="
++            << static_cast<int>(sandbox_type) << " mask=" << allowed_groups;
++  LOG(INFO) << "Haiku sandbox: self-test passed (socket/port/write/clone/"
++               "host team blocked as required by mask)";
++  return true;
++}
++
++}  // namespace policy
++}  // namespace sandbox
+diff --git a/sandbox/policy/haiku/sandbox_haiku.h b/sandbox/policy/haiku/sandbox_haiku.h
+new file mode 100644
+index 0000000000..be6d2bf16f
+--- /dev/null
++++ b/sandbox/policy/haiku/sandbox_haiku.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SANDBOX_POLICY_HAIKU_SANDBOX_HAIKU_H_
++#define SANDBOX_POLICY_HAIKU_SANDBOX_HAIKU_H_
++
++#include "sandbox/policy/export.h"
++
++namespace sandbox {
++namespace mojom {
++enum class Sandbox;
++}  // namespace mojom
++
++namespace policy {
++
++// True when this process resolved both RenkuOS sandbox entry points with
++// dlsym(RTLD_DEFAULT, ...). Vanilla Haiku, the custom fork, R5 and air/OS
++// return false. Presence of the symbols is not itself a sandbox.
++SANDBOX_POLICY_EXPORT bool HaikuSandboxApisAvailable();
++
++// True only after this process successfully entered a team jail and applied
++// restrict_syscalls(). The browser process never engages and stays false.
++SANDBOX_POLICY_EXPORT bool HaikuSandboxActive();
++SANDBOX_POLICY_EXPORT bool HaikuTeamJailActive();
++SANDBOX_POLICY_EXPORT bool HaikuSyscallFilterActive();
++
++// Apply the Haiku jail + syscall filter for |sandbox_type|.
++// Returns true if the sandbox was engaged. Returns false when the APIs are
++// missing or |sandbox_type| is unsandboxed. If the APIs exist but a call
++// fails, the process CHECKs (fail closed).
++SANDBOX_POLICY_EXPORT bool EngageHaikuSandbox(
++    sandbox::mojom::Sandbox sandbox_type);
++
++}  // namespace policy
++}  // namespace sandbox
++
++#endif  // SANDBOX_POLICY_HAIKU_SANDBOX_HAIKU_H_
+diff --git a/sandbox/policy/sandbox.cc b/sandbox/policy/sandbox.cc
+index 9a2069e14f..83399b3f3a 100644
+--- a/sandbox/policy/sandbox.cc
++++ b/sandbox/policy/sandbox.cc
+@@ -35,6 +35,10 @@
+ #include "sandbox/win/src/target_services.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "sandbox/policy/haiku/sandbox_haiku.h"
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ namespace sandbox {
+ namespace policy {
+ 
+@@ -77,6 +81,12 @@ bool Sandbox::Initialize(sandbox::mojom::Sandbox sandbox_type,
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_HAIKU)
++bool Sandbox::Initialize(sandbox::mojom::Sandbox sandbox_type) {
++  return EngageHaikuSandbox(sandbox_type);
++}
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ // static
+ bool Sandbox::IsProcessSandboxed() {
+   auto* command_line = base::CommandLine::ForCurrentProcess();
+@@ -133,6 +143,8 @@ bool Sandbox::IsProcessSandboxed() {
+   const auto integrity_level = base::GetCurrentProcessIntegrityLevel();
+   return integrity_level != base::INTEGRITY_UNKNOWN &&
+          integrity_level < base::MEDIUM_INTEGRITY;
++#elif BUILDFLAG(IS_HAIKU)
++  return HaikuSandboxActive();
+ #else
+   return false;
+ #endif
+diff --git a/sandbox/policy/sandbox.h b/sandbox/policy/sandbox.h
+index abac51e79b..30eec07d9f 100644
+--- a/sandbox/policy/sandbox.h
++++ b/sandbox/policy/sandbox.h
+@@ -43,6 +43,10 @@ class SANDBOX_POLICY_EXPORT Sandbox {
+                          SandboxInterfaceInfo* sandbox_info);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_HAIKU)
++  static bool Initialize(sandbox::mojom::Sandbox sandbox_type);
++#endif  // BUILDFLAG(IS_HAIKU)
++
+   // Returns true if the current process is running with a sandbox, and false
+   // if the process is not sandboxed. This should be used to assert that code is
+   // not running at high-privilege (e.g. in the browser process):
+-- 
+2.98.0
+

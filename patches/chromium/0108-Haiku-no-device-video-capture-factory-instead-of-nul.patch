@@ -1,0 +1,40 @@
+From a3163b33ba4daf6c1cbb4831c06269b15228d7d7 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sat, 12 Dec 2026 00:20:20 +0700
+Subject: [PATCH 108/129] Haiku: no-device video capture factory instead of
+ nullptr
+
+CreatePlatformSpecificVideoCaptureDeviceFactory() returned nullptr on
+Haiku (NOTIMPLEMENTED), and VideoCaptureSystemImpl::GetDeviceInfosAsync()
+dereferences the factory, so the first page that enumerates media
+devices crashed the video capture utility with SIGSEGV.
+
+Return a FakeVideoCaptureDeviceFactory with an empty device list, as the
+qtwebengine-haiku port does: pages see no camera. A real Media Kit
+camera backend (RenkuOS qtwebengine has VideoCaptureDeviceFactoryHaiku)
+is postponed.
+---
+ media/capture/video/create_video_capture_device_factory.cc | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/media/capture/video/create_video_capture_device_factory.cc b/media/capture/video/create_video_capture_device_factory.cc
+index ed8a1386308..544bfc8a03f 100644
+--- a/media/capture/video/create_video_capture_device_factory.cc
++++ b/media/capture/video/create_video_capture_device_factory.cc
+@@ -85,6 +85,13 @@ CreatePlatformSpecificVideoCaptureDeviceFactory(
+   return std::make_unique<VideoCaptureDeviceFactoryFuchsia>();
+ #elif BUILDFLAG(IS_IOS)
+   return CreateFakeVideoCaptureDeviceFactory();
++#elif BUILDFLAG(IS_HAIKU)
++  // No camera backend on Haiku yet. VideoCaptureSystemImpl dereferences the
++  // factory unconditionally, so hand back a fake factory with no devices:
++  // pages see no camera instead of crashing the video capture service.
++  auto factory = std::make_unique<FakeVideoCaptureDeviceFactory>();
++  factory->SetToCustomDevicesConfig({});
++  return factory;
+ #else
+   NOTIMPLEMENTED();
+   return nullptr;
+-- 
+2.53.0
+

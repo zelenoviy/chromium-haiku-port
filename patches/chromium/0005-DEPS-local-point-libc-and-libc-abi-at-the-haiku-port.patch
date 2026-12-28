@@ -1,0 +1,23 @@
+From f34397c28dcdd2e93e37c96bb04e6e5a6c7f01e8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:45:47 +0700
+Subject: [PATCH 005/129] DEPS-local: point libc++ and libc++abi at the
+ haiku-port branches
+
+Local gitlink bump only (commits exist only in this checkout): libc++ = HaikuPorts port + <cctype> macro fix, libc++abi = __cxa_thread_atexit guard. The submodule patches are exported separately.
+
+(cherry picked from commit 332f492418f142c4892d6a5e3a15129f056e159d)
+---
+ third_party/libc++/src | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/third_party/libc++/src b/third_party/libc++/src
+index def01bd012f..b1fe1ba27e2 160000
+--- a/third_party/libc++/src
++++ b/third_party/libc++/src
+@@ -1 +1 @@
+-Subproject commit def01bd012f56d2fd8f5e2dc75dc28a846ab9cdb
++Subproject commit b1fe1ba27e2d312f1d615fc2c16a3d14eaf2d993
+-- 
+2.53.0
+

@@ -1,0 +1,24 @@
+From 48ab98afae5943ac2845989090a230571bce43c2 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 18:06:09 +0700
+Subject: [PATCH 022/129] Haiku: add d8 to //tools/haiku_stage3
+
+(cherry picked from commit 30751cf3506d674fdd132158fe06161efc9bad17)
+---
+ tools/haiku_stage3/BUILD.gn | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+index 0bc7641fe66..f71caea4b40 100644
+--- a/tools/haiku_stage3/BUILD.gn
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -13,5 +13,6 @@ group("haiku_stage3") {
+     "//skia:skia_unittests",
+     "//sql:sql_unittests",
+     "//third_party/boringssl:boringssl_ssl_tests",
++    "//v8:d8",
+   ]
+ }
+-- 
+2.53.0
+

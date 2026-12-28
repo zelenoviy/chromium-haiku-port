@@ -1,0 +1,41 @@
+From 42e0d5518e39f12b589bb1d30d8cf5c841fde36c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:56:07 +0700
+Subject: [PATCH 071/129] Haiku: WebUI resource GN lists include Haiku (mojo
+ version.mojom-webui, settings captions page)
+
+ui/webui/resources/mojo ships version.mojom-webui.ts only on desktop/Android lists (glic api tsc: Cannot find module version.mojom-webui.js); settings a11y_page_index.ts imports captions_page.js, listed only under is_linux.
+---
+ chrome/browser/resources/settings/BUILD.gn | 2 +-
+ ui/webui/resources/mojo/BUILD.gn           | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/chrome/browser/resources/settings/BUILD.gn b/chrome/browser/resources/settings/BUILD.gn
+index 8e7f89277b9..4b11e7d4411 100644
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -572,7 +572,7 @@ build_webui("build") {
+     ]
+   }
+ 
+-  if (is_linux) {
++  if (is_linux || is_haiku) {
+     ts_files += [
+       "a11y_page/captions_page.html.ts",
+       "a11y_page/captions_page.ts",
+diff --git a/ui/webui/resources/mojo/BUILD.gn b/ui/webui/resources/mojo/BUILD.gn
+index 70ba89cb3c7..2b989bc341e 100644
+--- a/ui/webui/resources/mojo/BUILD.gn
++++ b/ui/webui/resources/mojo/BUILD.gn
+@@ -107,7 +107,7 @@ if ((!is_android && !is_ios) || is_desktop_android) {
+       [ "components/user_education/webui/user_education.mojom-webui.ts" ]
+ }
+ 
+-if (is_mac || is_win || is_linux || is_chromeos || is_android) {
++if (is_mac || is_win || is_linux || is_haiku || is_chromeos || is_android) {
+   mojo_ts_files += [ "mojo/public/mojom/base/version.mojom-webui.ts" ]
+ }
+ 
+-- 
+2.53.0
+

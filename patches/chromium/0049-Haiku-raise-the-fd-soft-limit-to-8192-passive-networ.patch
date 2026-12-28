@@ -1,0 +1,51 @@
+From 7151d046ff03b1ccc510b71026acb31786c3d4fd Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 08:36:48 +0700
+Subject: [PATCH 049/129] Haiku: raise the fd soft limit to 8192; passive
+ network notifier delays (step 4.3)
+
+Haiku's soft RLIMIT_NOFILE is 256 (hard 8192), like Apple's, so the
+browser raises it as on Apple/Linux; children inherit it. The passive
+NetworkChangeNotifier gets the Linux delays instead of NOTIMPLEMENTED.
+
+(cherry picked from commit e65e7514e414f0031701a3dbe46663f5f244702d)
+---
+ content/browser/browser_main_loop.cc        | 3 ++-
+ net/base/network_change_notifier_passive.cc | 7 +++++++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+index 654641b4e76..02403db054b 100644
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -623,7 +623,8 @@ int BrowserMainLoop::EarlyInitialization() {
+   base::PlatformThread::SetDefaultThreadType(base::ThreadType::kPresentation);
+ 
+ #if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_ANDROID)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
++  // Haiku: the soft limit is 256 (hard 8192), like Apple.
+   // We use quite a few file descriptors for our IPC as well as disk the disk
+   // cache, and the default limit on Apple is low (256), so bump it up.
+ 
+diff --git a/net/base/network_change_notifier_passive.cc b/net/base/network_change_notifier_passive.cc
+index a5d54954ef0..f711b2d782e 100644
+--- a/net/base/network_change_notifier_passive.cc
++++ b/net/base/network_change_notifier_passive.cc
+@@ -119,6 +119,13 @@ NetworkChangeNotifierPassive::NetworkChangeCalculatorParamsPassive() {
+   params = NetworkChangeNotifierAndroid::NetworkChangeCalculatorParamsAndroid();
+ #elif BUILDFLAG(IS_LINUX)
+   params = NetworkChangeNotifierLinux::NetworkChangeCalculatorParamsLinux();
++#elif BUILDFLAG(IS_HAIKU)
++  // No Haiku notifier yet (stage 7, deferred.md): the passive notifier gets
++  // the Linux delays, which suit a desktop with the same kind of transitions.
++  params.ip_address_offline_delay_ = base::Milliseconds(2000);
++  params.ip_address_online_delay_ = base::Milliseconds(2000);
++  params.connection_type_offline_delay_ = base::Milliseconds(1500);
++  params.connection_type_online_delay_ = base::Milliseconds(500);
+ #else
+   NOTIMPLEMENTED();
+ #endif
+-- 
+2.53.0
+

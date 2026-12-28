@@ -1,0 +1,31 @@
+From cce3e8284fc5295d332ef3858420e78881b603cb Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 03:24:57 +0700
+Subject: [PATCH] Haiku: avoid clash with the global struct fpu_state from
+ <signal.h> (step 4.1)
+
+(cherry picked from commit af0b1d18bd13d126d46486157db81724390ffbf0)
+---
+ src/threadpool-utils.h | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/threadpool-utils.h b/src/threadpool-utils.h
+index d080c58..1c2616d 100644
+--- a/src/threadpool-utils.h
++++ b/src/threadpool-utils.h
+@@ -26,6 +26,12 @@
+ #include <intrin.h>
+ #endif
+ 
++#if defined(__HAIKU__)
++/* Haiku's <signal.h> (arch/x86_64/signal.h) already declares a global
++ * struct fpu_state (the FXSAVE area); keep pthreadpool's own type apart. */
++#define fpu_state pthreadpool_fpu_state
++#endif
++
+ struct fpu_state {
+ #if defined(__GNUC__) && defined(__arm__) && defined(__ARM_FP) && \
+         (__ARM_FP != 0) ||                                        \
+-- 
+2.53.0
+

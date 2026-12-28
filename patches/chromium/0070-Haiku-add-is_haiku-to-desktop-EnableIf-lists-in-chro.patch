@@ -1,0 +1,114 @@
+From 474dbadf41a29420cb7fa0eeadaaf3f02ba5dd2b Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:56:06 +0700
+Subject: [PATCH 070/129] Haiku: add is_haiku to desktop [EnableIf] lists in
+ chrome/ .mojom files (stage 6.1 round 2, 9 edits)
+
+Rule (haiku-port gn-work/stage6/bulk-mojom-desktop.py, a rebase helper; this commit is canonical): an [EnableIf=...] list in chrome/ or components/ that names is_linux together with is_win or is_mac gets |is_haiku (mojom.gni already passes is_haiku as an enabled feature). Without it the generated C++ and TS lack the enum members/interfaces that chrome code uses (cross_device_signin_qr_bubble PageHandlerFactory, infobar_internals InfoBarType values, CertificateSource.kProvisionedClientCert, platform_runtime). Skipped: components/on_device_translation (its EnableIfNot companion already gives Haiku kNoSandbox, right without a sandbox). See REVIEW-NOTES.
+---
+ .../resources/certificate_manager/certificate_manager.mojom | 2 +-
+ .../ui/webui/infobar_internals/infobar_internals.mojom      | 6 +++---
+ .../cross_device_signin_qr_bubble.mojom                     | 4 ++--
+ .../common/request_header_integrity/platform_runtime.mojom  | 6 +++---
+ 4 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/chrome/browser/resources/certificate_manager/certificate_manager.mojom b/chrome/browser/resources/certificate_manager/certificate_manager.mojom
+index 355b22a3cf1..1dd77827b45 100644
+--- a/chrome/browser/resources/certificate_manager/certificate_manager.mojom
++++ b/chrome/browser/resources/certificate_manager/certificate_manager.mojom
+@@ -59,7 +59,7 @@ enum CertificateSource {
+ 
+   // Enterprise provisioned client certificates. Only enabled on platforms
+   // where that feature is available.
+-  [EnableIf=is_linux|is_mac|is_win] kProvisionedClientCert,
++  [EnableIf=is_linux|is_mac|is_win|is_haiku] kProvisionedClientCert,
+ 
+   // Extension provided client certificates.
+   [EnableIf=is_chromeos] kExtensionsClientCert,
+diff --git a/chrome/browser/ui/webui/infobar_internals/infobar_internals.mojom b/chrome/browser/ui/webui/infobar_internals/infobar_internals.mojom
+index ffd54e1104a..cec27f46932 100644
+--- a/chrome/browser/ui/webui/infobar_internals/infobar_internals.mojom
++++ b/chrome/browser/ui/webui/infobar_internals/infobar_internals.mojom
+@@ -25,7 +25,7 @@ enum InfoBarType {
+ 
+   // Default browser infobar. Can only be triggered on non-ChromeOS desktop
+   // platforms.
+-  [EnableIf=is_win|is_mac|is_linux]
++  [EnableIf=is_win|is_mac|is_linux|is_haiku]
+   kDefaultBrowser,
+ 
+   // DevTools infobar.
+@@ -38,7 +38,7 @@ enum InfoBarType {
+   kDevToolsSharedProcess,
+ 
+   // Enable link capturing infobar. Can only be triggered on Win, Mac and Linux.
+-  [EnableIf=is_win|is_mac|is_linux]
++  [EnableIf=is_win|is_mac|is_linux|is_haiku]
+   kEnableLinkCapturing,
+ 
+   // Extension DevTools infobar.
+@@ -93,7 +93,7 @@ enum InfoBarType {
+   kPinToTaskbar,
+ 
+   // Session restore infobar. Can only be triggered on Win, Mac and Linux.
+-  [EnableIf=is_win|is_mac|is_linux]
++  [EnableIf=is_win|is_mac|is_linux|is_haiku]
+   kSessionRestore,
+ 
+   // Startup launch infobar. Can only be triggered on Windows.
+diff --git a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom
+index 2409b138c63..00c0b02b3d4 100644
+--- a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom
++++ b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom
+@@ -15,7 +15,7 @@ struct CrossDeviceSigninQrBubbleData {
+ 
+ // Used by the WebUI page to bootstrap communication.
+ // Messages sent from WebUI to C++.
+-[EnableIf=is_linux|is_mac|is_win]
++[EnableIf=is_linux|is_mac|is_win|is_haiku]
+ interface PageHandlerFactory {
+   // Creates a PageHandler to enable communication with the C++ backend.
+   // |handler|: A pending receiver that will be bound to the C++ implementation.
+@@ -24,7 +24,7 @@ interface PageHandlerFactory {
+ };
+ 
+ // Messages sent from WebUI to C++.
+-[EnableIf=is_linux|is_mac|is_win]
++[EnableIf=is_linux|is_mac|is_win|is_haiku]
+ interface PageHandler {
+   // Fetches the user's current account information and a generated QR code.
+   // This is called once by the frontend to populate the UI when it loads.
+diff --git a/chrome/common/request_header_integrity/platform_runtime.mojom b/chrome/common/request_header_integrity/platform_runtime.mojom
+index d9d4fddd67f..818a0c86cdc 100644
+--- a/chrome/common/request_header_integrity/platform_runtime.mojom
++++ b/chrome/common/request_header_integrity/platform_runtime.mojom
+@@ -9,7 +9,7 @@ import "sandbox/policy/mojom/sandbox.mojom";
+ import "services/network/public/mojom/http_request_headers.mojom";
+ 
+ // Outcome of one invocation of the native library.
+-[EnableIf=is_chromeos|is_linux|is_mac|is_win]
++[EnableIf=is_chromeos|is_linux|is_mac|is_win|is_haiku]
+ enum PlatformRuntimeStatus {
+   // The library could not be loaded, or is not present.
+   kLibraryUnavailable,
+@@ -23,7 +23,7 @@ enum PlatformRuntimeStatus {
+ };
+ 
+ // Bound to a single loaded instance of the native Platform Runtime library.
+-[EnableIf=is_chromeos|is_linux|is_mac|is_win]
++[EnableIf=is_chromeos|is_linux|is_mac|is_win|is_haiku]
+ interface PlatformRuntime {
+   // Invokes the loaded library over `input_headers` and returns the headers it
+   // wrote.
+@@ -43,7 +43,7 @@ interface PlatformRuntime {
+ // service is a thin wrapper around the library's entry point: it loads the
+ // library once via `LoadLibrary`, and `PlatformRuntime` forwards
+ // `input_headers` to that loaded library and returns the headers written back.
+-[EnableIf=is_chromeos|is_linux|is_mac|is_win,
++[EnableIf=is_chromeos|is_linux|is_mac|is_win|is_haiku,
+  ServiceSandbox=sandbox.mojom.Sandbox.kPlatformRuntime]
+ interface PlatformRuntimeService {
+   // Loads the library at `library_path` once and binds `runtime` to it.
+-- 
+2.53.0
+

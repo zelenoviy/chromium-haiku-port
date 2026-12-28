@@ -1,0 +1,200 @@
+From ea630719d65ef67a1c6f3974b1795fb96257a5f1 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 03:24:57 +0700
+Subject: [PATCH 1/2] Haiku: rtc_base socket/thread/network build on Haiku
+ (step 4.1)
+
+Use feature-test macros instead of OS lists: guard IPV6_TCLASS, IPV6_RECVTCLASS/IP_RECVTOS, TCP_KEEP*, SO_TIMESTAMP/SCM_TIMESTAMP and IFF_RUNNING (fall back to IFF_LINK); unsupported options return -1. Haiku has IP_DONTFRAG, so OPT_DONTFRAGMENT uses it. Thread id via find_thread(nullptr), thread names via rename_thread() (idea from the Firefox Haiku port in haikuports).
+
+(cherry picked from commit 33fd6df62d7602a0c67aba26f1804b2843d898b2)
+---
+ rtc_base/network.cc                |  5 ++++
+ rtc_base/physical_socket_server.cc | 38 +++++++++++++++++++++++++++---
+ rtc_base/platform_thread_types.cc  | 11 +++++++++
+ 3 files changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/rtc_base/network.cc b/rtc_base/network.cc
+index 9c5818a1e8..deb6f69ad9 100644
+--- a/rtc_base/network.cc
++++ b/rtc_base/network.cc
+@@ -667,7 +667,12 @@ void BasicNetworkManager::ConvertIfAddrs(
+       continue;
+     }
+     // Skip ones which are down.
++#if defined(IFF_RUNNING)
+     if (!(cursor->ifa_flags & IFF_RUNNING)) {
++#else
++    // Haiku: no IFF_RUNNING; IFF_LINK means the link is up (as in //net).
++    if (!(cursor->ifa_flags & IFF_LINK)) {
++#endif
+       RTC_LOG(LS_INFO) << "Skip interface because of not IFF_RUNNING: "
+                        << ip.ToSensitiveString();
+       continue;
+diff --git a/rtc_base/physical_socket_server.cc b/rtc_base/physical_socket_server.cc
+index 28501d5b96..62c6fec503 100644
+--- a/rtc_base/physical_socket_server.cc
++++ b/rtc_base/physical_socket_server.cc
+@@ -422,7 +422,7 @@ int PhysicalSocket::SetOption(Option opt, int value) {
+     ecn_send_options_ = value;
+     value = dscp_ + (ecn_send_options_ & kEcnMask);
+   }
+-#if defined(WEBRTC_POSIX)
++#if defined(WEBRTC_POSIX) && defined(IPV6_TCLASS)
+   if (sopt == IPV6_TCLASS) {
+     // Set the IPv4 option in all cases to support dual-stack sockets.
+     // Don't bother checking the return code, as this is expected to fail if
+@@ -607,8 +607,11 @@ int PhysicalSocket::DoReadFromSocket(void* buffer,
+ #else
+         constexpr int kIpTosCmsgType = IP_TOS;
+ #endif
+-        if ((cmsg->cmsg_type == IPV6_TCLASS &&
++        if (
++#if defined(IPV6_TCLASS)
++            (cmsg->cmsg_type == IPV6_TCLASS &&
+              cmsg->cmsg_level == IPPROTO_IPV6) ||
++#endif
+             (cmsg->cmsg_type == kIpTosCmsgType &&
+              cmsg->cmsg_level == IPPROTO_IP)) {
+           *ecn = EcnFromDs(CMSG_DATA(cmsg)[0]);
+@@ -616,6 +619,7 @@ int PhysicalSocket::DoReadFromSocket(void* buffer,
+       }
+       if (cmsg->cmsg_level != SOL_SOCKET)
+         continue;
++#if defined(SCM_TIMESTAMP)
+       if (timestamp && cmsg->cmsg_type == SCM_TIMESTAMP) {
+         timeval ts;
+         std::memcpy(static_cast<void*>(&ts), CMSG_DATA(cmsg), sizeof(ts));
+@@ -623,6 +627,7 @@ int PhysicalSocket::DoReadFromSocket(void* buffer,
+             (Timestamp::Seconds(ts.tv_sec) + TimeDelta::Micros(ts.tv_usec))
+                 .us();
+       }
++#endif
+     }
+   }
+   if (out_addr) {
+@@ -768,6 +773,11 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+ #elif defined(WEBRTC_MAC) || defined(BSD)
+       RTC_LOG(LS_WARNING) << "Socket::OPT_DONTFRAGMENT not supported.";
+       return -1;
++#elif defined(__HAIKU__)
++      // Haiku has IP_DONTFRAG (int, 0/1) and no IP_MTU_DISCOVER.
++      *slevel = IPPROTO_IP;
++      *sopt = IP_DONTFRAG;
++      break;
+ #elif defined(WEBRTC_POSIX)
+       *slevel = IPPROTO_IP;
+       *sopt = IP_MTU_DISCOVER;
+@@ -788,8 +798,13 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+     case OPT_DSCP:
+ #if defined(WEBRTC_POSIX)
+       if (family_ == AF_INET6) {
++#if defined(IPV6_TCLASS)
+         *slevel = IPPROTO_IPV6;
+         *sopt = IPV6_TCLASS;
++#else
++        RTC_LOG(LS_WARNING) << "IPV6_TCLASS not supported.";
++        return -1;
++#endif
+       } else {
+         *slevel = IPPROTO_IP;
+         *sopt = IP_TOS;
+@@ -802,8 +817,13 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+     case OPT_SEND_ECN:
+ #if defined(WEBRTC_POSIX)
+       if (family_ == AF_INET6) {
++#if defined(IPV6_TCLASS)
+         *slevel = IPPROTO_IPV6;
+         *sopt = IPV6_TCLASS;
++#else
++        RTC_LOG(LS_WARNING) << "IPV6_TCLASS not supported.";
++        return -1;
++#endif
+       } else {
+         *slevel = IPPROTO_IP;
+         *sopt = IP_TOS;
+@@ -814,7 +834,7 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+       return -1;
+ #endif
+     case OPT_RECV_ECN:
+-#if defined(WEBRTC_POSIX)
++#if defined(WEBRTC_POSIX) && defined(IPV6_RECVTCLASS) && defined(IP_RECVTOS)
+       if (family_ == AF_INET6) {
+         *slevel = IPPROTO_IPV6;
+         *sopt = IPV6_RECVTCLASS;
+@@ -833,6 +853,8 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+       *slevel = SOL_SOCKET;
+       *sopt = SO_KEEPALIVE;
+       break;
++#if defined(TCP_KEEPCNT) && defined(TCP_KEEPINTVL) && \
++    (defined(TCP_KEEPIDLE) || defined(WEBRTC_MAC))
+     case OPT_TCP_KEEPCNT:
+       *slevel = IPPROTO_TCP;
+       *sopt = TCP_KEEPCNT;
+@@ -849,6 +871,14 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+       *slevel = IPPROTO_TCP;
+       *sopt = TCP_KEEPINTVL;
+       break;
++#else
++    case OPT_TCP_KEEPCNT:
++    case OPT_TCP_KEEPIDLE:
++    case OPT_TCP_KEEPINTVL:
++      // No per-socket keepalive tuning on this OS (e.g. Haiku).
++      RTC_LOG(LS_WARNING) << "Socket::OPT_TCP_KEEP* not supported.";
++      return -1;
++#endif
+     case OPT_TCP_USER_TIMEOUT:
+ #if defined(WEBRTC_LINUX) || defined(WEBRTC_ANDROID)
+       *slevel = IPPROTO_TCP;
+@@ -899,11 +929,13 @@ bool SocketDispatcher::Initialize() {
+   ioctlsocket(s_, FIONBIO, &argp);
+ #elif defined(WEBRTC_POSIX)
+   fcntl(s_, F_SETFL, fcntl(s_, F_GETFL, 0) | O_NONBLOCK);
++#if defined(SO_TIMESTAMP)
+   int value = 1;
+   // Attempt to get receive packet timestamp from the socket.
+   if (::setsockopt(s_, SOL_SOCKET, SO_TIMESTAMP, &value, sizeof(value)) != 0) {
+     RTC_DLOG(LS_ERROR) << "::setsockopt failed. errno: " << LAST_SYSTEM_ERROR;
+   }
++#endif  // defined(SO_TIMESTAMP)
+ #endif
+ 
+ #if defined(WEBRTC_IOS)
+diff --git a/rtc_base/platform_thread_types.cc b/rtc_base/platform_thread_types.cc
+index 20bf4afc44..d4ec1e5012 100644
+--- a/rtc_base/platform_thread_types.cc
++++ b/rtc_base/platform_thread_types.cc
+@@ -31,6 +31,10 @@ typedef HRESULT(WINAPI* RTC_SetThreadDescription)(HANDLE hThread,
+                                                   PCWSTR lpThreadDescription);
+ #endif
+ 
++#if defined(__HAIKU__)
++#include <OS.h>  // find_thread()
++#endif
++
+ #if defined(WEBRTC_FUCHSIA)
+ #include <zircon/syscalls.h>
+ 
+@@ -52,6 +56,9 @@ PlatformThreadId CurrentThreadId() {
+   return zx_thread_self();
+ #elif defined(WEBRTC_LINUX)
+   return syscall(__NR_gettid);
++#elif defined(__HAIKU__)
++  // Kernel thread id, the same value base::PlatformThread::CurrentId() uses.
++  return find_thread(nullptr);
+ #elif defined(__EMSCRIPTEN__)
+   return static_cast<PlatformThreadId>(pthread_self());
+ #else
+@@ -122,6 +129,10 @@ void SetCurrentThreadName(const char* name) {
+   prctl(PR_SET_NAME, reinterpret_cast<unsigned long>(name));  // NOLINT
+ #elif defined(WEBRTC_MAC) || defined(WEBRTC_IOS)
+   pthread_setname_np(name);
++#elif defined(__HAIKU__)
++  // The kernel truncates to B_OS_NAME_LENGTH. Idea from the Firefox Haiku
++  // port (haikuports www-client/firefox).
++  rename_thread(find_thread(nullptr), name);
+ #elif defined(WEBRTC_FUCHSIA)
+   zx_status_t status = zx_object_set_property(zx_thread_self(), ZX_PROP_NAME,
+                                               name, strlen(name));
+-- 
+2.53.0
+

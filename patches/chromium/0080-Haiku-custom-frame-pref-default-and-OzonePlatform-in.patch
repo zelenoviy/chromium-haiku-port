@@ -1,0 +1,42 @@
+From 8fa5754129e67fd0b6c8f13b3b86b2a06fc25f15 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 22:49:35 +0700
+Subject: [PATCH 080/129] Haiku: custom-frame pref default and OzonePlatform
+ include for ShouldUseCustomFrame (stage 6.1 round 5)
+
+---
+ chrome/browser/themes/theme_service.cc  | 4 ++++
+ chrome/browser/ui/browser_view_prefs.cc | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/browser/themes/theme_service.cc b/chrome/browser/themes/theme_service.cc
+index a624fc3144e..a52a48802bd 100644
+--- a/chrome/browser/themes/theme_service.cc
++++ b/chrome/browser/themes/theme_service.cc
+@@ -99,6 +99,10 @@
+ #include "ui/ozone/public/ozone_platform.h"  // nogncheck
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/ozone/public/ozone_platform.h"  // nogncheck
++#endif
++
+ using TP = ThemeProperties;
+ 
+ BASE_FEATURE(kCacheThemePrefs, base::FEATURE_DISABLED_BY_DEFAULT);
+diff --git a/chrome/browser/ui/browser_view_prefs.cc b/chrome/browser/ui/browser_view_prefs.cc
+index e9bb2c76071..d3e96c0bbe1 100644
+--- a/chrome/browser/ui/browser_view_prefs.cc
++++ b/chrome/browser/ui/browser_view_prefs.cc
+@@ -14,7 +14,7 @@
+ 
+ namespace {
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ bool GetCustomFramePrefDefault() {
+ #if BUILDFLAG(IS_OZONE)
+   return ui::OzonePlatform::GetInstance()
+-- 
+2.53.0
+

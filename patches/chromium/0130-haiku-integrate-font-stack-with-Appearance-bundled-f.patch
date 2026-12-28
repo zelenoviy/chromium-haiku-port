@@ -1,0 +1,561 @@
+From 7830070429217b04d172c9cec80caa3b905fc20b Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 23 Dec 2026 20:49:58 +0700
+Subject: [PATCH] haiku: integrate font stack with Appearance, bundled
+ fonts.conf, src: local(), and Local Font Access
+
+---
+ content/app/content_main_runner_impl.cc       | 18 ++++-
+ content/browser/BUILD.gn                      |  2 +
+ .../font_enumeration_data_source.cc           |  6 +-
+ .../renderer_host/render_view_host_impl.cc    |  2 +
+ .../renderer_preferences_mojom_traits.cc      |  2 +-
+ .../renderer_preferences.h                    |  2 +-
+ .../renderer_preferences_mojom_traits.h       |  2 +-
+ .../public/mojom/renderer_preferences.mojom   |  2 +-
+ .../renderer/core/exported/web_view_impl.cc   |  4 +-
+ .../linux/font_unique_name_lookup_linux.cc    | 78 +++++++++++++++++++
+ ui/gfx/BUILD.gn                               |  4 +
+ ui/gfx/font_render_params_linux.cc            | 54 +++++++++++++
+ ui/gfx/platform_font_skia.cc                  | 33 ++++++++
+ ui/haiku_native/haiku_native_api.h            | 25 ++++++
+ ui/ozone/platform/haiku/haiku_ime.cc          |  9 +++
+ ui/ozone/platform/haiku/haiku_screen.cc       |  6 ++
+ 16 files changed, 238 insertions(+), 11 deletions(-)
+
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index d0a7a66506a..a821ed7dc20 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -34,6 +34,7 @@
+ #include "base/debug/leak_annotations.h"
+ #include "base/debug/stack_trace.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
+@@ -1087,7 +1088,7 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+ 
+   delegate_->PreSandboxStartup();
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   // Set environment variables for fontconfig fontations indexing and before
+   // creating threads.
+   if (process_type.empty()) {
+@@ -1095,8 +1096,21 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+         base::Environment::Create();
+     // Use Fontations, instead of FreeType, indexing in FontConfig.
+     environment->SetVar("FC_FONTATIONS", "1");
++#if BUILDFLAG(IS_HAIKU)
++    // Use Chromium's bundled fonts.conf next to the executable unless the user
++    // explicitly set FONTCONFIG_FILE, avoiding broken symlinks in system conf.d.
++    if (!environment->HasVar("FONTCONFIG_FILE")) {
++      base::FilePath exe_dir;
++      if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
++        base::FilePath fonts_conf = exe_dir.AppendASCII("fonts.conf");
++        if (base::PathExists(fonts_conf)) {
++          environment->SetVar("FONTCONFIG_FILE", fonts_conf.value());
++        }
++      }
++    }
++#endif  // BUILDFLAG(IS_HAIKU)
+   }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ 
+ #if PA_BUILDFLAG(ENABLE_THREAD_ISOLATION)
+   // instantiate the ThreadIsolatedAllocator before we spawn threads
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index fab5f1c35ce..0de56dc45cb 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2489,6 +2489,8 @@ source_set("browser") {
+   if (is_haiku) {
+     sources += [
+       "child_process_launcher_helper_haiku.cc",
++      "font_access/font_enumeration_data_source_linux.cc",
++      "font_access/font_enumeration_data_source_linux.h",
+       "speech/tts_haiku.cc",
+     ]
+   }
+diff --git a/content/browser/font_access/font_enumeration_data_source.cc b/content/browser/font_access/font_enumeration_data_source.cc
+index 16708ee01fe..1a00b51f892 100644
+--- a/content/browser/font_access/font_enumeration_data_source.cc
++++ b/content/browser/font_access/font_enumeration_data_source.cc
+@@ -16,7 +16,7 @@
+ #include "content/browser/font_access/font_enumeration_data_source_win.h"
+ #elif BUILDFLAG(IS_APPLE)
+ #include "content/browser/font_access/font_enumeration_data_source_mac.h"
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ #include "content/browser/font_access/font_enumeration_data_source_linux.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+@@ -61,7 +61,7 @@ std::unique_ptr<FontEnumerationDataSource> FontEnumerationDataSource::Create() {
+   return std::make_unique<FontEnumerationDataSourceWin>();
+ #elif BUILDFLAG(IS_APPLE)
+   return std::make_unique<FontEnumerationDataSourceMac>();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   return std::make_unique<FontEnumerationDataSourceLinux>();
+ #else
+   return std::make_unique<FontEnumerationDataSourceNull>();
+@@ -76,7 +76,7 @@ bool FontEnumerationDataSource::IsOsSupported() {
+   return true;
+ #elif BUILDFLAG(IS_APPLE)
+   return true;
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   return true;
+ #else
+   return false;
+diff --git a/content/browser/renderer_host/render_view_host_impl.cc b/content/browser/renderer_host/render_view_host_impl.cc
+index 26a948d6d6b..3e40d7be1ba 100644
+--- a/content/browser/renderer_host/render_view_host_impl.cc
++++ b/content/browser/renderer_host/render_view_host_impl.cc
+@@ -275,6 +275,8 @@ void RenderViewHostImpl::GetPlatformSpecificPrefs(
+   } else {
+     prefs->system_font_family_name = gfx::Font().GetFontName();
+   }
++#elif BUILDFLAG(IS_HAIKU)
++  prefs->system_font_family_name = gfx::Font().GetFontName();
+ #elif BUILDFLAG(IS_FUCHSIA)
+   // Make Blink's "focus ring" invisible. The focus ring is a hairline border
+   // that's rendered around clickable targets.
+diff --git a/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc b/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc
+index 63d141c8416..b511a22d9f4 100644
+--- a/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc
++++ b/third_party/blink/common/renderer_preferences/renderer_preferences_mojom_traits.cc
+@@ -79,7 +79,7 @@ bool StructTraits<blink::mojom::RendererPreferencesDataView,
+ 
+   out->send_subresource_notification = data.send_subresource_notification();
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   if (!data.ReadSystemFontFamilyName(&out->system_font_family_name))
+     return false;
+ #endif
+diff --git a/third_party/blink/public/common/renderer_preferences/renderer_preferences.h b/third_party/blink/public/common/renderer_preferences/renderer_preferences.h
+index 0fdf8029f82..4d84055b3f2 100644
+--- a/third_party/blink/public/common/renderer_preferences/renderer_preferences.h
++++ b/third_party/blink/public/common/renderer_preferences/renderer_preferences.h
+@@ -68,7 +68,7 @@ struct BLINK_COMMON_EXPORT RendererPreferences {
+   UserAgentOverride user_agent_override;
+   std::string accept_languages;
+   bool send_subresource_notification{false};
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   std::string system_font_family_name;
+ #endif
+ #if BUILDFLAG(IS_WIN)
+diff --git a/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h b/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h
+index 3851a3a49ac..bf708d31784 100644
+--- a/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h
++++ b/third_party/blink/public/common/renderer_preferences/renderer_preferences_mojom_traits.h
+@@ -183,7 +183,7 @@ struct BLINK_COMMON_EXPORT
+     return data.send_subresource_notification;
+   }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   static const std::string& system_font_family_name(
+       const ::blink::RendererPreferences& data) {
+     return data.system_font_family_name;
+diff --git a/third_party/blink/public/mojom/renderer_preferences.mojom b/third_party/blink/public/mojom/renderer_preferences.mojom
+index 88f561eac90..ed85d8e27b1 100644
+--- a/third_party/blink/public/mojom/renderer_preferences.mojom
++++ b/third_party/blink/public/mojom/renderer_preferences.mojom
+@@ -139,7 +139,7 @@ struct RendererPreferences {
+   // Whether or not caret browsing is enabled.
+   bool caret_browsing_enabled = false;
+ 
+-  [EnableIf=is_chromeos|is_linux]
++  [EnableIf=is_chromeos|is_linux|is_haiku]
+   string system_font_family_name;
+ 
+   // The default system font settings for caption, small caption, menu and
+diff --git a/third_party/blink/renderer/core/exported/web_view_impl.cc b/third_party/blink/renderer/core/exported/web_view_impl.cc
+index 8f1bbc293b6..24f1c255f4c 100644
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -3781,12 +3781,12 @@ void WebViewImpl::UpdateFontRenderingFromRendererPrefs() {
+       gfx::FontRenderParams::SUBPIXEL_RENDERING_NONE);
+   WebFontRenderStyle::SetSubpixelPositioning(
+       renderer_preferences_.use_subpixel_positioning);
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   if (!renderer_preferences_.system_font_family_name.empty()) {
+     WebFontRenderStyle::SetSystemFontFamily(blink::WebString::FromUtf8(
+         renderer_preferences_.system_font_family_name));
+   }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ #endif  // BUILDFLAG(IS_WIN)
+ #endif  // !BUILDFLAG(IS_MAC)
+ }
+diff --git a/third_party/blink/renderer/platform/fonts/linux/font_unique_name_lookup_linux.cc b/third_party/blink/renderer/platform/fonts/linux/font_unique_name_lookup_linux.cc
+index 8aae082c762..495fabef190 100644
+--- a/third_party/blink/renderer/platform/fonts/linux/font_unique_name_lookup_linux.cc
++++ b/third_party/blink/renderer/platform/fonts/linux/font_unique_name_lookup_linux.cc
+@@ -5,22 +5,100 @@
+ #include "third_party/blink/renderer/platform/fonts/linux/font_unique_name_lookup_linux.h"
+ 
+ #include "base/logging.h"
++#include "build/build_config.h"
+ #include "third_party/blink/public/platform/linux/web_sandbox_support.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.h"
+ #include "ui/gfx/font_fallback_linux.h"
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include <fontconfig/fontconfig.h>
++#include <array>
++#include <memory>
++#include <string>
++#include <string_view>
++#include "base/compiler_specific.h"
++#include "base/strings/string_util.h"
++#include "ui/gfx/linux/fontconfig_util.h"
++#endif
++
+ namespace blink {
+ 
++#if BUILDFLAG(IS_HAIKU)
++namespace {
++
++sk_sp<SkTypeface> MatchUniqueNameViaFontconfig(
++    const char* fc_property,
++    const std::string& font_name) {
++  if (!base::IsStringUTF8(font_name))
++    return nullptr;
++
++  FcConfig* config = gfx::GetGlobalFontConfig();
++  std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)> pattern(
++      FcPatternCreate(), FcPatternDestroy);
++  FcPatternAddString(pattern.get(), fc_property,
++                     reinterpret_cast<const FcChar8*>(font_name.c_str()));
++  FcPatternAddBool(pattern.get(), FC_SCALABLE, FcTrue);
++
++  std::unique_ptr<FcObjectSet, decltype(&FcObjectSetDestroy)> object_set(
++      FcObjectSetCreate(), FcObjectSetDestroy);
++  FcObjectSetAdd(object_set.get(), FC_FILE);
++  FcObjectSetAdd(object_set.get(), FC_INDEX);
++
++  std::unique_ptr<FcFontSet, decltype(&FcFontSetDestroy)> font_set(
++      FcFontList(config, pattern.get(), object_set.get()), FcFontSetDestroy);
++  if (!font_set || font_set->nfont <= 0)
++    return nullptr;
++
++  static constexpr std::array<std::string_view, 6> kSFNTExtensions = {
++      ".ttf", ".otc", ".TTF", ".ttc", ".otf", ".OTF"};
++  for (int i = 0; i < font_set->nfont; ++i) {
++    FcPattern* current = UNSAFE_TODO(font_set->fonts[i]);
++    FcChar8* fc_file = nullptr;
++    if (FcPatternGetString(current, FC_FILE, 0, &fc_file) != FcResultMatch ||
++        !fc_file) {
++      continue;
++    }
++    const std::string filename(reinterpret_cast<const char*>(fc_file));
++    bool is_sfnt = false;
++    for (const auto& ext : kSFNTExtensions) {
++      if (base::EndsWith(filename, ext, base::CompareCase::SENSITIVE)) {
++        is_sfnt = true;
++        break;
++      }
++    }
++    if (!is_sfnt)
++      continue;
++    int ttc_index = 0;
++    FcPatternGetInteger(current, FC_INDEX, 0, &ttc_index);
++    if (auto typeface =
++            CreateSkTypefaceFromFilenameAndTtcIndex(filename, ttc_index)) {
++      return typeface;
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ FontUniqueNameLookupLinux::~FontUniqueNameLookupLinux() = default;
+ 
+ sk_sp<SkTypeface> FontUniqueNameLookupLinux::MatchUniqueName(
+     const String& font_unique_name) {
+   gfx::FallbackFontData uniquely_matched_font;
+   if (!Platform::Current()->GetSandboxSupport()) {
++#if BUILDFLAG(IS_HAIKU)
++    const std::string utf8_name =
++        font_unique_name.Utf8(Utf8ConversionMode::kStrict);
++    if (auto tf = MatchUniqueNameViaFontconfig(FC_POSTSCRIPT_NAME, utf8_name))
++      return tf;
++    return MatchUniqueNameViaFontconfig(FC_FULLNAME, utf8_name);
++#else
+     LOG(ERROR) << "@font-face src: local() instantiation only available when "
+                   "connected to browser process.";
+     return nullptr;
++#endif
+   }
+ 
+   if (!Platform::Current()
+diff --git a/ui/gfx/BUILD.gn b/ui/gfx/BUILD.gn
+index c45978ab5d5..e6b3e33c2e0 100644
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -232,6 +232,10 @@ component("gfx") {
+     deps += [ "//ui/linux:linux_ui" ]
+   }
+ 
++  if (is_haiku) {
++    deps += [ "//ui/haiku_native" ]
++  }
++
+   if (is_linux || is_chromeos || is_haiku) {
+     sources += [
+       "font_fallback_linux.cc",
+diff --git a/ui/gfx/font_render_params_linux.cc b/ui/gfx/font_render_params_linux.cc
+index 9bf5a0b81e1..6cdcecf3980 100644
+--- a/ui/gfx/font_render_params_linux.cc
++++ b/ui/gfx/font_render_params_linux.cc
+@@ -27,6 +27,10 @@
+ #if BUILDFLAG(IS_LINUX)
+ #include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#endif
+ 
+ // Define this for builds in which older FontConfig headers are included.
+ // Available since FontConfig 2.15.
+@@ -241,8 +245,58 @@ FontRenderParams GetFontRenderParams(const FontRenderParamsQuery& query,
+   if (auto* linux_ui = ui::LinuxUi::instance()) {
+     params = linux_ui->GetDefaultFontRenderParams();
+   }
++#endif
++#if BUILDFLAG(IS_HAIKU)
++  hn_font_settings haiku_fonts = {};
++  haiku_fonts.struct_size = sizeof(haiku_fonts);
++  bool have_haiku_fonts = false;
++  if (const hn_window_api* w = hn_window_api_get(haiku_native::GetApi());
++      hn_window_api_has_font_settings(w) &&
++      w->font_settings_get(&haiku_fonts) == 0 && haiku_fonts.valid) {
++    have_haiku_fonts = true;
++    params.antialiasing = true;
++    if (haiku_fonts.subpixel_aa) {
++      params.subpixel_rendering =
++          haiku_fonts.subpixel_rgb
++              ? FontRenderParams::SUBPIXEL_RENDERING_RGB
++              : FontRenderParams::SUBPIXEL_RENDERING_BGR;
++    } else {
++      params.subpixel_rendering = FontRenderParams::SUBPIXEL_RENDERING_NONE;
++    }
++    if (haiku_fonts.hinting_mode == 0) {
++      params.hinting = FontRenderParams::HINTING_NONE;
++    } else {
++      params.hinting = FontRenderParams::HINTING_SLIGHT;
++    }
++  } else {
++    params.antialiasing = true;
++    params.hinting = FontRenderParams::HINTING_SLIGHT;
++  }
+ #endif
+   QueryFontconfig(actual_query, &params, family_out);
++#if BUILDFLAG(IS_HAIKU)
++  if (have_haiku_fonts) {
++    if (haiku_fonts.hinting_mode == 0) {
++      params.hinting = FontRenderParams::HINTING_NONE;
++    } else if (haiku_fonts.hinting_mode == 2) {
++      bool is_mono = false;
++      for (const auto& f : actual_query.families) {
++        if (base::EqualsCaseInsensitiveASCII(f, "monospace") ||
++            base::ToLowerASCII(f).find("mono") != std::string::npos) {
++          is_mono = true;
++          break;
++        }
++      }
++      params.hinting = is_mono ? FontRenderParams::HINTING_SLIGHT
++                               : FontRenderParams::HINTING_NONE;
++    } else if (params.hinting == FontRenderParams::HINTING_FULL) {
++      // Safety net against broken system fontconfig conf.d defaulting to full.
++      params.hinting = FontRenderParams::HINTING_SLIGHT;
++    }
++  } else if (params.hinting == FontRenderParams::HINTING_FULL) {
++    params.hinting = FontRenderParams::HINTING_SLIGHT;
++  }
++#endif
+ 
+   if (force_disable_subpixel_font_rendering) {
+     params.subpixel_rendering = FontRenderParams::SUBPIXEL_RENDERING_NONE;
+diff --git a/ui/gfx/platform_font_skia.cc b/ui/gfx/platform_font_skia.cc
+index fb031aa009c..4af7d1c79b1 100644
+--- a/ui/gfx/platform_font_skia.cc
++++ b/ui/gfx/platform_font_skia.cc
+@@ -25,6 +25,12 @@
+ #include "ui/gfx/font_render_params.h"
+ #include "ui/gfx/text_utils.h"
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "base/strings/string_util.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include "ui/gfx/system_fonts_win.h"
+ #endif
+@@ -181,6 +187,33 @@ void PlatformFontSkia::EnsuresDefaultFontIsInitialized() {
+     weight = static_cast<Font::Weight>(font_settings.weight);
+     params = linux_ui->GetDefaultFontRenderParams();
+   } else
++#endif
++#if BUILDFLAG(IS_HAIKU)
++  if (const hn_window_api* w = hn_window_api_get(haiku_native::GetApi());
++      hn_window_api_has_font_settings(w)) {
++    hn_font_settings haiku_fonts = {};
++    haiku_fonts.struct_size = sizeof(haiku_fonts);
++    if (w->font_settings_get(&haiku_fonts) == 0 && haiku_fonts.valid &&
++        haiku_fonts.family[0] != '\0') {
++      family = haiku_fonts.family;
++      std::string lower_style = base::ToLowerASCII(haiku_fonts.style);
++      if (lower_style.find("italic") != std::string::npos ||
++          lower_style.find("oblique") != std::string::npos) {
++        style |= Font::ITALIC;
++      }
++      if (lower_style.find("bold") != std::string::npos) {
++        weight = Font::Weight::BOLD;
++      }
++    }
++    // Keep size_pixels = PlatformFont::kDefaultBaseFontSize (12); Haiku's
++    // be_plain_font->Size() is already reflected in HaikuScreen's device scale.
++    FontRenderParamsQuery query;
++    query.families.push_back(family);
++    query.pixel_size = size_pixels;
++    query.style = style;
++    query.weight = weight;
++    params = gfx::GetFontRenderParams(query, nullptr);
++  } else
+ #endif
+       if (default_font_description_) {
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 65d1d3ab961..43c5c984735 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -190,6 +190,7 @@ enum hn_window_event_kind {
+   HN_WINDOW_EVENT_IME_CHANGED = 17,
+   HN_WINDOW_EVENT_IME_STOPPED = 18,
+   HN_WINDOW_EVENT_SCREEN_CHANGED = 19,
++  HN_WINDOW_EVENT_FONTS_CHANGED = 20,
+ };
+ 
+ /* One MIME payload. Pointers are valid only during the shim callback. */
+@@ -217,6 +218,17 @@ typedef struct hn_drag_offer {
+ } hn_drag_offer;
+ 
+ /* One BScreen. Coordinates are Haiku screen pixels (Frame origin, not 0,0). */
++/* System UI font and Appearance font-rendering settings. */
++typedef struct hn_font_settings {
++  uint32_t struct_size;
++  char family[128];        /* be_plain_font family, UTF-8, NUL-terminated */
++  char style[128];         /* be_plain_font style, UTF-8, NUL-terminated */
++  uint8_t hinting_mode;    /* 0 = OFF, 1 = ON, 2 = MONOSPACED_ONLY */
++  uint8_t subpixel_aa;     /* 0 = grayscale, 1 = LCD subpixel */
++  uint8_t subpixel_rgb;    /* 1 = regular RGB, 0 = BGR */
++  uint8_t valid;           /* 1 if queried from app_server/libbe */
++} hn_font_settings;
++
+ typedef struct hn_screen_info {
+   uint32_t struct_size;
+   int32_t index;
+@@ -472,6 +484,11 @@ typedef struct hn_window_api {
+   /* 1 if BWindow::IsMinimized(). Synchronous, so the caller can see whether a
+    * window_minimize request really took effect. */
+   int (*window_is_minimized)(uint32_t id);
++
++  /* System font family/style (be_plain_font) and Appearance rendering settings
++   * (hinting mode, LCD subpixel AA and RGB/BGR ordering). Returns 0 on
++   * success; out->valid is 1 when queried from app_server/libbe, 0 on fallback. */
++  int (*font_settings_get)(struct hn_font_settings* out);
+ } hn_window_api;
+ 
+ /* Values stored in hn_window_create_params::kind. */
+@@ -757,6 +774,14 @@ static inline int hn_window_api_has_is_minimized(const hn_window_api* w) {
+          w->window_is_minimized != NULL;
+ }
+ 
++/* 1 if |w| has the appended font_settings_get member. */
++static inline int hn_window_api_has_font_settings(const hn_window_api* w) {
++  return w != NULL && w->version >= 4 &&
++         w->struct_size >= offsetof(hn_window_api, font_settings_get) +
++                               sizeof(w->font_settings_get) &&
++         w->font_settings_get != NULL;
++}
++
+ /* Pointer message kind passed to hn_pointer_button_diff(). */
+ enum {
+   HN_POINTER_MOVE = 0,
+diff --git a/ui/ozone/platform/haiku/haiku_ime.cc b/ui/ozone/platform/haiku/haiku_ime.cc
+index 9c64a4f9b2f..69c508cb533 100644
+--- a/ui/ozone/platform/haiku/haiku_ime.cc
++++ b/ui/ozone/platform/haiku/haiku_ime.cc
+@@ -16,6 +16,8 @@
+ #include "ui/events/event.h"
+ #include "ui/gfx/range/range.h"
+ #include "ui/ozone/platform/haiku/haiku_clipboard.h"
++#include "ui/gfx/font_render_params.h"
++#include "ui/gfx/platform_font_skia.h"
+ #include "ui/ozone/platform/haiku/haiku_screen.h"
+ #include "ui/ozone/platform/haiku/haiku_window.h"
+ 
+@@ -214,6 +216,13 @@ void HaikuOnPlatformEvent(const hn_window_event& event) {
+       clipboard->OnNativeChanged(event.sequence);
+     return;
+   }
++  if (event.kind == HN_WINDOW_EVENT_FONTS_CHANGED) {
++    gfx::ClearFontRenderParamsCache();
++    gfx::PlatformFontSkia::ReloadDefaultFont();
++    if (g_screen)
++      g_screen->ReloadFromShim();
++    return;
++  }
+   if (event.kind == HN_WINDOW_EVENT_SCREEN_CHANGED && g_screen)
+     g_screen->ReloadFromShim();
+ }
+diff --git a/ui/ozone/platform/haiku/haiku_screen.cc b/ui/ozone/platform/haiku/haiku_screen.cc
+index a5365b576da..4ea8ddb0497 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.cc
++++ b/ui/ozone/platform/haiku/haiku_screen.cc
+@@ -10,6 +10,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "ui/display/display_observer.h"
+ #include "ui/gfx/display_color_spaces.h"
++#include "ui/gfx/font_render_params.h"
+ #include "ui/gfx/geometry/point.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/haiku_native/haiku_native.h"
+@@ -110,6 +111,7 @@ void HaikuScreen::ApplyFallback(const gfx::Rect& bounds_px,
+   display.set_display_frequency(RefreshHz(refresh_interval_us));
+   displays_.push_back(display);
+   scale_ = 1.0f;
++  gfx::SetFontRenderParamsDeviceScaleFactor(scale_);
+ }
+ 
+ void HaikuScreen::ReloadFromShim() {
+@@ -147,7 +149,11 @@ void HaikuScreen::ReloadFromShim() {
+   if (next.empty())
+     return;
+   displays_ = std::move(next);
++  const bool scale_changed = (scale_ != scale);
+   scale_ = scale;
++  gfx::SetFontRenderParamsDeviceScaleFactor(scale_);
++  if (scale_changed)
++    gfx::ClearFontRenderParamsCache();
+   NotifyChanged(old_primary);
+ }
+ 
+-- 
+2.53.0
+

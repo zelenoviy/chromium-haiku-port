@@ -1,0 +1,180 @@
+From 253301ea0424ca65e992af41ca2139cbd253e603 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 11:35:21 +0700
+Subject: [PATCH 051/129] Haiku: content_shell builds on 158.0.8127.107 (step
+ 5.0)
+
+Upstream changes between 154 and 158 that needed Haiku arms or fixes:
+* PartitionAlloc PlatformThreadRef::hash_value: pthread_t is a pointer on
+  Haiku, as on Apple (reinterpret_cast).
+* base RealTicksNowIgnoringOverride (new): CLOCK_MONOTONIC on Haiku, which
+  has no CLOCK_BOOTTIME and does not suspend.
+* epoll_types_haiku.h: the newer chromium-rawptr check also flags the
+  union member; RAW_PTR_EXCLUSION (a union cannot hold raw_ptr<>).
+* net: test_root_certs_builtin.cc now comes from the generic
+  chrome_root_store_only arm (drop ours: duplicate object); the
+  CreateSslSystemTrustStoreChromeRoot declaration got a platform guard,
+  add IS_HAIKU.
+* content: SetProcessPriorityOnLauncherThread moved to shared code;
+  Haiku supplies ApplyProcessPriorityOnLauncherThread like the others.
+* gpu_init_ozone.cc: [[maybe_unused]] filter_set (unused with neither
+  Vulkan nor ChromeOS; upstream bug for this configuration).
+* ui/views webview: unhandled_keyboard_event_handler_ozone.cc for Haiku.
+* abseil sysinfo.cc: missing #endif from the rebase conflict resolution.
+* third_party/farmhash: roll to the haiku-port-158 commit (builtins
+  instead of upstream's <bsd/endian.h>, which is not on the include path).
+---
+ .../partition_alloc_base/threading/platform_thread_ref.h    | 3 ++-
+ base/message_loop/epoll_types_haiku.h                       | 5 ++++-
+ base/time/time_now_posix.cc                                 | 6 ++++++
+ content/browser/child_process_launcher_helper_haiku.cc      | 5 +++--
+ gpu/ipc/service/gpu_init_ozone.cc                           | 3 ++-
+ net/BUILD.gn                                                | 3 +--
+ net/cert/internal/system_trust_store.h                      | 2 +-
+ third_party/abseil-cpp/absl/base/internal/sysinfo.cc        | 2 ++
+ third_party/farmhash/src                                    | 2 +-
+ ui/views/controls/webview/BUILD.gn                          | 2 +-
+ 10 files changed, 23 insertions(+), 10 deletions(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/threading/platform_thread_ref.h b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/threading/platform_thread_ref.h
+index d44dce09607..013fb828579 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/threading/platform_thread_ref.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/threading/platform_thread_ref.h
+@@ -48,7 +48,8 @@ class PlatformThreadRef {
+ 
+   bool is_null() const { return id_ == 0; }
+ 
+-#if PA_BUILDFLAG(IS_APPLE)
++// pthread_t is a pointer on Apple and Haiku.
++#if PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_HAIKU)
+   template <typename Hasher>
+   size_t hash_value() const {
+     return Hasher()(reinterpret_cast<uintptr_t>(id_));
+diff --git a/base/message_loop/epoll_types_haiku.h b/base/message_loop/epoll_types_haiku.h
+index 715caffeb5a..58a5b690de4 100644
+--- a/base/message_loop/epoll_types_haiku.h
++++ b/base/message_loop/epoll_types_haiku.h
+@@ -13,8 +13,11 @@
+ 
+ #include <cstdint>
+ 
++#include "base/memory/raw_ptr_exclusion.h"
++
+ typedef union epoll_data {
+-  void* ptr;
++  // Mirrors the Linux ABI type; a union member cannot be a raw_ptr<>.
++  RAW_PTR_EXCLUSION void* ptr;
+   int fd;
+   uint32_t u32;
+   uint64_t u64;
+diff --git a/base/time/time_now_posix.cc b/base/time/time_now_posix.cc
+index e5f5802272b..1862a0c3b59 100644
+--- a/base/time/time_now_posix.cc
++++ b/base/time/time_now_posix.cc
+@@ -151,7 +151,13 @@ namespace subtle {
+ // ChromeOS, and Android). Apple platforms use an alternate implementation in
+ // time_apple.mm.
+ time_internal::RealTicks RealTicksNowIgnoringOverride() {
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku has no CLOCK_BOOTTIME and does not suspend, so CLOCK_MONOTONIC
++  // (system_time()) already counts all time since boot.
++  return time_internal::RealTicks() + Microseconds(ClockNow(CLOCK_MONOTONIC));
++#else
+   return time_internal::RealTicks() + Microseconds(ClockNow(CLOCK_BOOTTIME));
++#endif
+ }
+ }  // namespace subtle
+ 
+diff --git a/content/browser/child_process_launcher_helper_haiku.cc b/content/browser/child_process_launcher_helper_haiku.cc
+index 7f1f460665b..e6bfcf5136e 100644
+--- a/content/browser/child_process_launcher_helper_haiku.cc
++++ b/content/browser/child_process_launcher_helper_haiku.cc
+@@ -113,8 +113,9 @@ void ChildProcessLauncherHelper::ForceNormalProcessTerminationSync(
+   base::EnsureProcessTerminated(std::move(process.process));
+ }
+ 
+-void ChildProcessLauncherHelper::SetProcessPriorityOnLauncherThread(
+-    base::Process process,
++// static
++void ChildProcessLauncherHelper::ApplyProcessPriorityOnLauncherThread(
++    base::Process& process,
+     base::Process::Priority priority) {
+   CHECK(CurrentlyOnProcessLauncherTaskRunner(), base::NotFatalUntil::M159);
+   if (process.CanSetPriority()) {
+diff --git a/gpu/ipc/service/gpu_init_ozone.cc b/gpu/ipc/service/gpu_init_ozone.cc
+index 6546f0ca1ab..6f5305ce976 100644
+--- a/gpu/ipc/service/gpu_init_ozone.cc
++++ b/gpu/ipc/service/gpu_init_ozone.cc
+@@ -79,7 +79,8 @@ void AfterSandboxEntryAndSetDrmModifiersFilter(
+   ui::OzonePlatform::GetInstance()->AfterSandboxEntry();
+   [[maybe_unused]] auto* factory =
+       ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
+-  bool filter_set = false;
++  // Unused when neither branch below is compiled in (no Vulkan, not ChromeOS).
++  [[maybe_unused]] bool filter_set = false;
+ #if BUILDFLAG(ENABLE_VULKAN)
+   if (gpu_feature_info.IsFeatureEnabled(GPU_FEATURE_TYPE_VULKAN) &&
+       factory->SupportsDrmModifiersFilter()) {
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+index b3c5c58dded..0eadbd0f884 100644
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1506,8 +1506,7 @@ component("net") {
+     sources += [
+       "base/platform_mime_util_haiku.cc",
+ 
+-      # No system certificate store to add a test root to.
+-      "cert/test_root_certs_builtin.cc",
++      # cert/test_root_certs_builtin.cc comes from the chrome_root_store_only arm below (158).
+     ]
+   }
+ 
+diff --git a/net/cert/internal/system_trust_store.h b/net/cert/internal/system_trust_store.h
+index 6c3696aaa6a..38869eb948b 100644
+--- a/net/cert/internal/system_trust_store.h
++++ b/net/cert/internal/system_trust_store.h
+@@ -115,7 +115,7 @@ NET_EXPORT std::unique_ptr<SystemTrustStore> CreateSslSystemTrustStore();
+ 
+ #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
+ #if BUILDFLAG(USE_NSS_SERVER_CERTS) || BUILDFLAG(IS_MAC) || \
+-    BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
++    BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
+ // Creates an instance of SystemTrustStore that wraps the current platform's SSL
+ // trust store for user added roots, but uses the Chrome Root Store trust
+ // anchors. This cannot return nullptr.
+diff --git a/third_party/abseil-cpp/absl/base/internal/sysinfo.cc b/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
+index 42bde3125d9..3bd340c0d37 100644
+--- a/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
++++ b/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
+@@ -71,6 +71,8 @@
+ 
+ #if defined(__FREERTOS__)
+ #include <task.h>
++#endif
++
+ #if defined(__HAIKU__)
+ #include <OS.h>
+ #endif
+diff --git a/third_party/farmhash/src b/third_party/farmhash/src
+index 9d99331eb76..bb57b6aeb7b 160000
+--- a/third_party/farmhash/src
++++ b/third_party/farmhash/src
+@@ -1 +1 @@
+-Subproject commit 9d99331eb762e9ee22fd97d15a594525ad98310a
++Subproject commit bb57b6aeb7b9f9eda35f0e27b943dc4263a1b86d
+diff --git a/ui/views/controls/webview/BUILD.gn b/ui/views/controls/webview/BUILD.gn
+index 02177667148..572fa099cb9 100644
+--- a/ui/views/controls/webview/BUILD.gn
++++ b/ui/views/controls/webview/BUILD.gn
+@@ -62,7 +62,7 @@ component("webview") {
+     "//ui/views",
+   ]
+ 
+-  if (is_linux || is_chromeos || is_fuchsia) {
++  if (is_linux || is_chromeos || is_fuchsia || is_haiku) {
+     if (use_ozone) {
+       sources += [ "unhandled_keyboard_event_handler_ozone.cc" ]
+       deps += [ "//ui/ozone" ]
+-- 
+2.53.0
+

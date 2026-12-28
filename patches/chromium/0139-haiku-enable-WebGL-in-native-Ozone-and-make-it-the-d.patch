@@ -1,0 +1,691 @@
+From ac13c01820cb2a9a872090627e5eaddaeea90ecf Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 28 Dec 2026 17:39:07 +0700
+Subject: [PATCH 139/140] haiku: enable WebGL in native Ozone and make it the
+ default backend
+
+---
+ build/config/ozone.gni                        |  12 +-
+ ui/ozone/platform/haiku/BUILD.gn              |   6 +
+ ui/ozone/platform/haiku/DEPS                  |   3 +
+ .../haiku/gl_surface_egl_readback_haiku.cc    | 202 ++++++++++++++++++
+ .../haiku/gl_surface_egl_readback_haiku.h     |  79 +++++++
+ .../platform/haiku/haiku_gl_egl_utility.cc    |  55 +++++
+ .../platform/haiku/haiku_gl_egl_utility.h     |  31 +++
+ .../platform/haiku/haiku_surface_factory.cc   |  77 ++++++-
+ .../platform/haiku/haiku_surface_factory.h    |  11 +-
+ .../platform/haiku/ozone_platform_haiku.cc    |  16 +-
+ 10 files changed, 475 insertions(+), 17 deletions(-)
+ create mode 100644 ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.cc
+ create mode 100644 ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_gl_egl_utility.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_gl_egl_utility.h
+
+diff --git a/build/config/ozone.gni b/build/config/ozone.gni
+index ec9ac9510d..cd76616c2c 100644
+--- a/build/config/ozone.gni
++++ b/build/config/ozone.gni
+@@ -57,8 +57,8 @@ declare_args() {
+   ozone_platform_wayland = false
+ 
+   # Compile the 'haiku' platform (native BeAPI Ozone backend, stage 11).
+-  # Off unless the is_haiku branch below turns it on. The launch default stays
+-  # whatever ozone_platform is; this flag only adds the platform to the binary.
++  # Off unless the is_haiku branch below turns it on. The launch default is
++  # ozone_platform; this flag only adds the platform to the binary.
+   ozone_platform_haiku = false
+ 
+   if (ozone_auto_platforms) {
+@@ -91,11 +91,9 @@ declare_args() {
+       ozone_platform = "flatland"
+       ozone_platform_flatland = true
+     } else if (is_haiku) {
+-      # Wayland stays the default launch (stage 6, x512 Wayland server). The
+-      # native BeAPI platform is compiled beside it and selected only with
+-      # --ozone-platform=haiku (stage 11). Switching the default is a later
+-      # decision (design 11.8), not this flag.
+-      ozone_platform = "wayland"
++      # Native BeAPI Ozone is the default launch. Wayland stays compiled and
++      # is selected with --ozone-platform=wayland.
++      ozone_platform = "haiku"
+       ozone_platform_wayland = true
+       ozone_platform_haiku = true
+     }
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+index 019d58f253..39638d49b7 100644
+--- a/ui/ozone/platform/haiku/BUILD.gn
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -18,10 +18,14 @@ source_set("haiku") {
+     "haiku_canvas_surface.h",
+     "haiku_clipboard.cc",
+     "haiku_clipboard.h",
++    "gl_surface_egl_readback_haiku.cc",
++    "gl_surface_egl_readback_haiku.h",
+     "haiku_frame_gpu.cc",
+     "haiku_frame_gpu.h",
+     "haiku_frame_host.cc",
+     "haiku_frame_host.h",
++    "haiku_gl_egl_utility.cc",
++    "haiku_gl_egl_utility.h",
+     "haiku_ime.cc",
+     "haiku_ime.h",
+     "haiku_input.cc",
+@@ -66,6 +70,8 @@ source_set("haiku") {
+     "//ui/events/platform",
+     "//ui/gfx",
+     "//ui/gfx/geometry",
++    "//third_party/angle:includes",
++    "//ui/gl",
+     "//ui/haiku_native",
+     "//ui/ozone:ozone_base",
+     "//ui/ozone/common",
+diff --git a/ui/ozone/platform/haiku/DEPS b/ui/ozone/platform/haiku/DEPS
+index 0db4da5102..22bfb850f6 100644
+--- a/ui/ozone/platform/haiku/DEPS
++++ b/ui/ozone/platform/haiku/DEPS
+@@ -3,7 +3,10 @@ include_rules = [
+   "+skia/ext",
+   "+ui/haiku_native",
+   "+ui/gfx/codec",
++  "+ui/gl",
++  "+ui/ozone/common",
+   "+third_party/skia",
++  "+third_party/angle",
+   "+ui/base/clipboard",
+   "+ui/base/dragdrop",
+   "+ui/base/ime",
+diff --git a/ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.cc b/ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.cc
+new file mode 100644
+index 0000000000..030e484e1c
+--- /dev/null
++++ b/ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.cc
+@@ -0,0 +1,202 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/unsafe_shared_memory_region.h"
++#include "base/notreached.h"
++#include "base/numerics/checked_math.h"
++#include "base/time/time.h"
++#include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
++
++namespace ui {
++
++namespace {
++
++constexpr size_t kMaxBuffers = 2;
++constexpr size_t kBytesPerPixelBGRA = 4;
++
++}  // namespace
++
++GLSurfaceEglReadbackHaiku::PixelBuffer::PixelBuffer(
++    base::WritableSharedMemoryMapping shm_mapping,
++    uint32_t buffer_id)
++    : shm_mapping_(std::move(shm_mapping)), buffer_id_(buffer_id) {}
++
++GLSurfaceEglReadbackHaiku::PixelBuffer::~PixelBuffer() = default;
++
++GLSurfaceEglReadbackHaiku::GLSurfaceEglReadbackHaiku(
++    gl::GLDisplayEGL* display,
++    gfx::AcceleratedWidget widget,
++    HaikuFrameGpu* frame_gpu)
++    : GLSurfaceEglReadback(display), widget_(widget), frame_gpu_(frame_gpu) {
++  CHECK(frame_gpu_);
++  CHECK_NE(widget_, gfx::kNullAcceleratedWidget);
++}
++
++void GLSurfaceEglReadbackHaiku::Destroy() {
++  DestroyBuffers();
++  PbufferGLSurfaceEGL::Destroy();
++}
++
++bool GLSurfaceEglReadbackHaiku::Resize(const gfx::Size& size,
++                                       float scale_factor,
++                                       const gfx::ColorSpace& color_space,
++                                       bool has_alpha) {
++  DestroyBuffers();
++  pending_frames_ = 0;
++
++  if (!PbufferGLSurfaceEGL::Resize(size, scale_factor, color_space, has_alpha)) {
++    return false;
++  }
++
++  if (size.IsEmpty()) {
++    return true;
++  }
++
++  for (size_t i = 0; i < kMaxBuffers; ++i) {
++    base::CheckedNumeric<size_t> checked_length(size.width());
++    checked_length *= size.height();
++    checked_length *= kBytesPerPixelBGRA;
++    if (!checked_length.IsValid()) {
++      return false;
++    }
++
++    base::UnsafeSharedMemoryRegion shm_region =
++        base::UnsafeSharedMemoryRegion::Create(checked_length.ValueOrDie());
++    if (!shm_region.IsValid()) {
++      return false;
++    }
++
++    auto shm_mapping = shm_region.Map();
++    if (!shm_mapping.IsValid()) {
++      return false;
++    }
++
++    const uint32_t buffer_id = frame_gpu_->AllocateBufferId();
++    base::CheckedNumeric<int32_t> stride(size.width());
++    stride *= static_cast<int32_t>(kBytesPerPixelBGRA);
++    if (!stride.IsValid()) {
++      return false;
++    }
++    frame_gpu_->CreateSoftwareBuffer(buffer_id, std::move(shm_region),
++                                     size.width(), size.height(),
++                                     stride.ValueOrDie());
++    available_buffers_.push_back(
++        std::make_unique<PixelBuffer>(std::move(shm_mapping), buffer_id));
++  }
++
++  return true;
++}
++
++bool GLSurfaceEglReadbackHaiku::SupportsAsyncSwap() {
++  return true;
++}
++
++gfx::SwapResult GLSurfaceEglReadbackHaiku::SwapBuffers(
++    PresentationCallback callback,
++    gfx::FrameData data) {
++  NOTREACHED();
++}
++
++void GLSurfaceEglReadbackHaiku::SwapBuffersAsync(
++    SwapCompletionCallback completion_callback,
++    PresentationCallback presentation_callback,
++    gfx::FrameData data) {
++  (void)data;
++  CHECK_LT(pending_frames_, kMaxBuffers);
++  if (!compositor_runner_ &&
++      base::SingleThreadTaskRunner::HasCurrentDefault()) {
++    compositor_runner_ = base::SingleThreadTaskRunner::GetCurrentDefault();
++  }
++
++  ++pending_frames_;
++  completion_callbacks_.push_back(std::move(completion_callback));
++  presentation_callbacks_.push_back(std::move(presentation_callback));
++
++  CHECK(!available_buffers_.empty());
++  in_flight_pixel_buffers_.push_back(std::move(available_buffers_.front()));
++  auto* next_buffer = in_flight_pixel_buffers_.back().get();
++  available_buffers_.erase(available_buffers_.begin());
++
++  ReadPixels(next_buffer->shm_mapping_.GetMemoryAsSpan<uint8_t>());
++
++  const gfx::Rect bounds(GetSize());
++  frame_gpu_->PresentSoftwareFrame(
++      widget_, next_buffer->buffer_id_, bounds, next_buffer->buffer_id_,
++      compositor_runner_,
++      base::BindOnce(&GLSurfaceEglReadbackHaiku::OnPresented,
++                     weak_factory_.GetWeakPtr(), next_buffer->buffer_id_));
++}
++
++gfx::SurfaceOrigin GLSurfaceEglReadbackHaiku::GetOrigin() const {
++  // Same as the Wayland readback surface: viz treats (0,0) as top-left.
++  return gfx::SurfaceOrigin::kTopLeft;
++}
++
++GLSurfaceEglReadbackHaiku::~GLSurfaceEglReadbackHaiku() {
++  Destroy();
++}
++
++void GLSurfaceEglReadbackHaiku::OnPresented(uint32_t buffer_id) {
++  if (pending_frames_ > 0) {
++    --pending_frames_;
++  }
++
++  if (!in_flight_pixel_buffers_.empty()) {
++    std::unique_ptr<PixelBuffer> finished =
++        std::move(in_flight_pixel_buffers_.front());
++    in_flight_pixel_buffers_.pop_front();
++    if (finished && finished->buffer_id_ != buffer_id) {
++      LOG(ERROR) << "Haiku GL present ack buffer mismatch: got " << buffer_id
++                 << " expected " << finished->buffer_id_;
++    }
++    if (finished) {
++      available_buffers_.push_back(std::move(finished));
++    }
++  }
++
++  gfx::SwapCompletionResult completion(gfx::SwapResult::SWAP_ACK);
++  if (!completion_callbacks_.empty()) {
++    std::move(completion_callbacks_.front()).Run(std::move(completion));
++    completion_callbacks_.erase(completion_callbacks_.begin());
++  }
++
++  gfx::PresentationFeedback feedback;
++  feedback.timestamp = base::TimeTicks::Now();
++  if (!presentation_callbacks_.empty()) {
++    std::move(presentation_callbacks_.front()).Run(feedback);
++    presentation_callbacks_.erase(presentation_callbacks_.begin());
++  }
++}
++
++void GLSurfaceEglReadbackHaiku::DestroyBuffers() {
++  for (const auto& pixel_buffer : available_buffers_) {
++    frame_gpu_->DestroySoftwareBuffer(pixel_buffer->buffer_id_);
++  }
++  for (const auto& pixel_buffer : in_flight_pixel_buffers_) {
++    frame_gpu_->DestroySoftwareBuffer(pixel_buffer->buffer_id_);
++  }
++  available_buffers_.clear();
++  in_flight_pixel_buffers_.clear();
++
++  while (!completion_callbacks_.empty()) {
++    std::move(completion_callbacks_.front())
++        .Run(gfx::SwapCompletionResult(gfx::SwapResult::SWAP_FAILED));
++    completion_callbacks_.erase(completion_callbacks_.begin());
++  }
++  gfx::PresentationFeedback feedback;
++  while (!presentation_callbacks_.empty()) {
++    std::move(presentation_callbacks_.front()).Run(feedback);
++    presentation_callbacks_.erase(presentation_callbacks_.begin());
++  }
++  pending_frames_ = 0;
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.h b/ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.h
+new file mode 100644
+index 0000000000..81056eb3bf
+--- /dev/null
++++ b/ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_GL_SURFACE_EGL_READBACK_HAIKU_H_
++#define UI_OZONE_PLATFORM_HAIKU_GL_SURFACE_EGL_READBACK_HAIKU_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/containers/circular_deque.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/shared_memory_mapping.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/single_thread_task_runner.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/ozone/common/gl_surface_egl_readback.h"
++
++namespace ui {
++
++class HaikuFrameGpu;
++
++// GLSurface that renders into a pbuffer, reads pixels with glReadPixels, and
++// presents them through the same shared-memory frame path as the software
++// canvas. The GPU process never talks to libbe.
++class GLSurfaceEglReadbackHaiku : public GLSurfaceEglReadback {
++ public:
++  GLSurfaceEglReadbackHaiku(gl::GLDisplayEGL* display,
++                            gfx::AcceleratedWidget widget,
++                            HaikuFrameGpu* frame_gpu);
++  GLSurfaceEglReadbackHaiku(const GLSurfaceEglReadbackHaiku&) = delete;
++  GLSurfaceEglReadbackHaiku& operator=(const GLSurfaceEglReadbackHaiku&) =
++      delete;
++
++  void Destroy() override;
++  bool Resize(const gfx::Size& size,
++              float scale_factor,
++              const gfx::ColorSpace& color_space,
++              bool has_alpha) override;
++  gfx::SwapResult SwapBuffers(PresentationCallback callback,
++                              gfx::FrameData data) override;
++  bool SupportsAsyncSwap() override;
++  void SwapBuffersAsync(SwapCompletionCallback completion_callback,
++                        PresentationCallback presentation_callback,
++                        gfx::FrameData data) override;
++  gfx::SurfaceOrigin GetOrigin() const override;
++
++ private:
++  struct PixelBuffer {
++    PixelBuffer(base::WritableSharedMemoryMapping shm_mapping,
++                uint32_t buffer_id);
++    ~PixelBuffer();
++    PixelBuffer(const PixelBuffer&) = delete;
++    PixelBuffer& operator=(const PixelBuffer&) = delete;
++
++    base::WritableSharedMemoryMapping shm_mapping_;
++    uint32_t buffer_id_ = 0;
++  };
++
++  ~GLSurfaceEglReadbackHaiku() override;
++
++  void DestroyBuffers();
++  void OnPresented(uint32_t buffer_id);
++
++  const gfx::AcceleratedWidget widget_;
++  const raw_ptr<HaikuFrameGpu> frame_gpu_;
++
++  std::vector<std::unique_ptr<PixelBuffer>> available_buffers_;
++  base::circular_deque<std::unique_ptr<PixelBuffer>> in_flight_pixel_buffers_;
++  std::vector<SwapCompletionCallback> completion_callbacks_;
++  std::vector<PresentationCallback> presentation_callbacks_;
++  scoped_refptr<base::SingleThreadTaskRunner> compositor_runner_;
++  size_t pending_frames_ = 0;
++  base::WeakPtrFactory<GLSurfaceEglReadbackHaiku> weak_factory_{this};
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_GL_SURFACE_EGL_READBACK_HAIKU_H_
+diff --git a/ui/ozone/platform/haiku/haiku_gl_egl_utility.cc b/ui/ozone/platform/haiku/haiku_gl_egl_utility.cc
+new file mode 100644
+index 0000000000..116074e177
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_gl_egl_utility.cc
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_gl_egl_utility.h"
++
++#include <algorithm>
++
++// From ANGLE's egl/eglext.h. Follows the same approach as in
++// ui/gl/gl_surface_egl.cc
++#ifndef EGL_ANGLE_platform_angle_device_type_swiftshader
++#define EGL_ANGLE_platform_angle_device_type_swiftshader
++#define EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE 0x3487
++#endif /* EGL_ANGLE_platform_angle_device_type_swiftshader */
++
++#ifndef EGL_ANGLE_platform_angle
++#define EGL_ANGLE_platform_angle 1
++#define EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE 0x348F
++#define EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE 0x3209
++#endif /* EGL_ANGLE_platform_angle */
++
++#ifndef EGL_ANGLE_platform_angle_vulkan
++#define EGL_ANGLE_platform_angle_vulkan 1
++#define EGL_PLATFORM_VULKAN_DISPLAY_MODE_HEADLESS_ANGLE 0x34A5
++#endif /* EGL_ANGLE_platform_angle_vulkan */
++
++namespace ui {
++
++HaikuGLEGLUtility::HaikuGLEGLUtility() = default;
++
++HaikuGLEGLUtility::~HaikuGLEGLUtility() = default;
++
++void HaikuGLEGLUtility::GetAdditionalEGLAttributes(
++    EGLenum platform_type,
++    std::vector<EGLAttrib>* display_attributes) {
++  (void)platform_type;
++  // SwiftShader has no Haiku window surface. The headless Vulkan display is
++  // the same choice Wayland makes for SwiftShader.
++  if (std::ranges::contains(*display_attributes,
++                            EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE)) {
++    display_attributes->push_back(
++        EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE);
++    display_attributes->push_back(
++        EGL_PLATFORM_VULKAN_DISPLAY_MODE_HEADLESS_ANGLE);
++  }
++}
++
++void HaikuGLEGLUtility::ChooseEGLAlphaAndBufferSize(EGLint* alpha_size,
++                                                   EGLint* buffer_size) {}
++
++bool HaikuGLEGLUtility::HasVisualManager() {
++  return false;
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_gl_egl_utility.h b/ui/ozone/platform/haiku/haiku_gl_egl_utility.h
+new file mode 100644
+index 0000000000..874452ca1e
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_gl_egl_utility.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_GL_EGL_UTILITY_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_GL_EGL_UTILITY_H_
++
++#include "ui/ozone/public/platform_gl_egl_utility.h"
++
++namespace ui {
++
++// ANGLE on Haiku has no window-system Vulkan WSI. SwiftShader uses the
++// headless Vulkan display, matching the Wayland Ozone path.
++class HaikuGLEGLUtility : public PlatformGLEGLUtility {
++ public:
++  HaikuGLEGLUtility();
++  ~HaikuGLEGLUtility() override;
++  HaikuGLEGLUtility(const HaikuGLEGLUtility&) = delete;
++  HaikuGLEGLUtility& operator=(const HaikuGLEGLUtility&) = delete;
++
++  void GetAdditionalEGLAttributes(
++      EGLenum platform_type,
++      std::vector<EGLAttrib>* display_attributes) override;
++  void ChooseEGLAlphaAndBufferSize(EGLint* alpha_size,
++                                   EGLint* buffer_size) override;
++  bool HasVisualManager() override;
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_GL_EGL_UTILITY_H_
+diff --git a/ui/ozone/platform/haiku/haiku_surface_factory.cc b/ui/ozone/platform/haiku/haiku_surface_factory.cc
+index 24191de476..67973df795 100644
+--- a/ui/ozone/platform/haiku/haiku_surface_factory.cc
++++ b/ui/ozone/platform/haiku/haiku_surface_factory.cc
+@@ -4,8 +4,15 @@
+ 
+ #include "ui/ozone/platform/haiku/haiku_surface_factory.h"
+ 
++#include <memory>
++
+ #include "base/check.h"
++#include "base/memory/scoped_refptr.h"
+ #include "ui/gfx/native_ui_types.h"
++#include "ui/gl/gl_surface_egl.h"
++#include "ui/ozone/common/egl_util.h"
++#include "ui/ozone/common/gl_ozone_egl.h"
++#include "ui/ozone/platform/haiku/gl_surface_egl_readback_haiku.h"
+ #include "ui/ozone/platform/haiku/haiku_canvas_surface.h"
+ #include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
+ #include "ui/ozone/public/platform_window_surface.h"
+@@ -23,19 +30,79 @@ class HaikuPlatformWindowSurface : public PlatformWindowSurface {
+   ~HaikuPlatformWindowSurface() override = default;
+ };
+ 
++class GLOzoneEGLHaiku : public GLOzoneEGL {
++ public:
++  explicit GLOzoneEGLHaiku(HaikuSurfaceFactory* factory) : factory_(factory) {}
++
++  GLOzoneEGLHaiku(const GLOzoneEGLHaiku&) = delete;
++  GLOzoneEGLHaiku& operator=(const GLOzoneEGLHaiku&) = delete;
++
++  ~GLOzoneEGLHaiku() override = default;
++
++  scoped_refptr<gl::GLSurface> CreateViewGLSurface(
++      gl::GLDisplay* display,
++      gfx::AcceleratedWidget widget) override {
++    if (!factory_ || !factory_->frame_gpu()) {
++      return nullptr;
++    }
++    return gl::InitializeGLSurface(
++        base::MakeRefCounted<GLSurfaceEglReadbackHaiku>(
++            display->GetAs<gl::GLDisplayEGL>(), widget, factory_->frame_gpu()));
++  }
++
++  scoped_refptr<gl::GLSurface> CreateOffscreenGLSurface(
++      gl::GLDisplay* display,
++      const gfx::Size& size) override {
++    if (display->GetAs<gl::GLDisplayEGL>()->IsEGLSurfacelessContextSupported() &&
++        size.width() == 0 && size.height() == 0) {
++      return gl::InitializeGLSurface(
++          new gl::SurfacelessEGL(display->GetAs<gl::GLDisplayEGL>(), size));
++    }
++    return gl::InitializeGLSurface(
++        new gl::PbufferGLSurfaceEGL(display->GetAs<gl::GLDisplayEGL>(), size));
++  }
++
++ protected:
++  gl::EGLDisplayPlatform GetNativeDisplay() override {
++    return gl::EGLDisplayPlatform(EGL_DEFAULT_DISPLAY);
++  }
++
++  bool LoadGLES2Bindings(const gl::GLImplementationParts& impl) override {
++    return LoadDefaultEGLGLES2Bindings(impl);
++  }
++
++ private:
++  const raw_ptr<HaikuSurfaceFactory> factory_;
++};
++
+ }  // namespace
+ 
+-HaikuSurfaceFactory::HaikuSurfaceFactory() = default;
++HaikuSurfaceFactory::HaikuSurfaceFactory()
++    : egl_implementation_(std::make_unique<GLOzoneEGLHaiku>(this)) {}
++
+ HaikuSurfaceFactory::~HaikuSurfaceFactory() = default;
+ 
+ std::vector<gl::GLImplementationParts>
+ HaikuSurfaceFactory::GetAllowedGLImplementations() {
+-  // Stage 8 owns EGL and SwiftShader. An empty list keeps the software canvas.
+-  return {};
++  std::vector<gl::GLImplementationParts> impls;
++  if (egl_implementation_) {
++    impls.emplace_back(gl::ANGLEImplementation::kOpenGL);
++    impls.emplace_back(gl::ANGLEImplementation::kOpenGLES);
++    impls.emplace_back(gl::ANGLEImplementation::kSwiftShader);
++    impls.emplace_back(gl::ANGLEImplementation::kVulkan);
++  }
++  return impls;
+ }
+ 
+-GLOzone* HaikuSurfaceFactory::GetGLOzone(const gl::GLImplementationParts&) {
+-  return nullptr;
++GLOzone* HaikuSurfaceFactory::GetGLOzone(
++    const gl::GLImplementationParts& implementation) {
++  switch (implementation.gl) {
++    case gl::kGLImplementationEGLGLES2:
++    case gl::kGLImplementationEGLANGLE:
++      return egl_implementation_.get();
++    default:
++      return nullptr;
++  }
+ }
+ 
+ std::unique_ptr<PlatformWindowSurface>
+diff --git a/ui/ozone/platform/haiku/haiku_surface_factory.h b/ui/ozone/platform/haiku/haiku_surface_factory.h
+index 73ef6c55f3..2c621d996c 100644
+--- a/ui/ozone/platform/haiku/haiku_surface_factory.h
++++ b/ui/ozone/platform/haiku/haiku_surface_factory.h
+@@ -5,15 +5,20 @@
+ #ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_SURFACE_FACTORY_H_
+ #define UI_OZONE_PLATFORM_HAIKU_HAIKU_SURFACE_FACTORY_H_
+ 
++#include <memory>
++#include <vector>
++
+ #include "base/memory/raw_ptr.h"
+ #include "ui/ozone/public/surface_factory_ozone.h"
+ 
+ namespace ui {
+ 
++class GLOzone;
+ class HaikuFrameGpu;
+ 
+-// Empty GL list on purpose: stage 8 fills it. With no GL implementation Ozone
+-// stays on the software canvas (design section 14).
++// Software canvas is the default window path. ANGLE (SwiftShader via Vulkan)
++// is allowed so HAIKU_ENABLE_GPU=1 can run WebGL; GL frames are read back
++// into the same shared-memory present path as the canvas.
+ class HaikuSurfaceFactory : public SurfaceFactoryOzone {
+  public:
+   HaikuSurfaceFactory();
+@@ -22,6 +27,7 @@ class HaikuSurfaceFactory : public SurfaceFactoryOzone {
+   ~HaikuSurfaceFactory() override;
+ 
+   void set_frame_gpu(HaikuFrameGpu* frame_gpu) { frame_gpu_ = frame_gpu; }
++  HaikuFrameGpu* frame_gpu() const { return frame_gpu_; }
+ 
+   std::vector<gl::GLImplementationParts> GetAllowedGLImplementations() override;
+   GLOzone* GetGLOzone(const gl::GLImplementationParts& implementation) override;
+@@ -32,6 +38,7 @@ class HaikuSurfaceFactory : public SurfaceFactoryOzone {
+ 
+  private:
+   raw_ptr<HaikuFrameGpu> frame_gpu_ = nullptr;
++  std::unique_ptr<GLOzone> egl_implementation_;
+ };
+ 
+ }  // namespace ui
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.cc b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+index a5ee6a16e3..cb97f5beea 100644
+--- a/ui/ozone/platform/haiku/ozone_platform_haiku.cc
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+@@ -33,6 +33,7 @@
+ #include "ui/ozone/platform/haiku/haiku_clipboard.h"
+ #include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
+ #include "ui/ozone/platform/haiku/haiku_frame_host.h"
++#include "ui/ozone/platform/haiku/haiku_gl_egl_utility.h"
+ #include "ui/ozone/platform/haiku/haiku_ime.h"
+ #include "ui/ozone/platform/haiku/haiku_screen.h"
+ #include "ui/ozone/platform/haiku/haiku_surface_factory.h"
+@@ -173,6 +174,13 @@ class OzonePlatformHaiku : public OzonePlatform {
+     return clipboard_.get();
+   }
+ 
++  PlatformGLEGLUtility* GetPlatformGLEGLUtility() override {
++    if (!gl_egl_utility_) {
++      gl_egl_utility_ = std::make_unique<HaikuGLEGLUtility>();
++    }
++    return gl_egl_utility_.get();
++  }
++
+   std::unique_ptr<InputMethod> CreateInputMethod(
+       ImeKeyEventDispatcher* dispatcher,
+       gfx::AcceleratedWidget widget) override {
+@@ -244,14 +252,15 @@ class OzonePlatformHaiku : public OzonePlatform {
+           << "Haiku native platform needs libchromium_haiku_native.so with "
+              "the window API (HN_WINDOW_API_VERSION >= 3). This chrome was "
+              "built with --ozone-platform=haiku, but the loaded shim is "
+-             "missing or older. Launch without that flag still uses Wayland.";
++             "missing or older. Pass --ozone-platform=wayland to use the "
++             "Wayland backend.";
+       return false;
+     }
+     if (!hn_window_api_has_v4(api)) {
+       LOG(ERROR)
+           << "Haiku native platform needs window API version 4 (clipboard, "
+-             "drag, IME, screen). The loaded shim is older. Launch without "
+-             "--ozone-platform=haiku still uses Wayland.";
++             "drag, IME, screen). The loaded shim is older. Pass "
++             "--ozone-platform=wayland to use the Wayland backend.";
+       return false;
+     }
+     int started = api->app_start();
+@@ -355,6 +364,7 @@ class OzonePlatformHaiku : public OzonePlatform {
+   std::unique_ptr<StubInputController> input_controller_;
+   std::unique_ptr<BitmapCursorFactory> cursor_factory_;
+   std::unique_ptr<HaikuSurfaceFactory> surface_factory_;
++  std::unique_ptr<HaikuGLEGLUtility> gl_egl_utility_;
+   std::unique_ptr<HaikuFrameGpu> frame_gpu_;
+   std::unique_ptr<HaikuFrameHost> frame_host_;
+   std::unique_ptr<HaikuFrameConnector> connector_;
+-- 
+2.98.0
+

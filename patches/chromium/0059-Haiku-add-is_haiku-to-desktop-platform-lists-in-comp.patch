@@ -1,0 +1,718 @@
+From 6baa771c6d71932111f1fc327482c686ffc14476 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 19:20:32 +0700
+Subject: [PATCH 059/129] Haiku: add is_haiku to desktop platform lists in
+ components/ GN (stage 6.1)
+
+Reviewed patch; gn-work/stage6/regen-gn-edits.sh in haiku-port is only a rebase helper to re-derive and diff it.
+---
+ components/BUILD.gn                              | 14 +++++++-------
+ components/autofill/core/browser/BUILD.gn        |  4 ++--
+ .../installer_policies/BUILD.gn                  |  2 +-
+ components/crash/core/app/BUILD.gn               | 16 ++++++++--------
+ components/device_signals/core/browser/BUILD.gn  |  4 ++--
+ components/device_signals/core/common/BUILD.gn   |  4 ++--
+ .../device_signals/core/system_signals/BUILD.gn  |  6 +++---
+ components/enterprise/BUILD.gn                   |  2 +-
+ components/gapis/BUILD.gn                        |  2 +-
+ components/gwp_asan/BUILD.gn                     |  4 ++--
+ components/metrics/BUILD.gn                      |  4 ++--
+ components/named_mojo_ipc_server/BUILD.gn        |  2 +-
+ components/named_system_lock/BUILD.gn            |  2 +-
+ components/ntp_tiles/BUILD.gn                    |  4 ++--
+ .../password_manager/core/browser/BUILD.gn       |  4 ++--
+ components/payments/content/BUILD.gn             |  2 +-
+ components/policy/core/common/BUILD.gn           | 14 +++++++-------
+ components/power_metrics/BUILD.gn                |  4 ++--
+ .../record_replay/content/renderer/BUILD.gn      |  2 +-
+ components/search_engines/BUILD.gn               |  4 ++--
+ .../services/paint_preview_compositor/BUILD.gn   |  2 +-
+ components/services/print_compositor/BUILD.gn    |  2 +-
+ components/skills/internal/BUILD.gn              |  4 ++--
+ components/stability_report/BUILD.gn             |  6 +++---
+ components/sync_bookmarks/BUILD.gn               |  4 ++--
+ components/themes/BUILD.gn                       |  4 ++--
+ components/webapps/isolated_web_apps/BUILD.gn    |  2 +-
+ .../isolated_web_apps/test_support/BUILD.gn      |  2 +-
+ components/webauthn/core/browser/BUILD.gn        |  2 +-
+ 29 files changed, 64 insertions(+), 64 deletions(-)
+
+diff --git a/components/BUILD.gn b/components/BUILD.gn
+index 65bc2d6d002..006f7e4f11d 100644
+--- a/components/BUILD.gn
++++ b/components/BUILD.gn
+@@ -102,7 +102,7 @@ disallowed_extension_deps_ = [
+ test("components_unittests") {
+   use_xvfb = use_xvfb_in_this_config
+ 
+-  if (is_android || is_linux || is_chromeos || is_mac || is_win || is_fuchsia) {
++  if (is_android || is_linux || is_haiku || is_chromeos || is_mac || is_win || is_fuchsia) {
+     # Ideally these would be added to the specific :unit_tests targets they are
+     # relevant for. Please try to do this rather than add to this list.
+     data = [
+@@ -422,7 +422,7 @@ test("components_unittests") {
+     ]
+   }
+ 
+-  if (is_linux || is_mac) {
++  if (is_linux || is_haiku || is_mac) {
+     deps += [ "//components/gapis:unit_tests" ]
+   }
+ 
+@@ -600,11 +600,11 @@ test("components_unittests") {
+     ]
+   }
+ 
+-  if (is_linux || is_win || is_mac || is_android || is_ios) {
++  if (is_linux || is_haiku || is_win || is_mac || is_android || is_ios) {
+     deps += [ "//components/enterprise/idle:unit_tests" ]
+   }
+ 
+-  if (is_linux || is_win || is_mac) {
++  if (is_linux || is_haiku || is_win || is_mac) {
+     deps += [ "//components/named_system_lock:unit_tests" ]
+   }
+ 
+@@ -683,7 +683,7 @@ test("components_unittests") {
+     ]
+   }  # iOS / !iOS
+ 
+-  if (is_mac || is_linux || is_chromeos) {
++  if (is_mac || is_linux || is_haiku || is_chromeos) {
+     data_deps += [ "//content/shell:pak" ]
+   }
+ 
+@@ -833,7 +833,7 @@ test("components_unittests") {
+     deps += [ "//components/constrained_window:unit_tests" ]
+   }
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     deps += [
+       "//components/metrics/private_metrics:unit_tests",
+       "//components/metrics/structured:unit_tests",
+@@ -844,7 +844,7 @@ test("components_unittests") {
+     ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos) {
++  if (is_win || is_linux || is_haiku || is_chromeos) {
+     deps += [ "//components/services/font_data:unit_tests" ]
+   }
+ 
+diff --git a/components/autofill/core/browser/BUILD.gn b/components/autofill/core/browser/BUILD.gn
+index a11b5660936..bac400c8183 100644
+--- a/components/autofill/core/browser/BUILD.gn
++++ b/components/autofill/core/browser/BUILD.gn
+@@ -1641,7 +1641,7 @@ static_library("browser") {
+     deps += [ "//components/autofill/ios/common" ]
+   }
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos || is_android) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android) {
+     sources += [
+       "metrics/cross_tab_copy_paste_tracker.cc",
+       "metrics/cross_tab_copy_paste_tracker.h",
+@@ -2578,7 +2578,7 @@ source_set("unit_tests") {
+     deps += [ "//components/autofill/core/browser/policy:unit_tests" ]
+   }
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos || is_android) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android) {
+     sources += [ "metrics/cross_tab_copy_paste_tracker_unittest.cc" ]
+     deps += [ "//ui/base/clipboard:clipboard_test_support" ]
+   }
+diff --git a/components/component_updater/installer_policies/BUILD.gn b/components/component_updater/installer_policies/BUILD.gn
+index 8da052a4d38..65b53b57293 100644
+--- a/components/component_updater/installer_policies/BUILD.gn
++++ b/components/component_updater/installer_policies/BUILD.gn
+@@ -69,7 +69,7 @@ static_library("installer_policies_with_content_deps") {
+     "//third_party/zlib/google:zip",
+   ]
+ 
+-  if (is_chromeos || is_win || is_mac || is_linux) {
++  if (is_chromeos || is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "iwa_key_distribution_component_installer_policy.cc",
+       "iwa_key_distribution_component_installer_policy.h",
+diff --git a/components/crash/core/app/BUILD.gn b/components/crash/core/app/BUILD.gn
+index 06987b889b2..8faef044598 100644
+--- a/components/crash/core/app/BUILD.gn
++++ b/components/crash/core/app/BUILD.gn
+@@ -41,12 +41,12 @@ if (!is_ios) {
+     ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos || is_android || is_mac) {
++  if (is_win || is_linux || is_haiku || is_chromeos || is_android || is_mac) {
+     source_set("shared_memory_user_stream_args") {
+       sources = []
+       deps = [ "//base" ]
+ 
+-      if (is_win || is_linux || is_chromeos || is_android) {
++      if (is_win || is_linux || is_haiku || is_chromeos || is_android) {
+         sources += [
+           "shared_memory_user_stream_args.cc",
+           "shared_memory_user_stream_args.h",
+@@ -75,11 +75,11 @@ if (!is_ios) {
+       "//third_party/crashpad/crashpad/minidump",
+     ]
+ 
+-    if (is_linux || is_chromeos || is_android || is_mac) {
++    if (is_linux || is_haiku || is_chromeos || is_android || is_mac) {
+       deps += [ ":shared_memory_user_stream_args" ]
+     }
+ 
+-    if (is_linux || is_chromeos || is_mac) {
++    if (is_linux || is_haiku || is_chromeos || is_mac) {
+       deps += [ "//components/stability_report" ]
+     }
+ 
+@@ -152,7 +152,7 @@ static_library("app") {
+     libs = [ "log" ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos || is_android || is_mac) {
++  if (is_win || is_linux || is_haiku || is_chromeos || is_android || is_mac) {
+     deps += [ ":shared_memory_user_stream_args" ]
+   }
+ 
+@@ -276,7 +276,7 @@ if (is_win) {
+   }
+ }
+ 
+-if (is_mac || is_android || is_linux || is_chromeos) {
++if (is_mac || is_android || is_linux || is_haiku || is_chromeos) {
+   # We build a chromium-specific crashpad_handler executable so that we can
+   # define custom UserStreamDataSources.
+   executable("chrome_crashpad_handler") {
+@@ -360,11 +360,11 @@ source_set("unit_tests") {
+       ":shared_memory_data_source",
+     ]
+ 
+-    if (is_win || is_linux || is_chromeos || is_android || is_mac) {
++    if (is_win || is_linux || is_haiku || is_chromeos || is_android || is_mac) {
+       deps += [ ":shared_memory_user_stream_args" ]
+     }
+ 
+-    if (is_win || is_linux || is_chromeos || is_android) {
++    if (is_win || is_linux || is_haiku || is_chromeos || is_android) {
+       sources += [ "shared_memory_user_stream_args_unittest.cc" ]
+     }
+ 
+diff --git a/components/device_signals/core/browser/BUILD.gn b/components/device_signals/core/browser/BUILD.gn
+index 4894ea0f227..6309e122e9a 100644
+--- a/components/device_signals/core/browser/BUILD.gn
++++ b/components/device_signals/core/browser/BUILD.gn
+@@ -87,7 +87,7 @@ static_library("browser") {
+       "//components/signin/public/base",
+       "//google_apis",
+     ]
+-  } else if (is_win || is_mac || is_linux || is_chromeos) {
++  } else if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     public += [
+       "agent_signals_collector.h",
+       "certificate_signals_collector.h",
+@@ -199,7 +199,7 @@ source_set("unit_tests") {
+     ]
+   }
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "agent_signals_collector_unittest.cc",
+       "certificate_signals_collector_unittest.cc",
+diff --git a/components/device_signals/core/common/BUILD.gn b/components/device_signals/core/common/BUILD.gn
+index 016bcb1836e..ac3ce57c786 100644
+--- a/components/device_signals/core/common/BUILD.gn
++++ b/components/device_signals/core/common/BUILD.gn
+@@ -50,7 +50,7 @@ static_library("common") {
+     ]
+   }
+ 
+-  if (is_mac || is_linux || is_chromeos) {
++  if (is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [ "posix/platform_utils_posix.cc" ]
+   }
+ 
+@@ -90,7 +90,7 @@ source_set("unit_tests") {
+   sources = []
+   deps = []
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [ "platform_utils_unittest.cc" ]
+ 
+     deps += [
+diff --git a/components/device_signals/core/system_signals/BUILD.gn b/components/device_signals/core/system_signals/BUILD.gn
+index f20d8d000c8..b862c720b8d 100644
+--- a/components/device_signals/core/system_signals/BUILD.gn
++++ b/components/device_signals/core/system_signals/BUILD.gn
+@@ -17,7 +17,7 @@ static_library("system_signals") {
+     "platform_delegate.cc",
+   ]
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     public += [ "base_platform_delegate.h" ]
+ 
+     sources += [ "base_platform_delegate.cc" ]
+@@ -58,7 +58,7 @@ source_set("unit_tests") {
+     "file_system_service_unittest.cc",
+   ]
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [ "base_platform_delegate_unittest.cc" ]
+   }
+ 
+@@ -80,7 +80,7 @@ source_set("unit_tests") {
+     deps += [ "//components/device_signals/core/system_signals/mac:unit_tests" ]
+   }
+ 
+-  if (is_mac || is_linux) {
++  if (is_mac || is_linux || is_haiku) {
+     deps +=
+         [ "//components/device_signals/core/system_signals/posix:unit_tests" ]
+   }
+diff --git a/components/enterprise/BUILD.gn b/components/enterprise/BUILD.gn
+index 14478379ef9..859dcb7d6ee 100644
+--- a/components/enterprise/BUILD.gn
++++ b/components/enterprise/BUILD.gn
+@@ -297,7 +297,7 @@ source_set("unit_tests") {
+         [ "device_attestation/ios/device_attestation_service_ios_unittest.mm" ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos || is_mac || is_android) {
++  if (is_win || is_linux || is_haiku || is_chromeos || is_mac || is_android) {
+     deps +=
+         [ "//components/enterprise/network_header_injection/core:unit_tests" ]
+   }
+diff --git a/components/gapis/BUILD.gn b/components/gapis/BUILD.gn
+index fb571ad52f4..a95cb05522f 100644
+--- a/components/gapis/BUILD.gn
++++ b/components/gapis/BUILD.gn
+@@ -2,7 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-assert(is_linux || is_mac)
++assert(is_linux || is_haiku || is_mac)
+ 
+ static_library("gapis") {
+   sources = [
+diff --git a/components/gwp_asan/BUILD.gn b/components/gwp_asan/BUILD.gn
+index 1c3d85ab5c4..d2109a9db99 100644
+--- a/components/gwp_asan/BUILD.gn
++++ b/components/gwp_asan/BUILD.gn
+@@ -15,7 +15,7 @@ test("gwp_asan_unittests") {
+     "//testing/gtest",
+     "//third_party/boringssl",
+   ]
+-  if (is_win || is_mac || is_linux || is_chromeos || is_android || is_ios) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android || is_ios) {
+     deps += [
+       "//components/gwp_asan/client:unit_tests",
+       "//components/gwp_asan/crash_handler:unit_tests",
+@@ -34,7 +34,7 @@ test("gwp_asan_unittests") {
+   data_deps = [ "//testing/buildbot/filters:gwp_asan_unittests_filters" ]
+ }
+ 
+-if (is_win || is_mac || is_linux || is_chromeos || is_android) {
++if (is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android) {
+   executable("dump_gwp_asan") {
+     sources = [ "tools/dump_gwp_asan/dump_gwp_asan.cc" ]
+ 
+diff --git a/components/metrics/BUILD.gn b/components/metrics/BUILD.gn
+index 5a3bca8b1c9..53dc23ca389 100644
+--- a/components/metrics/BUILD.gn
++++ b/components/metrics/BUILD.gn
+@@ -357,7 +357,7 @@ if (!is_cronet_build || is_ios) {
+       sources += [ "machine_id_provider_nonwin.cc" ]
+     }
+ 
+-    if (is_win || is_linux) {
++    if (is_win || is_linux || is_haiku) {
+       sources += [
+         "motherboard.cc",
+         "motherboard.h",
+@@ -724,7 +724,7 @@ if (!is_cronet_build) {
+       deps += [ "//extensions/buildflags" ]
+     }
+ 
+-    if (is_win || is_linux) {
++    if (is_win || is_linux || is_haiku) {
+       sources += [ "motherboard_metrics_provider_unittest.cc" ]
+     }
+   }
+diff --git a/components/named_mojo_ipc_server/BUILD.gn b/components/named_mojo_ipc_server/BUILD.gn
+index f186e557b0d..4626478f759 100644
+--- a/components/named_mojo_ipc_server/BUILD.gn
++++ b/components/named_mojo_ipc_server/BUILD.gn
+@@ -68,7 +68,7 @@ source_set("unit_tests") {
+   sources = []
+ 
+   # Disable MojoIpcServerTest on unsupported platforms.
+-  if (is_linux || is_win || is_mac) {
++  if (is_linux || is_haiku || is_win || is_mac) {
+     sources += [ "named_mojo_ipc_server_unittest.cc" ]
+   }
+   deps = [
+diff --git a/components/named_system_lock/BUILD.gn b/components/named_system_lock/BUILD.gn
+index f66d83fbf37..33fd6bfadf0 100644
+--- a/components/named_system_lock/BUILD.gn
++++ b/components/named_system_lock/BUILD.gn
+@@ -20,7 +20,7 @@ source_set("unit_tests") {
+   sources = []
+ 
+   # Disable NamedSystemLockTest on unsupported platforms.
+-  if (is_linux || is_win || is_mac) {
++  if (is_linux || is_haiku || is_win || is_mac) {
+     sources += [ "lock_unittest.cc" ]
+   }
+ 
+diff --git a/components/ntp_tiles/BUILD.gn b/components/ntp_tiles/BUILD.gn
+index 1d3f529d1b3..44ddf043141 100644
+--- a/components/ntp_tiles/BUILD.gn
++++ b/components/ntp_tiles/BUILD.gn
+@@ -142,7 +142,7 @@ static_library("ntp_tiles") {
+     deps += [ "//components/supervised_user/core/browser" ]
+   }
+ 
+-  if (is_linux || is_win || is_mac || is_chromeos) {
++  if (is_linux || is_haiku || is_win || is_mac || is_chromeos) {
+     sources += [
+       "enterprise/enterprise_shortcuts_manager_impl.cc",
+       "enterprise/enterprise_shortcuts_manager_impl.h",
+@@ -204,7 +204,7 @@ source_set("unit_tests") {
+     deps += [ "//components/supervised_user/core/browser" ]
+   }
+ 
+-  if (is_linux || is_win || is_mac || is_chromeos) {
++  if (is_linux || is_haiku || is_win || is_mac || is_chromeos) {
+     sources += [
+       "enterprise/enterprise_shortcuts_manager_impl_unittest.cc",
+       "enterprise/enterprise_shortcuts_store_unittest.cc",
+diff --git a/components/password_manager/core/browser/BUILD.gn b/components/password_manager/core/browser/BUILD.gn
+index ec21b8ca43a..5d3da0588f3 100644
+--- a/components/password_manager/core/browser/BUILD.gn
++++ b/components/password_manager/core/browser/BUILD.gn
+@@ -247,7 +247,7 @@ static_library("browser") {
+     ]
+   }
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [
+       "password_manager_blocklist_policy.cc",
+       "password_manager_blocklist_policy.h",
+@@ -586,7 +586,7 @@ source_set("unit_tests") {
+     ]
+   }
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [ "hash_password_manager_unittest.cc" ]
+   }
+ 
+diff --git a/components/payments/content/BUILD.gn b/components/payments/content/BUILD.gn
+index 4a6120141b2..025f7572fa2 100644
+--- a/components/payments/content/BUILD.gn
++++ b/components/payments/content/BUILD.gn
+@@ -219,7 +219,7 @@ group("unit_tests") {
+     deps +=
+         [ "//components/payments/content/browser_binding:android_unittests" ]
+   }
+-  if (is_mac || is_win || is_linux || is_chromeos) {
++  if (is_mac || is_win || is_linux || is_haiku || is_chromeos) {
+     deps +=
+         [ "//components/payments/content/browser_binding:desktop_unittests" ]
+   }
+diff --git a/components/policy/core/common/BUILD.gn b/components/policy/core/common/BUILD.gn
+index 798299cb7e8..4aba9dad121 100644
+--- a/components/policy/core/common/BUILD.gn
++++ b/components/policy/core/common/BUILD.gn
+@@ -305,7 +305,7 @@ source_set("internal") {
+     ]
+   }
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "cloud/profile_cloud_policy_manager.cc",
+       "cloud/profile_cloud_policy_manager.h",
+@@ -315,7 +315,7 @@ source_set("internal") {
+   }
+ 
+   # Compile on Linux for fuzzer and since code is reused on Chrome OS.
+-  if (is_win || is_linux || is_chromeos) {
++  if (is_win || is_linux || is_haiku || is_chromeos) {
+     sources += [
+       "registry_dict.cc",
+       "registry_dict.h",
+@@ -469,14 +469,14 @@ static_library("test_support") {
+     ]
+   }
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "cloud/mock_profile_cloud_policy_store.cc",
+       "cloud/mock_profile_cloud_policy_store.h",
+     ]
+   }
+ 
+-  if (is_linux || is_win || is_mac || is_chromeos) {
++  if (is_linux || is_haiku || is_win || is_mac || is_chromeos) {
+     sources += [
+       "field_validation_test_utils.cc",
+       "field_validation_test_utils.h",
+@@ -591,7 +591,7 @@ source_set("unit_tests") {
+     ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos) {
++  if (is_win || is_linux || is_haiku || is_chromeos) {
+     sources += [ "registry_dict_unittest.cc" ]
+   }
+   if (is_chromeos) {
+@@ -618,7 +618,7 @@ source_set("unit_tests") {
+     sources += [ "policy_loader_common_unittest.cc" ]
+   }
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "cloud/profile_cloud_policy_manager_unittest.cc",
+       "cloud/profile_cloud_policy_store_unittest.cc",
+@@ -665,7 +665,7 @@ source_set("unit_tests") {
+       ]
+     }
+   }
+-  if (is_win || is_linux || is_chromeos) {
++  if (is_win || is_linux || is_haiku || is_chromeos) {
+     # Needed by policy_loader_win_unittest.cc
+     data = [ "//chrome/test/data/policy/" ]
+   }
+diff --git a/components/power_metrics/BUILD.gn b/components/power_metrics/BUILD.gn
+index ddcc4237b7d..1adfc548935 100644
+--- a/components/power_metrics/BUILD.gn
++++ b/components/power_metrics/BUILD.gn
+@@ -48,7 +48,7 @@ static_library("power_metrics") {
+     ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos) {
++  if (is_win || is_linux || is_haiku || is_chromeos) {
+     sources += [
+       "system_power_monitor.cc",
+       "system_power_monitor.h",
+@@ -76,7 +76,7 @@ source_set("unit_tests") {
+     data = [ "test/data/" ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos) {
++  if (is_win || is_linux || is_haiku || is_chromeos) {
+     sources += [ "system_power_monitor_unittest.cc" ]
+ 
+     deps += [ "//base/test:test_support" ]
+diff --git a/components/record_replay/content/renderer/BUILD.gn b/components/record_replay/content/renderer/BUILD.gn
+index d0912e6372b..855bbbeed38 100644
+--- a/components/record_replay/content/renderer/BUILD.gn
++++ b/components/record_replay/content/renderer/BUILD.gn
+@@ -2,7 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-assert(is_win || is_mac || is_linux || is_chromeos)
++assert(is_win || is_mac || is_linux || is_haiku || is_chromeos)
+ 
+ static_library("renderer") {
+   sources = [
+diff --git a/components/search_engines/BUILD.gn b/components/search_engines/BUILD.gn
+index c49a8e7b780..ee5c7cd1849 100644
+--- a/components/search_engines/BUILD.gn
++++ b/components/search_engines/BUILD.gn
+@@ -154,7 +154,7 @@ static_library("search_engines") {
+     deps += [ "//third_party/search_engines_data:resources" ]
+   }
+ 
+-  if (is_linux || is_win || is_mac || is_chromeos) {
++  if (is_linux || is_haiku || is_win || is_mac || is_chromeos) {
+     sources += [
+       "enterprise/search_aggregator_policy_handler.cc",
+       "enterprise/search_aggregator_policy_handler.h",
+@@ -287,7 +287,7 @@ source_set("unit_tests") {
+     "//url",
+   ]
+ 
+-  if (is_linux || is_win || is_mac || is_chromeos) {
++  if (is_linux || is_haiku || is_win || is_mac || is_chromeos) {
+     sources += [
+       "enterprise/search_aggregator_policy_handler_unittest.cc",
+       "enterprise/site_search_policy_handler_unittest.cc",
+diff --git a/components/services/paint_preview_compositor/BUILD.gn b/components/services/paint_preview_compositor/BUILD.gn
+index 08b6412cf2e..b756108ce8f 100644
+--- a/components/services/paint_preview_compositor/BUILD.gn
++++ b/components/services/paint_preview_compositor/BUILD.gn
+@@ -36,7 +36,7 @@ static_library("paint_preview_compositor") {
+     deps += [ "//components/services/font/public/cpp" ]
+   }
+ 
+-  if (is_win || is_linux) {
++  if (is_win || is_linux || is_haiku) {
+     deps += [ "//content/public/child" ]
+   }
+ 
+diff --git a/components/services/print_compositor/BUILD.gn b/components/services/print_compositor/BUILD.gn
+index 639aad87659..9a87a914418 100644
+--- a/components/services/print_compositor/BUILD.gn
++++ b/components/services/print_compositor/BUILD.gn
+@@ -23,7 +23,7 @@ static_library("print_compositor") {
+     "//ui/accessibility",
+   ]
+ 
+-  if (is_win || is_linux) {
++  if (is_win || is_linux || is_haiku) {
+     deps += [ "//content/public/child" ]
+   }
+ 
+diff --git a/components/skills/internal/BUILD.gn b/components/skills/internal/BUILD.gn
+index a7277d7dee7..8858b6fe074 100644
+--- a/components/skills/internal/BUILD.gn
++++ b/components/skills/internal/BUILD.gn
+@@ -46,7 +46,7 @@ source_set("internal") {
+     "//services/network/public/cpp",
+   ]
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "enterprise_published_skills_policy_handler.cc",
+       "enterprise_published_skills_policy_handler.h",
+@@ -105,7 +105,7 @@ source_set("unit_tests") {
+     sources += [ "skills_fetcher_unittest.cc" ]
+   }
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [ "enterprise_published_skills_policy_handler_unittest.cc" ]
+   }
+ 
+diff --git a/components/stability_report/BUILD.gn b/components/stability_report/BUILD.gn
+index 56a416f98f3..22f62a1d7f4 100644
+--- a/components/stability_report/BUILD.gn
++++ b/components/stability_report/BUILD.gn
+@@ -4,7 +4,7 @@
+ 
+ import("//third_party/protobuf/proto_library.gni")
+ 
+-if (is_win || is_linux || is_chromeos || is_mac) {
++if (is_win || is_linux || is_haiku || is_chromeos || is_mac) {
+   proto_library("stability_report_proto") {
+     sources = [ "stability_report.proto" ]
+   }
+@@ -34,7 +34,7 @@ if (is_win || is_linux || is_chromeos || is_mac) {
+       ]
+     }
+ 
+-    if (is_linux || is_chromeos || is_mac) {
++    if (is_linux || is_haiku || is_chromeos || is_mac) {
+       sources += [
+         "user_stream_data_source_posix.cc",
+         "user_stream_data_source_posix.h",
+@@ -63,7 +63,7 @@ if (is_win || is_linux || is_chromeos || is_mac) {
+       sources += [ "user_stream_data_source_win_unittest.cc" ]
+     }
+ 
+-    if (is_linux || is_chromeos || is_mac) {
++    if (is_linux || is_haiku || is_chromeos || is_mac) {
+       sources += [ "user_stream_data_source_posix_unittest.cc" ]
+ 
+       deps += [ "//base/test:test_support" ]
+diff --git a/components/sync_bookmarks/BUILD.gn b/components/sync_bookmarks/BUILD.gn
+index b7ab6901f5c..29fcb12a100 100644
+--- a/components/sync_bookmarks/BUILD.gn
++++ b/components/sync_bookmarks/BUILD.gn
+@@ -39,7 +39,7 @@ static_library("sync_bookmarks") {
+     "synced_bookmark_tracker_entity.h",
+   ]
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [
+       "initial_account_bookmark_deduplicator.cc",
+       "initial_account_bookmark_deduplicator.h",
+@@ -81,7 +81,7 @@ source_set("unit_tests") {
+     "test_node_builders.h",
+   ]
+ 
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_haiku) {
+     sources += [ "initial_account_bookmark_deduplicator_unittest.cc" ]
+   }
+ 
+diff --git a/components/themes/BUILD.gn b/components/themes/BUILD.gn
+index b6b938ecf56..707572bc4b1 100644
+--- a/components/themes/BUILD.gn
++++ b/components/themes/BUILD.gn
+@@ -85,7 +85,7 @@ source_set("unit_tests") {
+     "//url",
+   ]
+ 
+-  if (is_win || is_mac || is_linux || is_ios) {
++  if (is_win || is_mac || is_linux || is_haiku || is_ios) {
+     sources += [ "theme_color_policy_handler_unittest.cc" ]
+     deps += [
+       ":policy",
+@@ -98,7 +98,7 @@ source_set("unit_tests") {
+   data = [ "//media/test/data/" ]
+ }
+ 
+-if (is_win || is_mac || is_linux || is_ios) {
++if (is_win || is_mac || is_linux || is_haiku || is_ios) {
+   source_set("policy") {
+     public = [ "theme_color_policy_handler.h" ]
+     sources = [ "theme_color_policy_handler.cc" ]
+diff --git a/components/webapps/isolated_web_apps/BUILD.gn b/components/webapps/isolated_web_apps/BUILD.gn
+index 5a053848fc9..5957cdb1a5c 100644
+--- a/components/webapps/isolated_web_apps/BUILD.gn
++++ b/components/webapps/isolated_web_apps/BUILD.gn
+@@ -2,7 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-assert(is_chromeos || is_win || is_mac || is_linux,
++assert(is_chromeos || is_win || is_mac || is_linux || is_haiku,
+        "components/webapps/isolated_web_apps are no-op on Android or iOS.")
+ 
+ component("isolated_web_apps") {
+diff --git a/components/webapps/isolated_web_apps/test_support/BUILD.gn b/components/webapps/isolated_web_apps/test_support/BUILD.gn
+index 42ff3be6c35..3a5fb6abe19 100644
+--- a/components/webapps/isolated_web_apps/test_support/BUILD.gn
++++ b/components/webapps/isolated_web_apps/test_support/BUILD.gn
+@@ -2,7 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-assert(is_chromeos || is_win || is_mac || is_linux,
++assert(is_chromeos || is_win || is_mac || is_linux || is_haiku,
+        "components/webapps/isolated_web_apps are no-op on Android or iOS.")
+ 
+ source_set("test_support") {
+diff --git a/components/webauthn/core/browser/BUILD.gn b/components/webauthn/core/browser/BUILD.gn
+index e6171fc90e3..5ccc3355200 100644
+--- a/components/webauthn/core/browser/BUILD.gn
++++ b/components/webauthn/core/browser/BUILD.gn
+@@ -126,7 +126,7 @@ source_set("common_utils") {
+ 
+   # has to be in this form because of how checks are
+   # implemented in  components/webapps/isolated_web_apps/BUILD.gn
+-  if (is_chromeos || is_win || is_mac || is_linux) {
++  if (is_chromeos || is_win || is_mac || is_linux || is_haiku) {
+     deps += [ "//components/webapps/isolated_web_apps:scheme" ]
+   }
+ }
+-- 
+2.53.0
+

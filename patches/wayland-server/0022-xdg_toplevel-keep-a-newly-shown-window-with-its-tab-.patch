@@ -1,0 +1,34 @@
+From 5192a7c6168bcd541dde3217a30d4a2078f05304 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 21 Dec 2026 14:49:28 +0700
+Subject: [PATCH] xdg_toplevel: keep a newly shown window, with its tab and
+ borders, on screen
+
+---
+ HaikuXdgSurface.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/HaikuXdgSurface.cpp b/HaikuXdgSurface.cpp
+index ca6aac9..0c9e6d3 100644
+--- a/HaikuXdgSurface.cpp
++++ b/HaikuXdgSurface.cpp
+@@ -101,8 +101,15 @@ void XdgSurfaceHook::HandleCommit()
+ 			fXdgSurface->Window()->SetLook(fXdgSurface->Surface()->Decoration()->Look());
+ 		}
+ 		if (fXdgSurface->fToplevel != NULL) {
+-			if (!fXdgSurface->fToplevel->PlaceForDrag())
++			if (!fXdgSurface->fToplevel->PlaceForDrag()) {
+ 				fXdgSurface->Window()->CenterOnScreen();
++				// CenterOnScreen() does not shrink a window, and it keeps a window whose decorated
++				// frame (tab and borders) is only partly off screen where it is. A window as tall as
++				// the screen minus Chromium's margins then hangs below the bottom edge by the tab
++				// height. MoveOnScreen() shrinks and moves the window so that the tab and borders
++				// are on screen too; a resize reaches the client through FrameResized().
++				fXdgSurface->Window()->MoveOnScreen();
++			}
+ 		}
+ 		fXdgSurface->Window()->Show();
+ 		fXdgSurface->fSurfaceInitalized = true;
+-- 
+2.53.0
+

@@ -1,0 +1,574 @@
+From a8fcec0d0ad51fd1555f34b77775dc0950a4f758 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 04:14:16 +0700
+Subject: [PATCH] zxdg_decoration_manager_v1: Haiku frame or no frame through
+ the standard protocol
+
+Chromium asks for server-side window frames through the standard
+xdg-decoration protocol (zxdg_decoration_manager_v1, version 1). Until
+now this server offered only KDE's org_kde_kwin_server_decoration, so
+the Chromium port carried Haiku-only code to bind and use it. With
+xdg-decoration Chromium's own Wayland code is enough.
+
+The modes map to window looks as the KDE protocol already does:
+
+- server_side: B_TITLED_WINDOW_LOOK, the Haiku frame with the yellow
+  tab; resizing by the frame, zoom and hey sends xdg_toplevel.configure.
+- client_side: B_NO_BORDER_WINDOW_LOOK; the client draws its own frame.
+- A toplevel whose client has not asked for a mode, or after
+  unset_mode, gets server_side: the server's preference, as the KDE
+  manager's default mode already says.
+
+Each set_mode / unset_mode is answered with
+zxdg_toplevel_decoration_v1.configure and, once the toplevel had its
+initial configure, xdg_surface.configure. No xdg_toplevel.configure
+goes with it: its size would be fWidth x fHeight, which is not kept
+current while the client draws its own frame, and Chromium takes the
+values a configure does not carry from its latest requested state.
+Before the initial configure, the configure of the first commit ends
+the sequence. Protocol errors: already_constructed for a second
+decoration object on one toplevel, orphaned for requests after the
+toplevel is gone, invalid_mode for an unknown mode.
+
+Both protocols set the same thing, so the window look and the old
+HasServerDecoration() logic now go through one small base class,
+HaikuWindowDecoration (server side or not, and the look for it). A
+surface follows the decoration object created last for it. The KDE
+protocol keeps working for clients that use it (the current Chromium
+build). Destroying a decoration object no longer leaves a dangling
+pointer in the surface (the KDE object never cleared it before), and a
+decoration object outliving its surface or toplevel no longer reaches
+them. The window keeps its look when the decoration object is
+destroyed, because clients destroy it right before the toplevel.
+---
+ HaikuCompositor.cpp       |   4 ++
+ HaikuCompositor.h         |   9 +--
+ HaikuServerDecoration.cpp |  19 +-----
+ HaikuServerDecoration.h   |   7 +--
+ HaikuWindowDecoration.cpp |  31 ++++++++++
+ HaikuWindowDecoration.h   |  27 ++++++++
+ HaikuXdgDecoration.cpp    | 125 ++++++++++++++++++++++++++++++++++++++
+ HaikuXdgDecoration.h      |  31 ++++++++++
+ HaikuXdgSurface.cpp       |  10 +--
+ HaikuXdgSurface.h         |   2 +
+ HaikuXdgToplevel.cpp      |   5 ++
+ HaikuXdgToplevel.h        |   2 +
+ WaylandServer.cpp         |   2 +
+ meson.build               |   4 ++
+ 14 files changed, 247 insertions(+), 31 deletions(-)
+ create mode 100644 HaikuWindowDecoration.cpp
+ create mode 100644 HaikuWindowDecoration.h
+ create mode 100644 HaikuXdgDecoration.cpp
+ create mode 100644 HaikuXdgDecoration.h
+
+diff --git a/HaikuCompositor.cpp b/HaikuCompositor.cpp
+index be4da91..a7b172e 100644
+--- a/HaikuCompositor.cpp
++++ b/HaikuCompositor.cpp
+@@ -1,4 +1,5 @@
+ #include "HaikuCompositor.h"
++#include "HaikuWindowDecoration.h"
+ #include "HaikuSubcompositor.h"
+ #include "HaikuShm.h"
+ #include "HaikuXdgSurface.h"
+@@ -432,6 +433,9 @@ HaikuSurface *HaikuSurface::Create(struct wl_client *client, uint32_t version, u
+ 
+ HaikuSurface::~HaikuSurface()
+ {
++	if (fDecoration != NULL)
++		fDecoration->SurfaceGone();
++
+ 	HaikuSeatGlobal *seat = HaikuGetSeat(Client());
+ 	if (seat != NULL) {
+ 		seat->SetPointerFocus(this, false, BMessage());
+diff --git a/HaikuCompositor.h b/HaikuCompositor.h
+index 142904f..afe5150 100644
+--- a/HaikuCompositor.h
++++ b/HaikuCompositor.h
+@@ -11,7 +11,7 @@
+ #include <optional>
+ 
+ class HaikuXdgSurface;
+-class HaikuServerDecoration;
++class HaikuWindowDecoration;
+ class WaylandView;
+ class BBitmap;
+ class BWindow;
+@@ -45,7 +45,7 @@ public:
+ private:
+ 	friend class HaikuXdgSurface;
+ 	friend class HaikuXdgToplevel;
+-	friend class HaikuServerDecoration;
++	friend class HaikuWindowDecoration;
+ 	friend class HaikuSubsurface;
+ 	friend class WaylandView;
+ 
+@@ -109,7 +109,8 @@ private:
+ 	BRegion fDirty;
+ 	WaylandView *fView{};
+ 	HaikuXdgSurface *fXdgSurface{};
+-	HaikuServerDecoration *fServerDecoration{};
++	// org_kde_kwin_server_decoration or zxdg_toplevel_decoration_v1, whichever was created last.
++	HaikuWindowDecoration *fDecoration{};
+ 	HaikuSubsurface *fSubsurface{};
+ 
+ 	HaikuSubsurface::SurfaceList fSurfaceList;
+@@ -129,7 +130,7 @@ public:
+ 	BRect ViewportSource() const;
+ 	HaikuXdgSurface *XdgSurface() {return fXdgSurface;}
+ 	HaikuSubsurface *Subsurface() {return fSubsurface;}
+-	HaikuServerDecoration *ServerDecoration() {return fServerDecoration;}
++	HaikuWindowDecoration *Decoration() {return fDecoration;}
+ 	HaikuSubsurface::SurfaceList &SurfaceList() {return fSurfaceList;}
+ 	void AttachWindow(BWindow *window);
+ 	void AttachView(BView *view);
+diff --git a/HaikuServerDecoration.cpp b/HaikuServerDecoration.cpp
+index 879154c..837fb6d 100644
+--- a/HaikuServerDecoration.cpp
++++ b/HaikuServerDecoration.cpp
+@@ -65,28 +65,13 @@ HaikuServerDecoration *HaikuServerDecoration::Create(HaikuServerDecorationManage
+ 	if (!serverDecor->Init(manager->Client(), manager->Version(), id)) {
+ 		return NULL;
+ 	}
+-	serverDecor->fSurface = surface;
+-	surface->fServerDecoration = serverDecor;
++	serverDecor->AttachToSurface(surface);
+ 
+ 	return serverDecor;
+ }
+ 
+-window_look HaikuServerDecoration::Look()
+-{
+-	switch (fMode) {
+-		case OrgKdeKwinServerDecorationManager::modeClient:
+-		default:
+-			return B_NO_BORDER_WINDOW_LOOK;
+-		case OrgKdeKwinServerDecorationManager::modeServer:
+-			return B_TITLED_WINDOW_LOOK;
+-	}
+-}
+-
+ void HaikuServerDecoration::HandleRequestMode(uint32_t mode)
+ {
+ 	fMode = (OrgKdeKwinServerDecoration::Mode)mode;
+-	if (fSurface->XdgSurface() == NULL) return;
+-	BWindow *window = fSurface->XdgSurface()->Window();
+-	if (window == NULL) return;
+-		window->SetLook(Look());
++	SetServerSide(fMode == OrgKdeKwinServerDecoration::modeServer);
+ }
+diff --git a/HaikuServerDecoration.h b/HaikuServerDecoration.h
+index 5b72a53..aa6fe86 100644
+--- a/HaikuServerDecoration.h
++++ b/HaikuServerDecoration.h
+@@ -2,8 +2,7 @@
+ #include "Wayland.h"
+ #include "WlGlobal.h"
+ #include "ServerDecoration.h"
+-
+-#include <Window.h>
++#include "HaikuWindowDecoration.h"
+ 
+ 
+ class HaikuSurface;
+@@ -16,9 +15,8 @@ public:
+ 	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
+ };
+ 
+-class HaikuServerDecoration: public OrgKdeKwinServerDecoration {
++class HaikuServerDecoration: public OrgKdeKwinServerDecoration, public HaikuWindowDecoration {
+ private:
+-	HaikuSurface *fSurface;
+ 	OrgKdeKwinServerDecoration::Mode fMode = OrgKdeKwinServerDecoration::modeNone;
+ 
+ public:
+@@ -26,7 +24,6 @@ public:
+ 	static HaikuServerDecoration *FromResource(struct wl_resource *resource) {return (HaikuServerDecoration*)WlResource::FromResource(resource);}
+ 
+ 	inline OrgKdeKwinServerDecoration::Mode Mode() {return fMode;}
+-	window_look Look();
+ 
+ 	void HandleRequestMode(uint32_t mode) final;
+ };
+diff --git a/HaikuWindowDecoration.cpp b/HaikuWindowDecoration.cpp
+new file mode 100644
+index 0000000..aa990a5
+--- /dev/null
++++ b/HaikuWindowDecoration.cpp
+@@ -0,0 +1,31 @@
++#include "HaikuWindowDecoration.h"
++#include "HaikuCompositor.h"
++#include "HaikuXdgSurface.h"
++
++
++HaikuWindowDecoration::~HaikuWindowDecoration()
++{
++	// The window keeps its look: clients destroy the decoration object right before the toplevel, and taking the frame
++	// away first would show a frameless window for a moment.
++	if (fDecoratedSurface != NULL && fDecoratedSurface->fDecoration == this)
++		fDecoratedSurface->fDecoration = NULL;
++}
++
++void HaikuWindowDecoration::AttachToSurface(HaikuSurface *surface)
++{
++	if (surface->fDecoration != NULL && surface->fDecoration != this)
++		surface->fDecoration->SurfaceGone();
++	surface->fDecoration = this;
++	fDecoratedSurface = surface;
++}
++
++void HaikuWindowDecoration::SetServerSide(bool serverSide)
++{
++	fServerSide = serverSide;
++	if (fDecoratedSurface == NULL || fDecoratedSurface->XdgSurface() == NULL)
++		return;
++	BWindow *window = fDecoratedSurface->XdgSurface()->Window();
++	if (window == NULL)
++		return;
++	window->SetLook(Look());
++}
+diff --git a/HaikuWindowDecoration.h b/HaikuWindowDecoration.h
+new file mode 100644
+index 0000000..e2bdb9e
+--- /dev/null
++++ b/HaikuWindowDecoration.h
+@@ -0,0 +1,27 @@
++#pragma once
++#include <Window.h>
++
++class HaikuSurface;
++
++
++// The frame of a surface's BWindow, asked for through org_kde_kwin_server_decoration or zxdg_decoration_manager_v1.
++// Server side is the Haiku frame (B_TITLED_WINDOW_LOOK, the yellow tab); client side is no frame
++// (B_NO_BORDER_WINDOW_LOOK), the client draws its own. A surface follows the decoration object created last for it.
++class HaikuWindowDecoration {
++private:
++	HaikuSurface *fDecoratedSurface{};
++	bool fServerSide = false;
++
++protected:
++	void AttachToSurface(HaikuSurface *surface);
++	// Records the mode and sets the look of the surface's window, if it has one yet.
++	void SetServerSide(bool serverSide);
++
++public:
++	virtual ~HaikuWindowDecoration();
++
++	bool ServerSide() const {return fServerSide;}
++	window_look Look() const {return fServerSide ? B_TITLED_WINDOW_LOOK : B_NO_BORDER_WINDOW_LOOK;}
++	// The surface is destroyed before this decoration object, or a newer decoration object took it over.
++	void SurfaceGone() {fDecoratedSurface = NULL;}
++};
+diff --git a/HaikuXdgDecoration.cpp b/HaikuXdgDecoration.cpp
+new file mode 100644
+index 0000000..565b364
+--- /dev/null
++++ b/HaikuXdgDecoration.cpp
+@@ -0,0 +1,125 @@
++#include "HaikuXdgDecoration.h"
++#include "HaikuCompositor.h"
++#include "HaikuXdgSurface.h"
++#include "HaikuXdgToplevel.h"
++
++#include <AutoDeleter.h>
++#include <new>
++
++extern const struct wl_interface zxdg_decoration_manager_v1_interface;
++
++
++enum {
++	XDG_DECORATION_VERSION = 1,
++};
++
++
++//#pragma mark - HaikuXdgDecorationManager
++
++class HaikuXdgDecorationManager: public ZxdgDecorationManagerV1 {
++protected:
++	virtual ~HaikuXdgDecorationManager() = default;
++
++public:
++	void HandleGetToplevelDecoration(uint32_t id, struct wl_resource *toplevel) final;
++};
++
++
++HaikuXdgDecorationManagerGlobal *HaikuXdgDecorationManagerGlobal::Create(struct wl_display *display)
++{
++	ObjectDeleter<HaikuXdgDecorationManagerGlobal> global(new(std::nothrow) HaikuXdgDecorationManagerGlobal());
++	if (!global.IsSet()) return NULL;
++	if (!global->Init(display, &zxdg_decoration_manager_v1_interface, XDG_DECORATION_VERSION)) return NULL;
++	return global.Detach();
++}
++
++void HaikuXdgDecorationManagerGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32_t id)
++{
++	HaikuXdgDecorationManager *manager = new(std::nothrow) HaikuXdgDecorationManager();
++	if (manager == NULL) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	manager->Init(wl_client, version, id);
++}
++
++
++void HaikuXdgDecorationManager::HandleGetToplevelDecoration(uint32_t id, struct wl_resource *toplevel)
++{
++	HaikuXdgToplevelDecoration::Create(Client(), Version(), id, HaikuXdgToplevel::FromResource(toplevel));
++}
++
++
++//#pragma mark - HaikuXdgToplevelDecoration
++
++HaikuXdgToplevelDecoration *HaikuXdgToplevelDecoration::Create(struct wl_client *client, uint32_t version, uint32_t id, HaikuXdgToplevel *toplevel)
++{
++	HaikuXdgToplevelDecoration *decoration = new(std::nothrow) HaikuXdgToplevelDecoration();
++	if (decoration == NULL) {
++		wl_client_post_no_memory(client);
++		return NULL;
++	}
++	if (!decoration->Init(client, version, id)) {
++		return NULL;
++	}
++	if (toplevel->fDecoration != NULL) {
++		wl_resource_post_error(decoration->ToResource(), ZxdgToplevelDecorationV1::errorAlreadyConstructed,
++			"the xdg_toplevel already has a decoration object");
++		return NULL;
++	}
++	decoration->fToplevel = toplevel;
++	toplevel->fDecoration = decoration;
++	decoration->AttachToSurface(toplevel->XdgSurface()->Surface());
++
++	// Until the client asks for a mode it gets the server's choice: the Haiku frame.
++	decoration->Configure(true);
++	return decoration;
++}
++
++HaikuXdgToplevelDecoration::~HaikuXdgToplevelDecoration()
++{
++	if (fToplevel != NULL && fToplevel->fDecoration == this)
++		fToplevel->fDecoration = NULL;
++}
++
++void HaikuXdgToplevelDecoration::Configure(bool serverSide)
++{
++	SetServerSide(serverSide);
++	SendConfigure(serverSide ? ZxdgToplevelDecorationV1::modeServerSide : ZxdgToplevelDecorationV1::modeClientSide);
++
++	// The mode is part of a configure sequence, which xdg_surface.configure ends. Before the first one the initial
++	// configure of the first commit ends it. Chromium takes the values a configure does not carry from its latest
++	// requested state, so no xdg_toplevel.configure is sent: it would resize the window to fWidth x fHeight, which is
++	// not kept up to date while the client draws its own frame.
++	HaikuXdgSurface *xdgSurface = fToplevel->XdgSurface();
++	if (xdgSurface->ConfigureCalled())
++		xdgSurface->SendConfigure(xdgSurface->NextSerial());
++}
++
++void HaikuXdgToplevelDecoration::HandleSetMode(uint32_t mode)
++{
++	if (fToplevel == NULL) {
++		wl_resource_post_error(ToResource(), ZxdgToplevelDecorationV1::errorOrphaned, "the xdg_toplevel was destroyed");
++		return;
++	}
++	switch (mode) {
++		case ZxdgToplevelDecorationV1::modeClientSide:
++			Configure(false);
++			break;
++		case ZxdgToplevelDecorationV1::modeServerSide:
++			Configure(true);
++			break;
++		default:
++			wl_resource_post_error(ToResource(), ZxdgToplevelDecorationV1::errorInvalidMode, "invalid decoration mode %u", mode);
++			break;
++	}
++}
++
++void HaikuXdgToplevelDecoration::HandleUnsetMode()
++{
++	if (fToplevel == NULL) {
++		wl_resource_post_error(ToResource(), ZxdgToplevelDecorationV1::errorOrphaned, "the xdg_toplevel was destroyed");
++		return;
++	}
++	Configure(true);
++}
+diff --git a/HaikuXdgDecoration.h b/HaikuXdgDecoration.h
+new file mode 100644
+index 0000000..e028e23
+--- /dev/null
++++ b/HaikuXdgDecoration.h
+@@ -0,0 +1,31 @@
++#pragma once
++#include "Wayland.h"
++#include "WlGlobal.h"
++#include "XdgDecorationUnstableV1.h"
++#include "HaikuWindowDecoration.h"
++
++class HaikuXdgToplevel;
++
++
++class HaikuXdgDecorationManagerGlobal: public WlGlocal {
++public:
++	static HaikuXdgDecorationManagerGlobal *Create(struct wl_display *display);
++	virtual ~HaikuXdgDecorationManagerGlobal() = default;
++	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
++};
++
++class HaikuXdgToplevelDecoration: public ZxdgToplevelDecorationV1, public HaikuWindowDecoration {
++private:
++	friend class HaikuXdgToplevel;
++
++	HaikuXdgToplevel *fToplevel{};
++
++	void Configure(bool serverSide);
++
++public:
++	static HaikuXdgToplevelDecoration *Create(struct wl_client *client, uint32_t version, uint32_t id, HaikuXdgToplevel *toplevel);
++	virtual ~HaikuXdgToplevelDecoration();
++
++	void HandleSetMode(uint32_t mode) final;
++	void HandleUnsetMode() final;
++};
+diff --git a/HaikuXdgSurface.cpp b/HaikuXdgSurface.cpp
+index 442fe52..ca6aac9 100644
+--- a/HaikuXdgSurface.cpp
++++ b/HaikuXdgSurface.cpp
+@@ -3,7 +3,7 @@
+ #include "HaikuXdgToplevel.h"
+ #include "HaikuXdgPopup.h"
+ #include "HaikuCompositor.h"
+-#include "HaikuServerDecoration.h"
++#include "HaikuWindowDecoration.h"
+ #include <wayland-server-core.h>
+ #include <wayland-server-protocol.h>
+ #include <xdg-shell-protocol.h>
+@@ -97,8 +97,8 @@ void XdgSurfaceHook::HandleCommit()
+ 
+ 	// initial window show
+ 	if (!fXdgSurface->fSurfaceInitalized && fXdgSurface->Surface()->Bitmap() != NULL) {
+-		if (fXdgSurface->Surface()->ServerDecoration() != NULL) {
+-			fXdgSurface->Window()->SetLook(fXdgSurface->Surface()->ServerDecoration()->Look());
++		if (fXdgSurface->Surface()->Decoration() != NULL) {
++			fXdgSurface->Window()->SetLook(fXdgSurface->Surface()->Decoration()->Look());
+ 		}
+ 		if (fXdgSurface->fToplevel != NULL) {
+ 			if (!fXdgSurface->fToplevel->PlaceForDrag())
+@@ -157,8 +157,8 @@ bool HaikuXdgSurface::HasServerDecoration()
+ {
+ 	return
+ 		Geometry().valid &&
+-		Surface()->ServerDecoration() != NULL &&
+-		Surface()->ServerDecoration()->Mode() == OrgKdeKwinServerDecoration::modeServer;
++		Surface()->Decoration() != NULL &&
++		Surface()->Decoration()->ServerSide();
+ }
+ 
+ void HaikuXdgSurface::ConvertFromScreen(BPoint &pt)
+diff --git a/HaikuXdgSurface.h b/HaikuXdgSurface.h
+index c550cbf..80f0d70 100644
+--- a/HaikuXdgSurface.h
++++ b/HaikuXdgSurface.h
+@@ -51,6 +51,8 @@ public:
+ 	static HaikuXdgSurface *FromResource(struct wl_resource *resource) {return (HaikuXdgSurface*)WlResource::FromResource(resource);}
+ 
+ 	uint32_t NextSerial();
++	// The initial configure was sent.
++	bool ConfigureCalled() const {return fConfigureCalled;}
+ 	bool SetConfigurePending() {if (fConfigurePending) return false; else fConfigurePending = true; return true;}
+ 	struct GeometryInfo Geometry() {return fGeometry;}
+ 	HaikuSurface *Surface() {return fSurface;}
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index 8567309..b33bf46 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -6,6 +6,7 @@
+ #include "HaikuCompositor.h"
+ #include "HaikuSeat.h"
+ #include "HaikuServerDecoration.h"
++#include "HaikuXdgDecoration.h"
+ #include "WaylandEnv.h"
+ #include <wayland-server-core.h>
+ #include <wayland-server-protocol.h>
+@@ -746,6 +747,10 @@ void HaikuXdgToplevel::DragShow()
+ 
+ HaikuXdgToplevel::~HaikuXdgToplevel()
+ {
++	// A protocol error for the client (orphaned); the decoration object must not reach the gone toplevel.
++	if (fDecoration != NULL)
++		fDecoration->fToplevel = NULL;
++
+ 	if (fDrag != NULL)
+ 		fDrag->ToplevelGone();
+ 
+diff --git a/HaikuXdgToplevel.h b/HaikuXdgToplevel.h
+index 07f1677..8610891 100644
+--- a/HaikuXdgToplevel.h
++++ b/HaikuXdgToplevel.h
+@@ -16,6 +16,7 @@ private:
+ 	friend class HaikuXdgSurface;
+ 	friend class WaylandWindow;
+ 	friend class XdgSurfaceHook;
++	friend class HaikuXdgToplevelDecoration;
+ 
+ 	HaikuXdgSurface *fXdgSurface{};
+ 	WaylandWindow *fWindow{};
+@@ -46,6 +47,7 @@ private:
+ 	uint32_t fResizeSerial = 0;
+ 	bool fSizeChanged = false;
+ 	class HaikuXdgToplevelDrag *fDrag{};
++	class HaikuXdgToplevelDecoration *fDecoration{};
+ 	// Hidden because the attached drag unmapped us; the next buffer shows the window again.
+ 	bool fShowOnNextBuffer = false;
+ 	// Surface origin inside the BWindow. Written on the wayland thread (commit); read while that
+diff --git a/WaylandServer.cpp b/WaylandServer.cpp
+index 1e8ba73..c69b8db 100644
+--- a/WaylandServer.cpp
++++ b/WaylandServer.cpp
+@@ -12,6 +12,7 @@
+ #include "HaikuSeat.h"
+ #include "HaikuTextInput.h"
+ #include "HaikuServerDecoration.h"
++#include "HaikuXdgDecoration.h"
+ #include "HaikuXdgActivation.h"
+ #include "HaikuXdgToplevelDrag.h"
+ #include "HaikuCursorShape.h"
+@@ -167,6 +168,7 @@ extern "C" _EXPORT int wl_ips_client_connected(void **clientOut, void *clientDis
+ 		Assert(HaikuTextInputGlobal::Create(sDisplay, seat) != NULL);
+ 		Assert(HaikuXdgShell::Create(sDisplay) != NULL);
+ 		Assert(HaikuServerDecorationManagerGlobal::Create(sDisplay) != NULL);
++		Assert(HaikuXdgDecorationManagerGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuXdgActivationGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuXdgToplevelDragGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuCursorShapeManagerGlobal::Create(sDisplay) != NULL);
+diff --git a/meson.build b/meson.build
+index a7202d4..c6dc1a5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -35,6 +35,7 @@ protocols = {
+ 	'ext-idle-notify-v1': wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml',
+ 	'pointer-constraints-unstable-v1': wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+ 	'relative-pointer-unstable-v1': wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
++	'xdg-decoration-unstable-v1': wl_protocol_dir / 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml',
+ 	# only for zwp_tablet_tool_v2_interface, which cursor-shape-v1 refers to
+ 	'tablet-unstable-v2': wl_protocol_dir / 'unstable/tablet/tablet-unstable-v2.xml',
+ 	'server-decoration': 'protocols/server-decoration.xml',
+@@ -87,6 +88,7 @@ protocols_cpp = {
+ 	'ExtIdleNotifyV1': wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml',
+ 	'PointerConstraintsUnstableV1': wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+ 	'RelativePointerUnstableV1': wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
++	'XdgDecorationUnstableV1': wl_protocol_dir / 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml',
+ 	'ServerDecoration': 'protocols/server-decoration.xml',
+ }
+ 
+@@ -129,7 +131,9 @@ shared_library('wayland-server-inproc',
+ 		'HaikuFractionalScale.cpp',
+ 		'HaikuIdleNotify.cpp',
+ 		'HaikuPointerConstraints.cpp',
++		'HaikuWindowDecoration.cpp',
+ 		'HaikuServerDecoration.cpp',
++		'HaikuXdgDecoration.cpp',
+ 		'HaikuOutput.cpp',
+ 		'HaikuSeat.cpp',
+ 		'HaikuTextInput.cpp',
+-- 
+2.53.0
+

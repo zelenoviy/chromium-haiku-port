@@ -1,0 +1,43 @@
+From 10295154c2da4cf991e7fe653aededc75ca6d066 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:20:41 +0700
+Subject: [PATCH 05/11] kernel/x86_64: Keep MXCSR and x87 control in a
+ syscall's signal frame.
+
+A syscall iframe has no saved FPU state, so the signal frame set up for
+a signal handled on the way out of a syscall (a blocked syscall that is
+interrupted, or a pending signal that is delivered at syscall exit) was
+filled from the initial FPU state. Returning from the handler then
+loaded that into the registers, and the thread continued with the
+default rounding mode, exception masks, precision and FTZ/DAZ instead of
+its own.
+
+The kernel doesn't change these (they are callee-saved), so they are
+still the user's at this point: store the current ones in the frame.
+---
+ src/system/kernel/arch/x86/64/thread.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/system/kernel/arch/x86/64/thread.cpp b/src/system/kernel/arch/x86/64/thread.cpp
+index 64928f1bfbf..2c864f8eefc 100644
+--- a/src/system/kernel/arch/x86/64/thread.cpp
++++ b/src/system/kernel/arch/x86/64/thread.cpp
+@@ -384,8 +384,13 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
+ 		memcpy((void*)&signalFrameData->context.uc_mcontext.fpu, frame->fpu,
+ 			userFPUSaveLength);
+ 	} else {
+-		memcpy((void*)&signalFrameData->context.uc_mcontext.fpu,
+-			gInitialState.user_fpu_state, userFPUSaveLength);
++		// The user's FPU state isn't saved in a syscall frame, so use the
++		// initial one. Except for the x87 control word and MXCSR, which are
++		// callee-saved and so still the user's.
++		savefpu& fpu = signalFrameData->context.uc_mcontext.fpu;
++		memcpy((void*)&fpu, gInitialState.user_fpu_state, userFPUSaveLength);
++		asm volatile("fnstcw %0" : "=m" (fpu.fp_fxsave.control));
++		asm volatile("stmxcsr %0" : "=m" (fpu.fp_fxsave.mxcsr));
+ 	}
+ 
+ 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fault_address = x86_read_cr2();
+-- 
+2.98.0
+

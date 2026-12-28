@@ -1,0 +1,80 @@
+From 68a3b34639bdebbe9df6b579a25897f11ce9ab85 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 03:24:59 +0700
+Subject: [PATCH 037/129] Haiku: GPU service builds with Ozone and without
+ Vulkan (step 4.1)
+
+(cherry picked from commit c10570aa0b0356c989fe3a08e392a8350e040cb1)
+---
+ .../service/shared_image/ozone_image_backing.cc               | 4 ++--
+ .../service/shared_image/shared_image_factory.cc              | 3 ++-
+ gpu/config/gpu_test_config.cc                                 | 2 +-
+ gpu/ipc/service/gpu_init.cc                                   | 3 ++-
+ 4 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+index 5570552e621..0e699a2becb 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+@@ -139,7 +139,7 @@ gfx::GpuMemoryBufferHandle OzoneImageBacking::GetGpuMemoryBufferHandle() {
+ gfx::GpuMemoryBufferHandle
+ OzoneImageBacking::GetSinglePlaneGpuMemoryBufferHandle(uint32_t index) {
+   gfx::NativePixmapHandle native_pixmap_handle = pixmap_->ExportHandle();
+-#if BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   NOTREACHED() << "Cannot get single plane from GPU memory buffer";
+ #else
+   DCHECK(native_pixmap_handle.modifier == 0);
+@@ -149,7 +149,7 @@ OzoneImageBacking::GetSinglePlaneGpuMemoryBufferHandle(uint32_t index) {
+   planes[0] = std::move(planes[index]);
+   planes.resize(1);
+   return gfx::GpuMemoryBufferHandle(std::move(native_pixmap_handle));
+-#endif  // BUILDFLAG(IS_FUCHSIA)
++#endif  // BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+ }
+ 
+ std::unique_ptr<DawnImageRepresentation> OzoneImageBacking::ProduceDawn(
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+index ad951aa9fb1..82eddc19037 100644
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -204,7 +204,8 @@ const char* SharedImageFactory::GmbTypeToString(gfx::GpuMemoryBufferType type) {
+     case gfx::IO_SURFACE_BUFFER:
+       return "platform";
+ #endif
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+     case gfx::NATIVE_PIXMAP:
+       return "platform";
+ #endif
+diff --git a/gpu/config/gpu_test_config.cc b/gpu/config/gpu_test_config.cc
+index 51567417cf1..59df781a8f7 100644
+--- a/gpu/config/gpu_test_config.cc
++++ b/gpu/config/gpu_test_config.cc
+@@ -27,7 +27,7 @@ namespace {
+ GPUTestConfig::OS GetCurrentOS() {
+ #if BUILDFLAG(IS_CHROMEOS)
+   return GPUTestConfig::kOsChromeOS;
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OPENBSD)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OPENBSD) || BUILDFLAG(IS_HAIKU)
+   return GPUTestConfig::kOsLinux;
+ #elif BUILDFLAG(IS_WIN)
+   int32_t major_version = 0;
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+index 1c728a460bb..c73bac259a0 100644
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -1040,7 +1040,8 @@ bool GpuInitLegacy::InitializeAndStartSandbox(
+   ui::OzonePlatform::GetInstance()->AfterSandboxEntry();
+   [[maybe_unused]] auto* factory =
+       ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
+-  bool filter_set = false;
++  // Only read under ENABLE_VULKAN or SKIA_USE_DAWN on ChromeOS.
++  [[maybe_unused]] bool filter_set = false;
+ #if BUILDFLAG(ENABLE_VULKAN)
+   if (gpu_feature_info_.status_values[GPU_FEATURE_TYPE_VULKAN] ==
+           kGpuFeatureStatusEnabled &&
+-- 
+2.53.0
+

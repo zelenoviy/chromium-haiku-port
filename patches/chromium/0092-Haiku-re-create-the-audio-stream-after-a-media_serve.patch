@@ -1,0 +1,176 @@
+From 7363348a89777e98818fc03e386f2a1a3f0245e1 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 04:37:54 +0700
+Subject: [PATCH 092/129] Haiku: re-create the audio stream after a
+ media_server restart (stage 6.3)
+
+hn_api v5 gains audio_server_id(). The BSoundPlayer node lives in the browser process and keeps being pulled after media_server restarts, so a stall check alone never fires. AudioOutputStreamHaiku compares the media_server team with the one at Open() and, once the new mixer answers audio_query, reports kDeviceChange so that the audio service re-creates the stream (opening before the mixer is up fails with B_NAME_NOT_FOUND). haiku_audio_unittests: 9 tests.
+
+Informed by the QtWebEngine 5.15 Haiku audio backend (Gerasim Troeglazov).
+---
+ .../audio/haiku/audio_output_stream_haiku.cc  | 20 +++++++++++
+ media/audio/haiku/audio_output_stream_haiku.h |  8 +++--
+ .../audio_output_stream_haiku_unittest.cc     | 34 +++++++++++++++++++
+ ui/haiku_native/haiku_native_api.h            | 13 +++++--
+ 4 files changed, 69 insertions(+), 6 deletions(-)
+
+diff --git a/media/audio/haiku/audio_output_stream_haiku.cc b/media/audio/haiku/audio_output_stream_haiku.cc
+index d4def35cce8..cde8407e124 100644
+--- a/media/audio/haiku/audio_output_stream_haiku.cc
++++ b/media/audio/haiku/audio_output_stream_haiku.cc
+@@ -41,6 +41,7 @@ bool AudioOutputStreamHaiku::Open() {
+   format.channels = params_.channels();
+   format.buffer_frames = params_.frames_per_buffer();
+   int status = HN_AUDIO_FAILED;
++  server_id_ = api_->audio_server_id();
+   stream_ = api_->audio_open(&format, "Chromium", &FillThunk, this, &status);
+   if (!stream_) {
+     LOG(WARNING) << "BSoundPlayer not available (status " << status
+@@ -164,6 +165,25 @@ void AudioOutputStreamHaiku::CheckProgress() {
+   if (!stream_ || !callback_) {
+     return;
+   }
++  if (!error_reported_) {
++    // The player node lives in this process and keeps pulling data after
++    // media_server restarts, but its mixer connection is dead. Wait until the
++    // new server is up, then let the audio service re-create the stream.
++    const int64_t server = api_->audio_server_id();
++    hn_audio_format mixer = {};
++    mixer.struct_size = sizeof(mixer);
++    // The new media_server registers before media_addon_server has the
++    // mixer up; a player opened in between fails with B_NAME_NOT_FOUND
++    // (guest test 2026-12-11), so wait until the mixer answers.
++    if (server >= 0 && server != server_id_ &&
++        api_->audio_query(&mixer) == HN_AUDIO_OK) {
++      error_reported_ = true;
++      LOG(WARNING) << "media_server restarted (team " << server_id_ << " -> "
++                   << server << "): re-creating the audio stream";
++      callback_->OnError(AudioSourceCallback::ErrorType::kDeviceChange);
++      return;
++    }
++  }
+   const uint64_t count = api_->audio_fill_count(stream_);
+   if (count != last_fill_count_) {
+     last_fill_count_ = count;
+diff --git a/media/audio/haiku/audio_output_stream_haiku.h b/media/audio/haiku/audio_output_stream_haiku.h
+index 0356302b766..1aafaabd081 100644
+--- a/media/audio/haiku/audio_output_stream_haiku.h
++++ b/media/audio/haiku/audio_output_stream_haiku.h
+@@ -47,9 +47,10 @@ class MEDIA_EXPORT AudioOutputStreamHaiku : public AudioOutputStream {
+ 
+   // How often the audio thread checks that Media Kit still pulls data.
+   static constexpr base::TimeDelta kWatchdogPeriod = base::Milliseconds(500);
+-  // No Fill() for this long while started: the mixer connection is gone
+-  // (media_server restarted). Reported as a device change so that the audio
+-  // service re-creates the stream.
++  // No Fill() for this long while started, or a different media_server team
++  // than at Open(): the mixer connection is gone (media_server restarted).
++  // Reported as a device change so that the audio service re-creates the
++  // stream.
+   static constexpr int kStalledPeriods = 3;
+ 
+  private:
+@@ -77,6 +78,7 @@ class MEDIA_EXPORT AudioOutputStreamHaiku : public AudioOutputStream {
+   int stalled_periods_ = 0;
+   int latency_refresh_ = 0;
+   bool error_reported_ = false;
++  int64_t server_id_ = -1;  // media_server team at Open()
+ };
+ 
+ }  // namespace media
+diff --git a/media/audio/haiku/audio_output_stream_haiku_unittest.cc b/media/audio/haiku/audio_output_stream_haiku_unittest.cc
+index fa5e78c674c..cc5b44ebe25 100644
+--- a/media/audio/haiku/audio_output_stream_haiku_unittest.cc
++++ b/media/audio/haiku/audio_output_stream_haiku_unittest.cc
+@@ -36,6 +36,7 @@ struct FakeShim {
+   int64_t latency_us = 25000;
+   std::atomic<uint64_t> fills{0};
+   int opened = 0, closed = 0;
++  int64_t server_id = 100;
+   hn_api api = {};
+ 
+   FakeShim() {
+@@ -74,6 +75,7 @@ struct FakeShim {
+     api.audio_fill_count = [](hn_audio_stream*) -> uint64_t {
+       return self->fills.load();
+     };
++    api.audio_server_id = []() -> int64_t { return self->server_id; };
+   }
+   // One Media Kit callback of |frames| frames.
+   int Pull(float* out, int frames) {
+@@ -249,6 +251,38 @@ TEST_F(AudioOutputStreamHaikuTest, StallIsReportedAsDeviceChange) {
+   s->Close();
+ }
+ 
++// media_server restarted: the player keeps being pulled (its node is in our
++// process) but the server team changed; reported once the new server is up.
++TEST_F(AudioOutputStreamHaikuTest, ServerRestartIsReportedAsDeviceChange) {
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s->Open());
++  RampSource src;
++  s->Start(&src);
++  std::vector<float> out(512 * 2);
++  auto run = [&](int periods) {
++    for (int i = 0; i < periods; i++) {
++      shim_.Pull(out.data(), 512);
++      env_.FastForwardBy(base::Milliseconds(500));
++    }
++  };
++  run(3);
++  EXPECT_TRUE(src.errors.empty());
++  shim_.server_id = -1;  // down
++  run(3);
++  EXPECT_TRUE(src.errors.empty());
++  shim_.server_id = 200;  // a new media_server, mixer not up yet
++  shim_.query_status = HN_AUDIO_NO_SERVER;
++  run(3);
++  EXPECT_TRUE(src.errors.empty());
++  shim_.query_status = HN_AUDIO_OK;  // mixer up
++  run(2);
++  ASSERT_EQ(1u, src.errors.size());
++  EXPECT_EQ(AudioOutputStream::AudioSourceCallback::ErrorType::kDeviceChange,
++            src.errors[0]);
++  s->Stop();
++  s->Close();
++}
++
+ TEST(AudioManagerHaikuNoShimTest, FakeWithoutShim) {
+   base::test::TaskEnvironment env;
+   FakeAudioLogFactory log_factory;
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 2b762c4eddb..66e0fff2f28 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -241,6 +241,12 @@ typedef struct hn_api {
+   /* Number of |fill| calls so far: lets the caller notice a dead mixer
+    * connection (media_server restart) without any callback from Media Kit. */
+   uint64_t (*audio_fill_count)(hn_audio_stream* stream);
++  /* Team id of the running media_server, or -1. A player stays connected to
++   * the mixer of the media_server it was opened with; when that server is
++   * restarted the player's own node keeps calling |fill| but nothing is
++   * heard, so the caller compares this id with the one it saw at open time.
++   * Cheap (registrar lookup); audio thread, not the RT callback. */
++  int64_t (*audio_server_id)(void);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -271,12 +277,13 @@ static inline int hn_has_notify_click(const hn_api* api) {
+ /* 1 if |api| has the version-5 audio members, 0 for an older library. */
+ static inline int hn_has_audio(const hn_api* api) {
+   return api != NULL && api->version >= 5 &&
+-         api->struct_size >= offsetof(hn_api, audio_fill_count) +
+-                                 sizeof(api->audio_fill_count) &&
++         api->struct_size >= offsetof(hn_api, audio_server_id) +
++                                 sizeof(api->audio_server_id) &&
+          api->audio_query != NULL && api->audio_open != NULL &&
+          api->audio_start != NULL && api->audio_stop != NULL &&
+          api->audio_set_volume != NULL && api->audio_close != NULL &&
+-         api->audio_refresh_latency != NULL && api->audio_fill_count != NULL;
++         api->audio_refresh_latency != NULL && api->audio_fill_count != NULL &&
++         api->audio_server_id != NULL;
+ }
+ 
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+-- 
+2.53.0
+

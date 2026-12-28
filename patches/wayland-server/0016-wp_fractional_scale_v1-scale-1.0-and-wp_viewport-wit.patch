@@ -1,0 +1,365 @@
+From 070a521161379217c0ec1312619284ee741282aa Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 03:32:52 +0700
+Subject: [PATCH 16/16] wp_fractional_scale_v1 (scale 1.0) and wp_viewport with
+ only a source or a destination
+
+wp_fractional_scale_manager_v1 is advertised (version 1) and every
+wp_fractional_scale_v1 gets preferred_scale 120, that is 1.0. Haiku has
+no display scale, and this server maps one surface unit to one screen
+pixel in every place (sizes, pointer, positioner, regions, offsets), so
+1.0 is the only correct value for now. A larger scale needs those places
+to convert units first; otherwise the client draws a bigger buffer that
+the viewport only shrinks back. With this global Chromium uses
+per-surface scaling through wp_viewport.set_destination.
+
+wp_viewport now follows the protocol when only one rect is set: a
+destination without a source scales the whole buffer to the destination
+(before, the buffer was drawn unscaled), and a source without a
+destination sets the surface size to the source size. Both drawing paths
+(the plain one and the offscreen tree from 0013) use the same
+HaikuSurface::HasViewport/ViewportSource.
+
+A viewport whose surface is destroyed first no longer writes into the
+freed surface: it listens for the surface's destroy signal and becomes
+inert.
+---
+ HaikuCompositor.cpp      | 42 ++++++++++++++---------
+ HaikuCompositor.h        |  3 ++
+ HaikuFractionalScale.cpp | 74 ++++++++++++++++++++++++++++++++++++++++
+ HaikuFractionalScale.h   | 10 ++++++
+ HaikuViewporter.cpp      | 34 +++++++++++++++++-
+ WaylandServer.cpp        |  2 ++
+ meson.build              |  3 ++
+ 7 files changed, 151 insertions(+), 17 deletions(-)
+ create mode 100644 HaikuFractionalScale.cpp
+ create mode 100644 HaikuFractionalScale.h
+
+diff --git a/HaikuCompositor.cpp b/HaikuCompositor.cpp
+index c058495..a307d9f 100644
+--- a/HaikuCompositor.cpp
++++ b/HaikuCompositor.cpp
+@@ -260,17 +260,14 @@ void WaylandView::DrawSurfaceTree(BView *targetView, HaikuSurface *surface, BPoi
+ 					break;
+ 			}
+ 
+-			const auto &viewportSrc = surface->fState.viewportSrc;
+-			const auto &viewportDst = surface->fState.viewportDst;
+-
+ 			if (mode == B_OP_ALPHA && surface->fState.opaqueRgn.has_value()) {
+ 				BRegion opaque = surface->fState.opaqueRgn.value();
+ 				opaque.OffsetBy(origin.x, origin.y);
+ 				opaque.IntersectWith(&targetClip);
+ 				targetView->ConstrainClippingRegion(&opaque);
+ 				targetView->SetDrawingMode(B_OP_COPY);
+-				if (viewportSrc.IsValid() && viewportDst.IsValid()) {
+-					BRect bitmapRect(viewportSrc.x, viewportSrc.y, viewportSrc.x + viewportSrc.width - 1, viewportSrc.y + viewportSrc.height - 1);
++				if (surface->HasViewport()) {
++					BRect bitmapRect = surface->ViewportSource();
+ 					targetView->DrawBitmap(bmp, bitmapRect, viewRect);
+ 				} else {
+ 					targetView->DrawBitmap(bmp, viewRect.LeftTop());
+@@ -281,8 +278,8 @@ void WaylandView::DrawSurfaceTree(BView *targetView, HaikuSurface *surface, BPoi
+ 			}
+ 
+ 			targetView->SetDrawingMode(mode);
+-			if (viewportSrc.IsValid() && viewportDst.IsValid()) {
+-				BRect bitmapRect(viewportSrc.x, viewportSrc.y, viewportSrc.x + viewportSrc.width - 1, viewportSrc.y + viewportSrc.height - 1);
++			if (surface->HasViewport()) {
++				BRect bitmapRect = surface->ViewportSource();
+ 				targetView->DrawBitmap(bmp, bitmapRect, viewRect);
+ 			} else {
+ 				targetView->DrawBitmap(bmp, viewRect.LeftTop());
+@@ -331,15 +328,12 @@ void WaylandView::Draw(BRect dirty)
+ 					break;
+ 			}
+ 
+-			const auto &viewportSrc = fSurface->fState.viewportSrc;
+-			const auto &viewportDst = fSurface->fState.viewportDst;
+-
+ 			if (mode == B_OP_ALPHA && fSurface->fState.opaqueRgn.has_value()) {
+ 				viewLocked->ConstrainClippingRegion(&fSurface->fState.opaqueRgn.value());
+ 				viewLocked->SetDrawingMode(B_OP_COPY);
+-				if (viewportSrc.IsValid() && viewportDst.IsValid()) {
+-					BRect bitmapRect(viewportSrc.x, viewportSrc.y, viewportSrc.x + viewportSrc.width - 1, viewportSrc.y + viewportSrc.height - 1);
+-					BRect viewRect(0, 0, viewportDst.width - 1, viewportDst.height - 1);
++				if (fSurface->HasViewport()) {
++					BRect bitmapRect = fSurface->ViewportSource();
++					BRect viewRect(0, 0, fSurface->Size().width, fSurface->Size().height);
+ 					viewLocked->DrawBitmap(bmp, bitmapRect, viewRect);
+ 				} else {
+ 					viewLocked->DrawBitmap(bmp);
+@@ -350,9 +344,9 @@ void WaylandView::Draw(BRect dirty)
+ 			}
+ 
+ 			viewLocked->SetDrawingMode(mode);
+-			if (viewportSrc.IsValid() && viewportDst.IsValid()) {
+-				BRect bitmapRect(viewportSrc.x, viewportSrc.y, viewportSrc.x + viewportSrc.width - 1, viewportSrc.y + viewportSrc.height - 1);
+-				BRect viewRect(0, 0, viewportDst.width - 1, viewportDst.height - 1);
++			if (fSurface->HasViewport()) {
++				BRect bitmapRect = fSurface->ViewportSource();
++				BRect viewRect(0, 0, fSurface->Size().width, fSurface->Size().height);
+ 				viewLocked->DrawBitmap(bmp, bitmapRect, viewRect);
+ 			} else {
+ 				viewLocked->DrawBitmap(bmp);
+@@ -447,11 +441,15 @@ HaikuSurface::~HaikuSurface()
+ 	}
+ }
+ 
++// wp_viewport: the destination sets the surface size; without one, a source rect sets it.
+ BSize HaikuSurface::Size() const
+ {
+ 	if (fState.viewportDst.IsValid()) {
+ 		return BSize(fState.viewportDst.width - 1, fState.viewportDst.height - 1);
+ 	}
++	if (fState.viewportSrc.IsValid()) {
++		return BSize(fState.viewportSrc.width - 1, fState.viewportSrc.height - 1);
++	}
+ 	if (Bitmap() != NULL) {
+ 		return BSize(Bitmap()->Bounds().Width(), Bitmap()->Bounds().Height());
+ 	}
+@@ -681,3 +679,15 @@ void HaikuSurface::HandleOffset(int32_t x, int32_t y)
+ 	fPendingState.dy = y;
+ 	fPendingFields |= (1 << fieldOffset);
+ }
++
++// The part of the buffer that wp_viewport shows: the source rect, or the whole buffer when only a
++// destination is set (it is then scaled to the destination size).
++BRect HaikuSurface::ViewportSource() const
++{
++	const ViewportSrc &src = fState.viewportSrc;
++	if (src.IsValid())
++		return BRect(src.x, src.y, src.x + src.width - 1, src.y + src.height - 1);
++	if (Bitmap() != NULL)
++		return Bitmap()->Bounds();
++	return BRect();
++}
+diff --git a/HaikuCompositor.h b/HaikuCompositor.h
+index 9d06a1f..136b4bc 100644
+--- a/HaikuCompositor.h
++++ b/HaikuCompositor.h
+@@ -120,6 +120,9 @@ public:
+ 	bool InputRgnContains(BPoint p) {return !fState.inputRgn ? true : fState.inputRgn->Contains(p);}
+ 	void GetOffset(int32_t &x, int32_t &y) const {x = fState.dx; y = fState.dy;}
+ 	BSize Size() const;
++	// wp_viewport: a source or a destination is set, so the buffer is drawn from ViewportSource() scaled to Size().
++	bool HasViewport() const {return fState.viewportSrc.IsValid() || fState.viewportDst.IsValid();}
++	BRect ViewportSource() const;
+ 	HaikuXdgSurface *XdgSurface() {return fXdgSurface;}
+ 	HaikuSubsurface *Subsurface() {return fSubsurface;}
+ 	HaikuServerDecoration *ServerDecoration() {return fServerDecoration;}
+diff --git a/HaikuFractionalScale.cpp b/HaikuFractionalScale.cpp
+new file mode 100644
+index 0000000..22b6c19
+--- /dev/null
++++ b/HaikuFractionalScale.cpp
+@@ -0,0 +1,74 @@
++// wp_fractional_scale_v1: tells the client the scale to draw a surface at, in steps of 1/120.
++//
++// The scale sent is always 1.0 (120). This server maps one Wayland surface unit to one Haiku screen
++// pixel everywhere (window sizes, pointer, positioner, regions, subsurface offsets), and Haiku has no
++// display scale of its own, only a font size. A preferred scale other than 1.0 is correct only after
++// all those places convert surface units to pixels by that scale; until then a larger value would
++// make the client draw a bigger buffer that wp_viewport shrinks back to the same window size.
++//
++// With this global Chromium switches to per-surface scaling: it reads the scale from here and sets
++// wp_viewport.set_destination on its surfaces (HaikuViewporter handles a destination without a
++// source). At 1.0 the buffer and the destination have the same size.
++#include "HaikuFractionalScale.h"
++#include "FractionalScaleV1.h"
++
++#include <AutoDeleter.h>
++
++extern const struct wl_interface wp_fractional_scale_manager_v1_interface;
++
++
++enum {
++	FRACTIONAL_SCALE_VERSION = 1,
++};
++
++static const uint32_t kPreferredScale120 = 120;
++
++
++class HaikuFractionalScaleManager: public WpFractionalScaleManagerV1 {
++protected:
++	virtual ~HaikuFractionalScaleManager() = default;
++
++public:
++	void HandleGetFractionalScale(uint32_t id, struct wl_resource *surface) final;
++};
++
++class HaikuFractionalScale: public WpFractionalScaleV1 {
++protected:
++	virtual ~HaikuFractionalScale() = default;
++};
++
++
++HaikuFractionalScaleManagerGlobal *HaikuFractionalScaleManagerGlobal::Create(struct wl_display *display)
++{
++	ObjectDeleter<HaikuFractionalScaleManagerGlobal> global(new(std::nothrow) HaikuFractionalScaleManagerGlobal());
++	if (!global.IsSet()) return NULL;
++	if (!global->Init(display, &wp_fractional_scale_manager_v1_interface, FRACTIONAL_SCALE_VERSION)) return NULL;
++	return global.Detach();
++}
++
++void HaikuFractionalScaleManagerGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32_t id)
++{
++	HaikuFractionalScaleManager *manager = new(std::nothrow) HaikuFractionalScaleManager();
++	if (manager == NULL) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	if (!manager->Init(wl_client, version, id)) {
++		return;
++	}
++}
++
++
++// The scale does not change while a surface lives, so it is sent once, right away.
++void HaikuFractionalScaleManager::HandleGetFractionalScale(uint32_t id, struct wl_resource *surface)
++{
++	HaikuFractionalScale *scale = new(std::nothrow) HaikuFractionalScale();
++	if (scale == NULL) {
++		wl_client_post_no_memory(Client());
++		return;
++	}
++	if (!scale->Init(Client(), Version(), id)) {
++		return;
++	}
++	scale->SendPreferredScale(kPreferredScale120);
++}
+diff --git a/HaikuFractionalScale.h b/HaikuFractionalScale.h
+new file mode 100644
+index 0000000..cfe8498
+--- /dev/null
++++ b/HaikuFractionalScale.h
+@@ -0,0 +1,10 @@
++#pragma once
++#include "WlGlobal.h"
++
++
++class HaikuFractionalScaleManagerGlobal: public WlGlocal {
++public:
++	static HaikuFractionalScaleManagerGlobal *Create(struct wl_display *display);
++	virtual ~HaikuFractionalScaleManagerGlobal() = default;
++	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
++};
+diff --git a/HaikuViewporter.cpp b/HaikuViewporter.cpp
+index 9092b27..7b2c703 100644
+--- a/HaikuViewporter.cpp
++++ b/HaikuViewporter.cpp
+@@ -22,7 +22,15 @@ class HaikuViewport: public WpViewport {
+ private:
+ 	friend class HaikuViewporter;
+ 
++	// Cleared when the surface is destroyed before the viewport; the viewport is then inert.
+ 	HaikuSurface *fSurface{};
++	struct SurfaceLink {
++		struct wl_listener listener;
++		HaikuViewport *owner;
++	} fSurfaceLink{};
++
++	static void SurfaceDestroyed(struct wl_listener *listener, void *data);
++	void AttachSurface(struct wl_resource *surface);
+ 
+ protected:
+ 	virtual ~HaikuViewport();
+@@ -64,22 +72,46 @@ void HaikuViewporter::HandleGetViewport(uint32_t id, struct wl_resource *surface
+ 	if (!viewport->Init(Client(), Version(), id)) {
+ 		return;
+ 	}
+-	viewport->fSurface = HaikuSurface::FromResource(surface);
++	viewport->AttachSurface(surface);
+ }
+ 
+ 
++void HaikuViewport::AttachSurface(struct wl_resource *surface)
++{
++	fSurface = HaikuSurface::FromResource(surface);
++	if (fSurface == NULL)
++		return;
++	fSurfaceLink.owner = this;
++	fSurfaceLink.listener.notify = SurfaceDestroyed;
++	wl_resource_add_destroy_listener(surface, &fSurfaceLink.listener);
++}
++
++void HaikuViewport::SurfaceDestroyed(struct wl_listener *listener, void *data)
++{
++	SurfaceLink *link = wl_container_of(listener, link, listener);
++	wl_list_remove(&link->listener.link);
++	link->owner->fSurface = NULL;
++}
++
+ HaikuViewport::~HaikuViewport()
+ {
++	if (fSurface == NULL)
++		return;
++	wl_list_remove(&fSurfaceLink.listener.link);
+ 	fSurface->SetViewportSrc(-1, -1, -1, -1);
+ 	fSurface->SetViewportDst(-1, -1);
+ }
+ 
+ void HaikuViewport::HandleSetSource(wl_fixed_t x, wl_fixed_t y, wl_fixed_t width, wl_fixed_t height)
+ {
++	if (fSurface == NULL)
++		return;
+ 	fSurface->SetViewportSrc(wl_fixed_to_double(x), wl_fixed_to_double(y), wl_fixed_to_double(width), wl_fixed_to_double(height));
+ }
+ 
+ void HaikuViewport::HandleSetDestination(int32_t width, int32_t height)
+ {
++	if (fSurface == NULL)
++		return;
+ 	fSurface->SetViewportDst(width, height);
+ }
+diff --git a/WaylandServer.cpp b/WaylandServer.cpp
+index 72399ad..fe47e90 100644
+--- a/WaylandServer.cpp
++++ b/WaylandServer.cpp
+@@ -15,6 +15,7 @@
+ #include "HaikuXdgActivation.h"
+ #include "HaikuXdgToplevelDrag.h"
+ #include "HaikuCursorShape.h"
++#include "HaikuFractionalScale.h"
+ #include "WaylandEnv.h"
+ 
+ #include <wayland-server-core.h>
+@@ -167,6 +168,7 @@ extern "C" _EXPORT int wl_ips_client_connected(void **clientOut, void *clientDis
+ 		Assert(HaikuXdgActivationGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuXdgToplevelDragGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuCursorShapeManagerGlobal::Create(sDisplay) != NULL);
++		Assert(HaikuFractionalScaleManagerGlobal::Create(sDisplay) != NULL);
+ 	}
+ 	fprintf(stderr, "display: %p\n", sDisplay);
+ 	struct wl_client *client = wl_client_create_ips(sDisplay, clientDisplay, display_enqueue);
+diff --git a/meson.build b/meson.build
+index 3ab765b..ec96c62 100644
+--- a/meson.build
++++ b/meson.build
+@@ -31,6 +31,7 @@ protocols = {
+ 	'xdg-toplevel-drag-v1': wl_protocol_dir / 'staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml',
+ 	'text-input-unstable-v3': wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml',
+ 	'cursor-shape-v1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
++	'fractional-scale-v1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+ 	# only for zwp_tablet_tool_v2_interface, which cursor-shape-v1 refers to
+ 	'tablet-unstable-v2': wl_protocol_dir / 'unstable/tablet/tablet-unstable-v2.xml',
+ 	'server-decoration': 'protocols/server-decoration.xml',
+@@ -79,6 +80,7 @@ protocols_cpp = {
+ 	'XdgToplevelDragV1': wl_protocol_dir / 'staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml',
+ 	'TextInputUnstableV3': wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml',
+ 	'CursorShapeV1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
++	'FractionalScaleV1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+ 	'ServerDecoration': 'protocols/server-decoration.xml',
+ }
+ 
+@@ -118,6 +120,7 @@ shared_library('wayland-server-inproc',
+ 		'HaikuXdgActivation.cpp',
+ 		'HaikuXdgToplevelDrag.cpp',
+ 		'HaikuCursorShape.cpp',
++		'HaikuFractionalScale.cpp',
+ 		'HaikuServerDecoration.cpp',
+ 		'HaikuOutput.cpp',
+ 		'HaikuSeat.cpp',
+-- 
+2.53.0
+

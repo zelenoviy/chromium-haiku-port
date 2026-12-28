@@ -1,0 +1,1033 @@
+From fc55de51b8acb350a42ca4c4b3ff6aad84680868 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 04:17:30 +0700
+Subject: [PATCH 091/129] Haiku: Media Kit audio output through the native shim
+ API v5 (stage 6.3)
+
+AudioManagerHaiku (structure after Gerasim Troeglazov QtWebEngine 5.15) and AudioOutputStreamHaiku over BSoundPlayer in libchromium_haiku_native.so (hn_api v5). Fixes from the prior-art review: delay = player latency + frames ahead of each pull, Stop waits for the in-flight callback before clearing it, no media_server or no v5 shim means no devices and fake streams, any mixer buffer size is re-blocked. A stalled player (media_server restart) is reported as a device change. Input stays fake (stage 7). haiku_audio_unittests: 8 tests.
+
+Based on the QtWebEngine 5.15 Haiku audio backend, media/audio/haiku/*
+  (Copyright 2021 Gerasim Troeglazov, BSD-style licence), adapted and fixed.
+Informed by Beacon-OS (spacemonkeyboom): the exit() hang with an open
+  BSoundPlayer.
+---
+ media/audio/BUILD.gn                          |  26 +-
+ media/audio/haiku/DEPS                        |   4 +
+ media/audio/haiku/audio_manager_haiku.cc      | 165 ++++++++++-
+ media/audio/haiku/audio_manager_haiku.h       |  77 +++++
+ .../audio/haiku/audio_output_stream_haiku.cc  | 186 ++++++++++++
+ media/audio/haiku/audio_output_stream_haiku.h |  84 ++++++
+ .../audio_output_stream_haiku_unittest.cc     | 273 ++++++++++++++++++
+ tools/haiku_stage6/BUILD.gn                   |   1 +
+ ui/haiku_native/haiku_native_api.h            |  73 ++++-
+ 9 files changed, 878 insertions(+), 11 deletions(-)
+ create mode 100644 media/audio/haiku/DEPS
+ create mode 100644 media/audio/haiku/audio_manager_haiku.h
+ create mode 100644 media/audio/haiku/audio_output_stream_haiku.cc
+ create mode 100644 media/audio/haiku/audio_output_stream_haiku.h
+ create mode 100644 media/audio/haiku/audio_output_stream_haiku_unittest.cc
+
+diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
+index be91a3e6375..1b5d6431441 100644
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -293,8 +293,15 @@ source_set("audio") {
+   }
+ 
+   if (is_haiku) {
+-    # Fake output/input until the Media Kit backend (stage 7, deferred.md).
+-    sources += [ "haiku/audio_manager_haiku.cc" ]
++    # Media Kit output through libchromium_haiku_native.so (stage 6.3);
++    # input stays fake until stage 7 (deferred.md).
++    sources += [
++      "haiku/audio_manager_haiku.cc",
++      "haiku/audio_manager_haiku.h",
++      "haiku/audio_output_stream_haiku.cc",
++      "haiku/audio_output_stream_haiku.h",
++    ]
++    deps += [ "//ui/haiku_native" ]
+   }
+ 
+   if (is_linux || is_chromeos) {
+@@ -589,3 +596,18 @@ fuzzer_test("wav_audio_handler_fuzzer") {
+     "//media:test_support",
+   ]
+ }
++
++if (is_haiku) {
++  # Unit tests of the Media Kit backend against a fake shim (stage 6.3).
++  test("haiku_audio_unittests") {
++    sources = [ "haiku/audio_output_stream_haiku_unittest.cc" ]
++    deps = [
++      "//base",
++      "//base/test:run_all_unittests",
++      "//base/test:test_support",
++      "//media:test_support",
++      "//testing/gtest",
++      "//ui/haiku_native:api",
++    ]
++  }
++}
+diff --git a/media/audio/haiku/DEPS b/media/audio/haiku/DEPS
+new file mode 100644
+index 00000000000..12464c0bef2
+--- /dev/null
++++ b/media/audio/haiku/DEPS
+@@ -0,0 +1,4 @@
++include_rules = [
++  # Plain-C interface to libchromium_haiku_native.so (stage 6.3).
++  "+ui/haiku_native",
++]
+diff --git a/media/audio/haiku/audio_manager_haiku.cc b/media/audio/haiku/audio_manager_haiku.cc
+index 342fc2d97ee..3c2b32b8ba5 100644
+--- a/media/audio/haiku/audio_manager_haiku.cc
++++ b/media/audio/haiku/audio_manager_haiku.cc
+@@ -1,23 +1,174 @@
+ // Copyright 2026 The Chromium Authors
++// Copyright 2021 Gerasim Troeglazov. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-// Haiku has no AudioManager backend yet: a fake one (silent output, no input)
+-// until the Media Kit backend in stage 7 (deferred.md). Same idea as R
+-// Chromium's stub.
++#include "media/audio/haiku/audio_manager_haiku.h"
+ 
++#include <algorithm>
+ #include <memory>
+ 
+-#include "media/audio/audio_manager.h"
+-#include "media/audio/fake_audio_manager.h"
++#include "base/command_line.h"
++#include "base/logging.h"
++#include "media/audio/audio_device_description.h"
++#include "media/audio/fake_audio_input_stream.h"
++#include "media/audio/fake_audio_output_stream.h"
++#include "media/audio/haiku/audio_output_stream_haiku.h"
++#include "media/base/audio_parameters.h"
++#include "media/base/audio_timestamp_helper.h"
++#include "media/base/channel_layout.h"
++#include "media/base/media_switches.h"
++#include "ui/haiku_native/haiku_native.h"
+ 
+ namespace media {
+ 
++namespace {
++
++constexpr int kDefaultSampleRate = 48000;
++constexpr int kDefaultInputBufferSize = 1024;
++// 10 ms at 48 kHz; Chromium's buffer does not have to match the mixer's
++// (AudioOutputStreamHaiku re-blocks), this is only the preferred size.
++constexpr base::TimeDelta kPreferredPeriod = base::Milliseconds(10);
++
++const hn_api* AudioApi(const hn_api* api) {
++  if (!api) {
++    api = haiku_native::GetApi();
++  }
++  return hn_has_audio(api) ? api : nullptr;
++}
++
++}  // namespace
++
++AudioManagerHaiku::AudioManagerHaiku(std::unique_ptr<AudioThread> audio_thread,
++                                     AudioLogFactory* audio_log_factory,
++                                     const hn_api* api)
++    : AudioManagerBase(std::move(audio_thread), audio_log_factory),
++      api_(AudioApi(api)) {
++  if (!api_) {
++    LOG(WARNING) << "Haiku native shim without audio (API v5): fake audio "
++                    "output";
++  }
++}
++
++AudioManagerHaiku::~AudioManagerHaiku() = default;
++
++bool AudioManagerHaiku::QueryMixer(hn_audio_format* format) {
++  if (!api_) {
++    return false;
++  }
++  *format = {};
++  format->struct_size = sizeof(*format);
++  return api_->audio_query(format) == HN_AUDIO_OK && format->sample_rate > 0 &&
++         format->channels > 0;
++}
++
++bool AudioManagerHaiku::HasAudioOutputDevices() {
++  hn_audio_format format;
++  return QueryMixer(&format);
++}
++
++bool AudioManagerHaiku::HasAudioInputDevices() {
++  return false;  // Postponed to stage 7 (deferred.md).
++}
++
++bool AudioManagerHaiku::GetAudioInputDeviceNames(
++    AudioDeviceNames* device_names) {
++  device_names->clear();
++  return true;
++}
++
++bool AudioManagerHaiku::GetAudioOutputDeviceNames(
++    AudioDeviceNames* device_names) {
++  device_names->clear();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableAudioOutput)) {
++    return true;
++  }
++  if (HasAudioOutputDevices()) {
++    *device_names = {AudioDeviceName::CreateDefault()};
++  }
++  return true;
++}
++
++AudioParameters AudioManagerHaiku::GetInputStreamParameters(
++    const std::string& device_id) {
++  return AudioParameters(AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                         ChannelLayoutConfig::Stereo(), kDefaultSampleRate,
++                         kDefaultInputBufferSize);
++}
++
++AudioParameters AudioManagerHaiku::GetPreferredOutputStreamParameters(
++    const std::string& output_device_id,
++    const AudioParameters& input_params) {
++  hn_audio_format mixer;
++  int sample_rate = kDefaultSampleRate;
++  if (QueryMixer(&mixer)) {
++    sample_rate = mixer.sample_rate;
++  }
++  // Stereo only for now (more channels: stage 7); Chromium downmixes.
++  ChannelLayoutConfig layout = ChannelLayoutConfig::Stereo();
++  int frames = AudioTimestampHelper::TimeToFrames(kPreferredPeriod, sample_rate);
++  if (input_params.IsValid() && input_params.channels() == 1) {
++    layout = ChannelLayoutConfig::Mono();
++  }
++  const int min_frames = frames;
++  const int max_frames =
++      AudioTimestampHelper::TimeToFrames(base::Milliseconds(100), sample_rate);
++  if (input_params.IsValid() && input_params.sample_rate() == sample_rate) {
++    frames = std::clamp(input_params.frames_per_buffer(), min_frames,
++                        max_frames);
++  }
++  return AudioParameters(
++      AudioParameters::AUDIO_PCM_LOW_LATENCY, layout, sample_rate, frames,
++      AudioParameters::HardwareCapabilities(min_frames, max_frames));
++}
++
++const std::string_view AudioManagerHaiku::GetName() {
++  return "Haiku";
++}
++
++AudioOutputStream* AudioManagerHaiku::MakeOutputStream(
++    const AudioParameters& params) {
++  if (!api_ || params.channels() > 2) {
++    return FakeAudioOutputStream::MakeFakeStream(this, params);
++  }
++  return new AudioOutputStreamHaiku(this, params, api_);
++}
++
++AudioOutputStream* AudioManagerHaiku::MakeLinearOutputStream(
++    const AudioParameters& params,
++    const LogCallback& log_callback) {
++  DCHECK_EQ(AudioParameters::AUDIO_PCM_LINEAR, params.format());
++  return MakeOutputStream(params);
++}
++
++AudioOutputStream* AudioManagerHaiku::MakeLowLatencyOutputStream(
++    const AudioParameters& params,
++    const std::string& device_id,
++    const LogCallback& log_callback) {
++  DCHECK_EQ(AudioParameters::AUDIO_PCM_LOW_LATENCY, params.format());
++  return MakeOutputStream(params);
++}
++
++AudioInputStream* AudioManagerHaiku::MakeLinearInputStream(
++    const AudioParameters& params,
++    const std::string& device_id,
++    const LogCallback& log_callback) {
++  return FakeAudioInputStream::MakeFakeStream(this, params);
++}
++
++AudioInputStream* AudioManagerHaiku::MakeLowLatencyInputStream(
++    const AudioParameters& params,
++    const std::string& device_id,
++    const LogCallback& log_callback) {
++  return FakeAudioInputStream::MakeFakeStream(this, params);
++}
++
+ std::unique_ptr<AudioManager> CreateAudioManager(
+     std::unique_ptr<AudioThread> audio_thread,
+     AudioLogFactory* audio_log_factory) {
+-  return std::make_unique<FakeAudioManager>(std::move(audio_thread),
+-                                            audio_log_factory);
++  return std::make_unique<AudioManagerHaiku>(std::move(audio_thread),
++                                             audio_log_factory);
+ }
+ 
+ }  // namespace media
+diff --git a/media/audio/haiku/audio_manager_haiku.h b/media/audio/haiku/audio_manager_haiku.h
+new file mode 100644
+index 00000000000..12f2fa1f879
+--- /dev/null
++++ b/media/audio/haiku/audio_manager_haiku.h
+@@ -0,0 +1,77 @@
++// Copyright 2026 The Chromium Authors
++// Copyright 2021 Gerasim Troeglazov. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_AUDIO_HAIKU_AUDIO_MANAGER_HAIKU_H_
++#define MEDIA_AUDIO_HAIKU_AUDIO_MANAGER_HAIKU_H_
++
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "media/audio/audio_manager_base.h"
++#include "media/base/media_export.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace media {
++
++// Media Kit output through libchromium_haiku_native.so (shim API v5,
++// BSoundPlayer), stage 6.3. Structure after Gerasim Troeglazov's QtWebEngine
++// 5.15 port. One "default" device; the format comes from the system mixer.
++// Without the shim or without media_server there are no output devices and
++// streams are fake (silent, correct timing). Input stays fake (stage 7).
++class MEDIA_EXPORT AudioManagerHaiku : public AudioManagerBase {
++ public:
++  // |api| nullptr: haiku_native::GetApi().
++  AudioManagerHaiku(std::unique_ptr<AudioThread> audio_thread,
++                    AudioLogFactory* audio_log_factory,
++                    const hn_api* api = nullptr);
++  AudioManagerHaiku(const AudioManagerHaiku&) = delete;
++  AudioManagerHaiku& operator=(const AudioManagerHaiku&) = delete;
++  ~AudioManagerHaiku() override;
++
++  // AudioManager.
++  bool HasAudioOutputDevices() override;
++  bool HasAudioInputDevices() override;
++  bool GetAudioInputDeviceNames(AudioDeviceNames* device_names) override;
++  bool GetAudioOutputDeviceNames(AudioDeviceNames* device_names) override;
++  AudioParameters GetInputStreamParameters(
++      const std::string& device_id) override;
++  const std::string_view GetName() override;
++
++  // AudioManagerBase.
++  AudioOutputStream* MakeLinearOutputStream(
++      const AudioParameters& params,
++      const LogCallback& log_callback) override;
++  AudioOutputStream* MakeLowLatencyOutputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override;
++  AudioInputStream* MakeLinearInputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override;
++  AudioInputStream* MakeLowLatencyInputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override;
++
++  // The shim's audio table, or nullptr (no shim, v4 shim).
++  const hn_api* audio_api() const { return api_; }
++
++ protected:
++  AudioParameters GetPreferredOutputStreamParameters(
++      const std::string& output_device_id,
++      const AudioParameters& input_params) override;
++
++ private:
++  // Mixer format, or false when media_server is not usable right now.
++  bool QueryMixer(hn_audio_format* format);
++  AudioOutputStream* MakeOutputStream(const AudioParameters& params);
++
++  raw_ptr<const hn_api> api_;
++};
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_HAIKU_AUDIO_MANAGER_HAIKU_H_
+diff --git a/media/audio/haiku/audio_output_stream_haiku.cc b/media/audio/haiku/audio_output_stream_haiku.cc
+new file mode 100644
+index 00000000000..d4def35cce8
+--- /dev/null
++++ b/media/audio/haiku/audio_output_stream_haiku.cc
+@@ -0,0 +1,186 @@
++// Copyright 2026 The Chromium Authors
++// Copyright 2021 Gerasim Troeglazov. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/audio/haiku/audio_output_stream_haiku.h"
++
++#include <algorithm>
++
++#include "base/check_op.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "media/audio/haiku/audio_manager_haiku.h"
++#include "media/base/audio_glitch_info.h"
++#include "media/base/audio_sample_types.h"
++#include "media/base/audio_timestamp_helper.h"
++
++namespace media {
++
++AudioOutputStreamHaiku::AudioOutputStreamHaiku(AudioManagerHaiku* manager,
++                                               const AudioParameters& params,
++                                               const hn_api* api)
++    : manager_(manager),
++      params_(params),
++      api_(api),
++      bus_(AudioBus::Create(params)) {
++  DCHECK(hn_has_audio(api));
++}
++
++AudioOutputStreamHaiku::~AudioOutputStreamHaiku() {
++  DCHECK(!stream_);
++}
++
++bool AudioOutputStreamHaiku::Open() {
++  DCHECK(!stream_);
++  hn_audio_format format = {};
++  format.struct_size = sizeof(format);
++  format.sample_rate = params_.sample_rate();
++  format.channels = params_.channels();
++  format.buffer_frames = params_.frames_per_buffer();
++  int status = HN_AUDIO_FAILED;
++  stream_ = api_->audio_open(&format, "Chromium", &FillThunk, this, &status);
++  if (!stream_) {
++    LOG(WARNING) << "BSoundPlayer not available (status " << status
++                 << (status == HN_AUDIO_NO_SERVER ? ", no media_server" : "")
++                 << ")";
++    return false;
++  }
++  return true;
++}
++
++void AudioOutputStreamHaiku::Start(AudioSourceCallback* callback) {
++  DCHECK(callback);
++  DCHECK(stream_);
++  if (callback_) {
++    return;  // already started
++  }
++  callback_ = callback;
++  bus_frames_ = bus_pos_ = 0;
++  api_->audio_set_volume(stream_, static_cast<float>(volume_));
++  if (api_->audio_start(stream_) != HN_AUDIO_OK) {
++    api_->audio_stop(stream_);
++    callback_->OnError(AudioSourceCallback::ErrorType::kUnknown);
++    callback_ = nullptr;
++    return;
++  }
++  last_fill_count_ = api_->audio_fill_count(stream_);
++  stalled_periods_ = 0;
++  error_reported_ = false;
++  watchdog_.Start(FROM_HERE, kWatchdogPeriod,
++                  base::BindRepeating(&AudioOutputStreamHaiku::CheckProgress,
++                                      base::Unretained(this)));
++}
++
++void AudioOutputStreamHaiku::Stop() {
++  if (!stream_ || !callback_) {
++    return;
++  }
++  watchdog_.Stop();
++  // Gerasim's version cleared the callback first and could race with a
++  // running Fill(). audio_stop returns only when Fill() has left and will not
++  // be called again, so clearing afterwards is safe.
++  api_->audio_stop(stream_);
++  callback_ = nullptr;
++}
++
++void AudioOutputStreamHaiku::Flush() {
++  if (!callback_) {
++    bus_frames_ = bus_pos_ = 0;
++  }
++}
++
++void AudioOutputStreamHaiku::SetVolume(double volume) {
++  DCHECK(0.0 <= volume && volume <= 1.0) << volume;
++  volume_ = volume;
++  if (stream_) {
++    api_->audio_set_volume(stream_, static_cast<float>(volume));
++  }
++}
++
++void AudioOutputStreamHaiku::GetVolume(double* volume) {
++  *volume = volume_;
++}
++
++void AudioOutputStreamHaiku::Close() {
++  Stop();
++  if (stream_) {
++    api_->audio_close(stream_.ExtractAsDangling());
++    stream_ = nullptr;
++  }
++  // Deletes |this|.
++  manager_->ReleaseOutputStream(this);
++}
++
++// static
++int AudioOutputStreamHaiku::FillThunk(void* ctx,
++                                      float* out,
++                                      int frames,
++                                      int64_t delay_us) {
++  return static_cast<AudioOutputStreamHaiku*>(ctx)->Fill(out, frames,
++                                                         delay_us);
++}
++
++int AudioOutputStreamHaiku::Fill(float* out, int frames, int64_t delay_us) {
++  // Media Kit real-time thread.
++  AudioSourceCallback* callback = callback_;
++  if (!callback || frames <= 0) {
++    return 0;
++  }
++  const int channels = params_.channels();
++  const base::TimeDelta latency = base::Microseconds(std::max<int64_t>(0, delay_us));
++  int written = 0;
++  while (written < frames) {
++    if (bus_pos_ >= bus_frames_) {
++      // The first frame of this buffer lands at |written| in |out|.
++      const base::TimeDelta delay =
++          latency + AudioTimestampHelper::FramesToTime(written,
++                                                       params_.sample_rate());
++      const int got = callback->OnMoreData(delay, base::TimeTicks::Now(), {},
++                                           bus_.get());
++      bus_frames_ = std::clamp(got, 0, bus_->frames());
++      bus_pos_ = 0;
++      if (bus_frames_ == 0) {
++        break;  // the shim zero-fills the rest
++      }
++    }
++    const int n = std::min(frames - written, bus_frames_ - bus_pos_);
++    // SAFETY: the shim hands over room for |frames| frames of |channels|
++    // floats; written + n <= frames.
++    bus_->ToInterleavedPartial<Float32SampleTypeTraitsNoClip>(
++        static_cast<size_t>(bus_pos_),
++        UNSAFE_BUFFERS(base::span<float>(
++            out + static_cast<size_t>(written) * channels,
++            static_cast<size_t>(n) * channels)));
++    bus_pos_ += n;
++    written += n;
++  }
++  return written;
++}
++
++void AudioOutputStreamHaiku::CheckProgress() {
++  if (!stream_ || !callback_) {
++    return;
++  }
++  const uint64_t count = api_->audio_fill_count(stream_);
++  if (count != last_fill_count_) {
++    last_fill_count_ = count;
++    stalled_periods_ = 0;
++    // The mixer's latency can change (other clients, run mode); refresh it
++    // every few seconds, here and not on the real-time thread.
++    if (++latency_refresh_ % 4 == 0) {
++      api_->audio_refresh_latency(stream_);
++    }
++    return;
++  }
++  if (++stalled_periods_ >= kStalledPeriods && !error_reported_) {
++    error_reported_ = true;
++    LOG(WARNING) << "Media Kit stopped pulling audio (media_server "
++                    "restarted?): re-creating the stream";
++    callback_->OnError(AudioSourceCallback::ErrorType::kDeviceChange);
++  }
++}
++
++}  // namespace media
+diff --git a/media/audio/haiku/audio_output_stream_haiku.h b/media/audio/haiku/audio_output_stream_haiku.h
+new file mode 100644
+index 00000000000..0356302b766
+--- /dev/null
++++ b/media/audio/haiku/audio_output_stream_haiku.h
+@@ -0,0 +1,84 @@
++// Copyright 2026 The Chromium Authors
++// Copyright 2021 Gerasim Troeglazov. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MEDIA_AUDIO_HAIKU_AUDIO_OUTPUT_STREAM_HAIKU_H_
++#define MEDIA_AUDIO_HAIKU_AUDIO_OUTPUT_STREAM_HAIKU_H_
++
++#include <atomic>
++#include <memory>
++
++#include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "media/audio/audio_io.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_parameters.h"
++#include "media/base/media_export.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace media {
++
++class AudioManagerHaiku;
++
++// One BSoundPlayer (owned by the shim) per stream. Media Kit calls Fill() on
++// its real-time thread with buffers of the mixer's size, which need not match
++// Chromium's frames_per_buffer: Fill() pulls whole Chromium buffers and keeps
++// the remainder for the next call. The delay passed to OnMoreData is the
++// player's latency plus the frames placed in front of the pulled buffer.
++// Open/Start/Stop/Close run on the audio thread.
++class MEDIA_EXPORT AudioOutputStreamHaiku : public AudioOutputStream {
++ public:
++  AudioOutputStreamHaiku(AudioManagerHaiku* manager,
++                         const AudioParameters& params,
++                         const hn_api* api);
++  AudioOutputStreamHaiku(const AudioOutputStreamHaiku&) = delete;
++  AudioOutputStreamHaiku& operator=(const AudioOutputStreamHaiku&) = delete;
++
++  // AudioOutputStream.
++  bool Open() override;
++  void Start(AudioSourceCallback* callback) override;
++  void Stop() override;
++  void Flush() override;
++  void SetVolume(double volume) override;
++  void GetVolume(double* volume) override;
++  void Close() override;
++
++  // How often the audio thread checks that Media Kit still pulls data.
++  static constexpr base::TimeDelta kWatchdogPeriod = base::Milliseconds(500);
++  // No Fill() for this long while started: the mixer connection is gone
++  // (media_server restarted). Reported as a device change so that the audio
++  // service re-creates the stream.
++  static constexpr int kStalledPeriods = 3;
++
++ private:
++  ~AudioOutputStreamHaiku() override;
++
++  static int FillThunk(void* ctx, float* out, int frames, int64_t delay_us);
++  int Fill(float* out, int frames, int64_t delay_us);
++  void CheckProgress();
++
++  raw_ptr<AudioManagerHaiku> manager_;
++  const AudioParameters params_;
++  raw_ptr<const hn_api> api_;
++  raw_ptr<hn_audio_stream> stream_ = nullptr;
++  double volume_ = 1.0;
++
++  // Written on the audio thread only while the shim guarantees that Fill()
++  // is not running (before audio_start, after audio_stop).
++  raw_ptr<AudioSourceCallback> callback_ = nullptr;
++  std::unique_ptr<AudioBus> bus_;  // one Chromium buffer
++  int bus_frames_ = 0;             // valid frames in |bus_|
++  int bus_pos_ = 0;                // frames of |bus_| already handed out
++
++  base::RepeatingTimer watchdog_;
++  uint64_t last_fill_count_ = 0;
++  int stalled_periods_ = 0;
++  int latency_refresh_ = 0;
++  bool error_reported_ = false;
++};
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_HAIKU_AUDIO_OUTPUT_STREAM_HAIKU_H_
+diff --git a/media/audio/haiku/audio_output_stream_haiku_unittest.cc b/media/audio/haiku/audio_output_stream_haiku_unittest.cc
+new file mode 100644
+index 00000000000..fa5e78c674c
+--- /dev/null
++++ b/media/audio/haiku/audio_output_stream_haiku_unittest.cc
+@@ -0,0 +1,273 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <atomic>
++#include <thread>
++#include <vector>
++
++#include "base/test/task_environment.h"
++#include "media/audio/audio_io.h"
++#include "media/audio/fake_audio_log_factory.h"
++#include "media/audio/haiku/audio_manager_haiku.h"
++#include "media/audio/test_audio_thread.h"
++#include "base/memory/raw_ptr.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_glitch_info.h"
++#include "media/base/audio_parameters.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace media {
++namespace {
++
++constexpr int kRate = 48000;
++
++// Fake shim: behaves like native-shim/haiku_native.cpp (running flag checked
++// under a lock that audio_stop also takes), Fill() driven by the test.
++struct FakeShim {
++  static FakeShim* self;
++  int query_status = HN_AUDIO_OK;
++  int open_status = HN_AUDIO_OK;
++  hn_audio_fill_fn fill = nullptr;
++  raw_ptr<void> ctx = nullptr;
++  std::mutex lock;
++  bool running = false;
++  float volume = -1;
++  int64_t latency_us = 25000;
++  std::atomic<uint64_t> fills{0};
++  int opened = 0, closed = 0;
++  hn_api api = {};
++
++  FakeShim() {
++    self = this;
++    api.struct_size = sizeof(api);
++    api.version = 5;
++    api.audio_query = [](hn_audio_format* f) {
++      f->sample_rate = kRate;
++      f->channels = 2;
++      f->buffer_frames = 1024;
++      return self->query_status;
++    };
++    api.audio_open = [](const hn_audio_format*, const char*,
++                        hn_audio_fill_fn fill, void* ctx,
++                        int* status) -> hn_audio_stream* {
++      *status = self->open_status;
++      if (self->open_status != HN_AUDIO_OK) return nullptr;
++      self->fill = fill;
++      self->ctx = ctx;
++      self->opened++;
++      static char dummy;
++      return reinterpret_cast<hn_audio_stream*>(&dummy);
++    };
++    api.audio_start = [](hn_audio_stream*) {
++      std::lock_guard<std::mutex> l(self->lock);
++      self->running = true;
++      return int{HN_AUDIO_OK};
++    };
++    api.audio_stop = [](hn_audio_stream*) {
++      std::lock_guard<std::mutex> l(self->lock);
++      self->running = false;
++    };
++    api.audio_set_volume = [](hn_audio_stream*, float v) { self->volume = v; };
++    api.audio_close = [](hn_audio_stream*) { self->closed++; };
++    api.audio_refresh_latency = [](hn_audio_stream*) { return self->latency_us; };
++    api.audio_fill_count = [](hn_audio_stream*) -> uint64_t {
++      return self->fills.load();
++    };
++  }
++  // One Media Kit callback of |frames| frames.
++  int Pull(float* out, int frames) {
++    std::lock_guard<std::mutex> l(lock);
++    fills++;
++    if (!running) return 0;
++    return fill(ctx.get(), out, frames, latency_us);
++  }
++};
++FakeShim* FakeShim::self = nullptr;
++
++// Source: frame n has the value n (L) and -n (R); records the delays.
++class RampSource : public AudioOutputStream::AudioSourceCallback {
++ public:
++  int OnMoreData(base::TimeDelta delay,
++                 base::TimeTicks,
++                 const AudioGlitchInfo&,
++                 AudioBus* dest) override {
++    delays.push_back(delay);
++    calls++;
++    int frames = short_reads ? dest->frames() / 2 : dest->frames();
++    for (int i = 0; i < frames; i++) {
++      dest->channel(0)[i] = static_cast<float>(next);
++      dest->channel(1)[i] = -static_cast<float>(next);
++      next++;
++    }
++    return frames;
++  }
++  void OnError(ErrorType type) override { errors.push_back(type); }
++  int next = 1;
++  bool short_reads = false;
++  std::atomic<int> calls{0};
++  std::vector<base::TimeDelta> delays;
++  std::vector<ErrorType> errors;
++};
++
++class AudioOutputStreamHaikuTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    manager_ = std::make_unique<AudioManagerHaiku>(
++        std::make_unique<TestAudioThread>(), &log_factory_, &shim_.api);
++  }
++  void TearDown() override { manager_->Shutdown(); }
++  AudioOutputStream* Make(int frames) {
++    AudioParameters p(AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                      ChannelLayoutConfig::Stereo(), kRate, frames);
++    return manager_->MakeAudioOutputStream(p, std::string(),
++                                           AudioManager::LogCallback());
++  }
++
++  base::test::TaskEnvironment env_{
++      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
++  FakeShim shim_;
++  FakeAudioLogFactory log_factory_;
++  std::unique_ptr<AudioManagerHaiku> manager_;
++};
++
++TEST_F(AudioOutputStreamHaikuTest, DevicesFollowMediaServer) {
++  EXPECT_TRUE(manager_->HasAudioOutputDevices());
++  shim_.query_status = HN_AUDIO_NO_SERVER;
++  EXPECT_FALSE(manager_->HasAudioOutputDevices());
++  EXPECT_FALSE(manager_->HasAudioInputDevices());
++}
++
++TEST_F(AudioOutputStreamHaikuTest, OpenFailsWithoutMediaServer) {
++  shim_.open_status = HN_AUDIO_NO_SERVER;
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s);
++  EXPECT_FALSE(s->Open());
++  s->Close();
++  EXPECT_EQ(0, shim_.closed);
++}
++
++// Mixer buffers of any size: output is the continuous source signal and each
++// pull's delay is latency + frames placed before it (Gerasim's bugs 1 and 4).
++TEST_F(AudioOutputStreamHaikuTest, ReblocksAnyMixerSizeWithDelay) {
++  for (int mixer_frames : {441, 480, 512, 1000, 2048}) {
++    AudioOutputStream* s = Make(480);
++    ASSERT_TRUE(s->Open());
++    RampSource src;
++    s->Start(&src);
++    std::vector<float> out(mixer_frames * 2);
++    int expect = 1;
++    for (int k = 0; k < 20; k++) {
++      ASSERT_EQ(mixer_frames, shim_.Pull(out.data(), mixer_frames));
++      for (int i = 0; i < mixer_frames; i++, expect++) {
++        ASSERT_EQ(static_cast<float>(expect), out[2 * i]) << mixer_frames;
++        ASSERT_EQ(-static_cast<float>(expect), out[2 * i + 1]);
++      }
++    }
++    // Pull j starts at source frame 480*j+1; it is placed after
++    // (480*j) - (frames already played out) frames of this mixer buffer.
++    ASSERT_GE(src.delays.size(), 2u);
++    for (size_t j = 0; j < src.delays.size(); j++) {
++      const int64_t start = 480 * static_cast<int64_t>(j);
++      const int64_t written = start % mixer_frames == 0 && j > 0
++                                  ? 0
++                                  : start % mixer_frames;
++      EXPECT_EQ(base::Microseconds(25000) + base::Microseconds(written * 1000000 / kRate),
++                src.delays[j])
++          << "mixer " << mixer_frames << " pull " << j;
++    }
++    s->Stop();
++    s->Close();
++  }
++}
++
++TEST_F(AudioOutputStreamHaikuTest, ShortReadsZeroFill) {
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s->Open());
++  RampSource src;
++  src.short_reads = true;
++  s->Start(&src);
++  std::vector<float> out(1024 * 2, 7.0f);
++  // 240 frames come back, then a new pull for the rest, and so on.
++  EXPECT_EQ(1024, shim_.Pull(out.data(), 1024));
++  EXPECT_EQ(1.0f, out[0]);
++  EXPECT_EQ(1024.0f, out[2 * 1023]);
++  s->Stop();
++  s->Close();
++}
++
++TEST_F(AudioOutputStreamHaikuTest, NoFillAfterStop) {
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s->Open());
++  RampSource src;
++  std::atomic<bool> done{false};
++  std::thread rt([&] {
++    std::vector<float> out(512 * 2);
++    while (!done) shim_.Pull(out.data(), 512);
++  });
++  for (int i = 0; i < 200; i++) {
++    s->Start(&src);
++    s->Stop();
++    const int calls = src.calls;
++    EXPECT_EQ(calls, src.calls.load());  // nothing runs after Stop()
++  }
++  done = true;
++  rt.join();
++  s->Close();
++  EXPECT_EQ(1, shim_.closed);
++}
++
++TEST_F(AudioOutputStreamHaikuTest, VolumeGoesToShim) {
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s->Open());
++  s->SetVolume(0.25);
++  EXPECT_FLOAT_EQ(0.25f, shim_.volume);
++  double v = 0;
++  s->GetVolume(&v);
++  EXPECT_DOUBLE_EQ(0.25, v);
++  s->Close();
++}
++
++// media_server restart: Media Kit stops calling; reported once as a device
++// change so that the audio service re-creates the stream.
++TEST_F(AudioOutputStreamHaikuTest, StallIsReportedAsDeviceChange) {
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s->Open());
++  RampSource src;
++  s->Start(&src);
++  std::vector<float> out(512 * 2);
++  for (int i = 0; i < 4; i++) {
++    shim_.Pull(out.data(), 512);
++    env_.FastForwardBy(base::Milliseconds(500));
++  }
++  EXPECT_TRUE(src.errors.empty());
++  env_.FastForwardBy(base::Seconds(3));
++  ASSERT_EQ(1u, src.errors.size());
++  EXPECT_EQ(AudioOutputStream::AudioSourceCallback::ErrorType::kDeviceChange,
++            src.errors[0]);
++  s->Stop();
++  s->Close();
++}
++
++TEST(AudioManagerHaikuNoShimTest, FakeWithoutShim) {
++  base::test::TaskEnvironment env;
++  FakeAudioLogFactory log_factory;
++  hn_api old = {};
++  old.struct_size = sizeof(old);
++  old.version = 4;  // a pre-audio shim
++  AudioManagerHaiku manager(std::make_unique<TestAudioThread>(), &log_factory,
++                            &old);
++  EXPECT_FALSE(manager.audio_api());
++  EXPECT_FALSE(manager.HasAudioOutputDevices());
++  AudioParameters p(AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                    ChannelLayoutConfig::Stereo(), kRate, 480);
++  AudioOutputStream* s = manager.MakeAudioOutputStream(
++      p, std::string(), AudioManager::LogCallback());
++  ASSERT_TRUE(s);
++  EXPECT_TRUE(s->Open());  // FakeAudioOutputStream
++  s->Close();
++  manager.Shutdown();
++}
++
++}  // namespace
++}  // namespace media
+diff --git a/tools/haiku_stage6/BUILD.gn b/tools/haiku_stage6/BUILD.gn
+index 3dba40ec4b7..195ffa12c93 100644
+--- a/tools/haiku_stage6/BUILD.gn
++++ b/tools/haiku_stage6/BUILD.gn
+@@ -14,6 +14,7 @@ group("haiku_stage6_tests") {
+   deps = [
+     "//chrome/browser/notifications:haiku_notification_data_unittests",
+     "//components/os_crypt/async/browser:haiku_keystore_key_provider_unittests",
++    "//media/audio:haiku_audio_unittests",
+     "//ui/haiku_native:haiku_native_unittests",
+   ]
+ }
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 037b546bab3..2b762c4eddb 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -28,11 +28,12 @@ extern "C" {
+ #endif
+ 
+ /* Version 1: file panels (stage 6.2a). Version 2: keystore (6.2c). Version 3:
+- * notifications (6.2b). Members
++ * notifications (6.2b). Version 4: notification clicks (6.2b). Version 5:
++ * audio output (6.3). Members
+  * are only appended; a caller asks for the oldest version it can use
+  * (HN_API_MIN_VERSION) and checks |version| and |struct_size| before touching
+  * newer members, so an older library keeps the older services working. */
+-#define HN_API_VERSION 4
++#define HN_API_VERSION 5
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -111,6 +112,30 @@ typedef struct hn_notification {
+   int64_t timeout_us;  /* > 0: own timeout; otherwise the server's default */
+ } hn_notification;
+ 
++enum hn_audio_status {
++  HN_AUDIO_OK = 0,
++  HN_AUDIO_NO_SERVER = 1, /* media_server/media_addon_server not running, or
++                             no system audio mixer */
++  HN_AUDIO_FAILED = 2,    /* BSoundPlayer::InitCheck() failed */
++};
++
++typedef struct hn_audio_format {
++  uint32_t struct_size;
++  int sample_rate;   /* frames per second */
++  int channels;      /* interleaved float32 channels */
++  int buffer_frames; /* mixer buffer size in frames (query) or hint (open) */
++} hn_audio_format;
++
++typedef struct hn_audio_stream hn_audio_stream;
++
++/* Called on the Media Kit real-time thread with room for |frames| frames of
++ * |channels| interleaved float32 samples. |delay_us|: time from now until the
++ * first frame of |out| is heard (the player's latency, see
++ * audio_refresh_latency). Returns the number of frames written; the shim
++ * zeroes the rest. */
++typedef int (*hn_audio_fill_fn)(void* ctx, float* out, int frames,
++                                int64_t delay_us);
++
+ typedef struct hn_file_result {
+   uint64_t id;                   /* the id file_panel_show returned */
+   int status;                    /* hn_status */
+@@ -183,6 +208,39 @@ typedef struct hn_api {
+    * installed nothing is called and a click only closes the notification.
+    * |fn| NULL unregisters. Safe on any thread. */
+   void (*notify_set_click_handler)(hn_notify_click_fn fn, void* ctx);
++
++  /* ---- version 5 (stage 6.3, Media Kit audio output) ---- */
++  /* Mixer output format, or HN_AUDIO_NO_SERVER when media_server is not
++   * running (BMediaRoster::IsRunning) or has no audio mixer. Cheap enough for
++   * the audio thread (two roster requests); never call it from the RT
++   * callback. */
++  int (*audio_query)(hn_audio_format* out);
++  /* Creates a BSoundPlayer connected to the system mixer, float32
++   * interleaved, |format| (buffer_frames is a hint; the mixer may choose
++   * another size, |fill| gets whatever it chose). Returns NULL and sets
++   * |*status| on failure (InitCheck != B_OK, no media_server). |fill| runs
++   * on the Media Kit's real-time thread and must not block for long. */
++  hn_audio_stream* (*audio_open)(const hn_audio_format* format,
++                                 const char* name,
++                                 hn_audio_fill_fn fill,
++                                 void* ctx,
++                                 int* status);
++  int (*audio_start)(hn_audio_stream* stream);
++  /* When this returns, |fill| is not running and is not called again until
++   * the next audio_start (the player keeps sending silence). Non-blocking
++   * apart from waiting for one in-flight |fill|. */
++  void (*audio_stop)(hn_audio_stream* stream);
++  /* Software gain 0..1 applied by the shim after |fill|. */
++  void (*audio_set_volume)(hn_audio_stream* stream, float volume);
++  /* Stops and deletes the player. |stream| is invalid afterwards. */
++  void (*audio_close)(hn_audio_stream* stream);
++  /* Re-reads BSoundPlayer::Latency() (a roster request; audio thread, not
++   * the RT callback) and returns it in microseconds; the value is also what
++   * |fill| gets as |delay_us| from then on. */
++  int64_t (*audio_refresh_latency)(hn_audio_stream* stream);
++  /* Number of |fill| calls so far: lets the caller notice a dead mixer
++   * connection (media_server restart) without any callback from Media Kit. */
++  uint64_t (*audio_fill_count)(hn_audio_stream* stream);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -210,6 +268,17 @@ static inline int hn_has_notify_click(const hn_api* api) {
+          api->notify_set_click_handler != NULL;
+ }
+ 
++/* 1 if |api| has the version-5 audio members, 0 for an older library. */
++static inline int hn_has_audio(const hn_api* api) {
++  return api != NULL && api->version >= 5 &&
++         api->struct_size >= offsetof(hn_api, audio_fill_count) +
++                                 sizeof(api->audio_fill_count) &&
++         api->audio_query != NULL && api->audio_open != NULL &&
++         api->audio_start != NULL && api->audio_stop != NULL &&
++         api->audio_set_volume != NULL && api->audio_close != NULL &&
++         api->audio_refresh_latency != NULL && api->audio_fill_count != NULL;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+-- 
+2.53.0
+

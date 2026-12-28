@@ -1,0 +1,110 @@
+From 6e964d0b5713ee89b41b952686d62a37ddb49fa2 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 23:27:44 +0700
+Subject: [PATCH 030/129] Haiku mojo: ignore MSG_CTRUNC without control data in
+ SocketRecvmsg; DNS config paths; test build timestamp
+
+(cherry picked from commit c27d21b3812f653bf87204dbe69ea49a131420d8)
+---
+ .../public/cpp/platform/socket_utils_posix.cc | 11 ++++++-
+ net/dns/dns_config_service_posix.cc           | 11 +++++++
+ tools/haiku_stage3/build_timestamp_now.py     | 32 +++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+ create mode 100644 tools/haiku_stage3/build_timestamp_now.py
+
+diff --git a/mojo/public/cpp/platform/socket_utils_posix.cc b/mojo/public/cpp/platform/socket_utils_posix.cc
+index 607681ffb9e..e84e120d87b 100644
+--- a/mojo/public/cpp/platform/socket_utils_posix.cc
++++ b/mojo/public/cpp/platform/socket_utils_posix.cc
+@@ -118,7 +118,16 @@ ssize_t SocketRecvmsg(base::PlatformFile socket,
+   }
+ 
+   // Undocumented behavior: the MSG_CTRUNC flag can occur under FD exhaustion.
+-  const bool missing_fds = msg.msg_flags & MSG_CTRUNC;
++  bool missing_fds = msg.msg_flags & MSG_CTRUNC;
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku's net stack sets MSG_CTRUNC on every message that carries no
++  // ancillary data at all (net_socket.cpp, process_ancillary_data with a NULL
++  // container), leaving msg_controllen at 0. Real truncation leaves some control
++  // data. Same workaround as base/posix/unix_domain_socket.cc.
++  if (missing_fds && msg.msg_controllen == 0) {
++    missing_fds = false;
++  }
++#endif
+   if (msg.msg_controllen != 0) {
+     descriptors->clear();
+     for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+diff --git a/net/dns/dns_config_service_posix.cc b/net/dns/dns_config_service_posix.cc
+index a62aab2e51a..97898e0617f 100644
+--- a/net/dns/dns_config_service_posix.cc
++++ b/net/dns/dns_config_service_posix.cc
+@@ -42,8 +42,15 @@ namespace internal {
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_HAIKU)
++// /etc is a link to the settings "etc" directory, which has neither file; the
++// network preflet and libnetwork's res_ninit() use settings/network instead.
++const base::FilePath::CharType kFilePathHosts[] =
++    FILE_PATH_LITERAL("/boot/system/settings/network/hosts");
++#else
+ const base::FilePath::CharType kFilePathHosts[] =
+     FILE_PATH_LITERAL("/etc/hosts");
++#endif
+ 
+ #if BUILDFLAG(IS_IOS)
+ // There is no public API to watch the DNS configuration on iOS.
+@@ -63,8 +70,12 @@ class DnsConfigWatcher {
+ #else  // !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_MAC)
+ 
+ #ifndef _PATH_RESCONF  // Normally defined in <resolv.h>
++#if BUILDFLAG(IS_HAIKU)
++#define _PATH_RESCONF "/boot/system/settings/network/resolv.conf"
++#else
+ #define _PATH_RESCONF "/etc/resolv.conf"
+ #endif
++#endif
+ 
+ const base::FilePath::CharType kFilePathConfig[] =
+     FILE_PATH_LITERAL(_PATH_RESCONF);
+diff --git a/tools/haiku_stage3/build_timestamp_now.py b/tools/haiku_stage3/build_timestamp_now.py
+new file mode 100644
+index 00000000000..bc69c43e3f0
+--- /dev/null
++++ b/tools/haiku_stage3/build_timestamp_now.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++"""Build timestamp for the Haiku port's test builds (gn arg compute_build_timestamp).
++
++Chromium's default derives the build date from the last upstream commit (the first Sunday
++of that month, 05:00 UTC). This checkout is pinned to an old commit, so //net's
++VerifyBuildIsTimely() (build must be < 70 days old) fails the whole of net_unittests.
++This prints the same kind of date, but relative to now: the most recent first Sunday of a
++month at 05:00 UTC that is in the past.
++"""
++
++import calendar
++import datetime
++
++
++def first_sunday(year, month):
++    for day in range(1, 8):
++        if calendar.weekday(year, month, day) == 6:
++            return day
++
++
++now = datetime.datetime.now(datetime.timezone.utc)
++year, month = now.year, now.month
++while True:
++    ts = datetime.datetime(year, month, first_sunday(year, month), 5,
++                           tzinfo=datetime.timezone.utc)
++    if ts <= now:
++        break
++    year, month = (year - 1, 12) if month == 1 else (year, month - 1)
++print(int(ts.timestamp()))
+-- 
+2.53.0
+

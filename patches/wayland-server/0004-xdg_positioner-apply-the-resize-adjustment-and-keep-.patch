@@ -1,0 +1,52 @@
+From 2d852bbac316c4516217218d13f8eb08aef511b1 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 13:28:47 +0700
+Subject: [PATCH] xdg_positioner: apply the resize adjustment and keep popups
+ on screen
+
+UnconstrainByResize() computed the shrunk rectangle but never stored it, so
+constraint_adjustment resize_x/resize_y had no effect. A popup taller than
+the screen (Chromium's app menu, about 900 px on an 800 px screen) stayed
+partly off screen and its last entries could not be reached. Store the
+result, and when the requested adjustments still leave the popup
+constrained, move it into the work area and shrink the rest; the client
+learns the size from xdg_popup.configure (Chromium then scrolls the menu).
+
+Based on: nothing (own fix of x512's code).
+---
+ HaikuXdgPositioner.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/HaikuXdgPositioner.cpp b/HaikuXdgPositioner.cpp
+index 9e3d6e9..39256a7 100644
+--- a/HaikuXdgPositioner.cpp
++++ b/HaikuXdgPositioner.cpp
+@@ -243,6 +243,7 @@ static bool UnconstrainByResize(const HaikuXdgPositioner::State &state, BRect &p
+ 	if (!resizedPos.IsValid())
+ 		return false;
+ 
++	pos = resizedPos;
+ 	GetConstrainedOffsets(offsets, pos, workArea);
+ 	return IsUnconstrained(offsets);
+ }
+@@ -255,6 +256,17 @@ static void UnconstrainPosition(const HaikuXdgPositioner::State &state, BRect &p
+ 	if (UnconstrainByFlip  (state, pos, offsets, workArea)) return;
+ 	if (UnconstrainBySlide (state, pos, offsets, workArea)) return;
+ 	if (UnconstrainByResize(state, pos, offsets, workArea)) return;
++
++	// Still constrained (the requested adjustments were not enough, e.g. a menu taller than the screen with
++	// flip/slide only): keep the popup on screen anyway, so that no part of it is unreachable. Move it into the
++	// work area and shrink what still does not fit; xdg_popup.configure tells the client the final size.
++	GetConstrainedOffsets(offsets, pos, workArea);
++	if (offsets.right > 0) pos.OffsetBy(-offsets.right, 0);
++	if (offsets.bottom > 0) pos.OffsetBy(0, -offsets.bottom);
++	if (pos.left < workArea.left) pos.OffsetBy(workArea.left - pos.left, 0);
++	if (pos.top < workArea.top) pos.OffsetBy(0, workArea.top - pos.top);
++	if (pos.right > workArea.right) pos.right = workArea.right;
++	if (pos.bottom > workArea.bottom) pos.bottom = workArea.bottom;
+ }
+ 
+ 
+-- 
+2.47.3
+

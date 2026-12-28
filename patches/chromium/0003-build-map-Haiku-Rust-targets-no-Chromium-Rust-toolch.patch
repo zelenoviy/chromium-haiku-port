@@ -1,0 +1,46 @@
+From 391a3484aa58b6dce399b61f0e687161a9509a6f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:45:46 +0700
+Subject: [PATCH 003/129] build: map Haiku Rust targets, no Chromium Rust
+ toolchain for Haiku
+
+Chromium's prebuilt Rust toolchain has no standard library for Haiku, so toolchain_has_rust is false there unless a custom toolchain is used. rust_abi_target is mapped (x86_64/aarch64-unknown-haiku) for that case.
+
+(cherry picked from commit 02856f4f9ea0047810be0e81541abe623d40a2f5)
+---
+ build/config/rust.gni | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/build/config/rust.gni b/build/config/rust.gni
+index d339de7830b..a4b2897a79a 100644
+--- a/build/config/rust.gni
++++ b/build/config/rust.gni
+@@ -147,7 +147,9 @@ use_chromium_rust_toolchain = rust_sysroot_absolute == ""
+ rustc_nightly_capability = use_chromium_rust_toolchain || build_with_chromium
+ 
+ # Platform support for the Rust toolchain.
+-chromium_toolchain_supports_platform = !is_wasm
++# Chromium's Rust toolchain has no standard library for Haiku; a custom
++# toolchain (use_chromium_rust_toolchain=false) is needed there.
++chromium_toolchain_supports_platform = !is_wasm && !is_haiku
+ custom_toolchain_supports_platform = true
+ 
+ # Not all target triples (GN toolchains) are supported by the Rust compiler.
+@@ -293,6 +295,14 @@ if (is_linux || is_chromeos) {
+   } else {
+     assert(false, "Unknown Android ABI: " + android_abi_target)
+   }
++} else if (is_haiku) {
++  if (current_cpu == "arm64") {
++    rust_abi_target = "aarch64-unknown-haiku"
++  } else if (current_cpu == "x64") {
++    rust_abi_target = "x86_64-unknown-haiku"
++  } else {
++    assert(false, "Architecture not supported")
++  }
+ } else if (is_fuchsia) {
+   if (current_cpu == "arm64") {
+     rust_abi_target = "aarch64-unknown-fuchsia"
+-- 
+2.53.0
+

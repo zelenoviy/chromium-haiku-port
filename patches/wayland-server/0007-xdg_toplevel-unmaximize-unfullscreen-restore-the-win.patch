@@ -1,0 +1,109 @@
+From 5e2bfdadd6b5eaa94ed803c1f989494e1a9b8ca4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 15:20:54 +0700
+Subject: [PATCH] xdg_toplevel: unmaximize/unfullscreen restore the window
+ geometry, not the buffer size, for clients that draw their own frame
+
+---
+ HaikuXdgToplevel.cpp | 36 +++++++++++++++++++++++++++++-------
+ HaikuXdgToplevel.h   |  4 ++++
+ 2 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index 20c8193..f8c0b2f 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -224,6 +224,20 @@ void HaikuXdgToplevel::HandleSetMinSize(int32_t width, int32_t height)
+ 	fMinHeight = height;
+ }
+ 
++HaikuXdgToplevel::SavedInsets HaikuXdgToplevel::CurrentInsets()
++{
++	SavedInsets in;
++	HaikuXdgSurface::GeometryInfo g = XdgSurface()->Geometry();
++	if (g.valid && !XdgSurface()->HasServerDecoration()) {
++		BRect frame = fWindow->Frame();
++		in.x = g.x;
++		in.y = g.y;
++		in.w = std::max<int32_t>(0, (int32_t)frame.Width() + 1 - g.width);
++		in.h = std::max<int32_t>(0, (int32_t)frame.Height() + 1 - g.height);
++	}
++	return in;
++}
++
+ void HaikuXdgToplevel::HandleSetMaximized()
+ {
+ 	if (fState.maximized) return;
+@@ -236,8 +250,12 @@ void HaikuXdgToplevel::HandleSetMaximized()
+ 	}
+ 	fSizeChanged = true;
+ 	fSavedMaxPos = fWindow->Frame();
++	fSavedMaxInsets = CurrentInsets();
+ 	// BWindow::Zoom() picks the screen area minus the Deskbar (and honours the size limits).
+ 	fWindow->Zoom();
++	// The commit that follows moves the window by the change of the geometry offset (4,0 -> 0,0 with an own frame):
++	// start from where that lands the geometry origin on the zoomed position.
++	fWindow->MoveBy(-fSavedMaxInsets.x, -fSavedMaxInsets.y);
+ 	BRect frame = fWindow->Frame();
+ 	fWidth = (int32_t)frame.Width() + 1;
+ 	fHeight = (int32_t)frame.Height() + 1;
+@@ -255,10 +273,13 @@ void HaikuXdgToplevel::HandleUnsetMaximized()
+ 		return;
+ 	}
+ 	fSizeChanged = true;
+-	fWindow->MoveTo(fSavedMaxPos.LeftTop());
++	// xdg configure sizes are window geometry sizes: leave out the invisible border of an own-frame client (it adds it
++	// back itself), and put the geometry origin, not the buffer origin, where it was (the commit that follows moves the
++	// window by the new geometry offset). Without this the window grew by the border on every restore.
++	fWindow->MoveTo(fSavedMaxPos.LeftTop() + BPoint(fSavedMaxInsets.x, fSavedMaxInsets.y));
+ 	fWindow->ResizeTo(fSavedMaxPos.Width(), fSavedMaxPos.Height());
+-	fWidth = (int32_t)fSavedMaxPos.Width() + 1;
+-	fHeight = (int32_t)fSavedMaxPos.Height() + 1;
++	fWidth = (int32_t)fSavedMaxPos.Width() + 1 - fSavedMaxInsets.w;
++	fHeight = (int32_t)fSavedMaxPos.Height() + 1 - fSavedMaxInsets.h;
+ 	DoSendConfigure();
+ 	XdgSurface()->SendConfigure(XdgSurface()->NextSerial());
+ }
+@@ -269,8 +290,9 @@ void HaikuXdgToplevel::HandleSetFullscreen(struct wl_resource *output)
+ 	fState.fullscreen = true;
+ 	fSizeChanged = true;
+ 	fSavedPos = fWindow->Frame();
++	fSavedInsets = CurrentInsets();
+ 	BRect screenFrame = BScreen(fWindow).Frame();
+-	fWindow->MoveTo(screenFrame.LeftTop());
++	fWindow->MoveTo(screenFrame.LeftTop() - BPoint(fSavedInsets.x, fSavedInsets.y));
+ 	fWindow->ResizeTo(screenFrame.Width(), screenFrame.Height());
+ 	fWidth = (int32_t)screenFrame.Width() + 1;
+ 	fHeight = (int32_t)screenFrame.Height() + 1;
+@@ -283,10 +305,10 @@ void HaikuXdgToplevel::HandleUnsetFullscreen()
+ 	if (!fState.fullscreen) return;
+ 	fState.fullscreen = false;
+ 	fSizeChanged = true;
+-	fWindow->MoveTo(fSavedPos.LeftTop());
++	fWindow->MoveTo(fSavedPos.LeftTop() + BPoint(fSavedInsets.x, fSavedInsets.y));
+ 	fWindow->ResizeTo(fSavedPos.Width(), fSavedPos.Height());
+-	fWidth = (int32_t)fSavedPos.Width() + 1;
+-	fHeight = (int32_t)fSavedPos.Height() + 1;
++	fWidth = (int32_t)fSavedPos.Width() + 1 - fSavedInsets.w;
++	fHeight = (int32_t)fSavedPos.Height() + 1 - fSavedInsets.h;
+ 	DoSendConfigure();
+ 	XdgSurface()->SendConfigure(XdgSurface()->NextSerial());
+ }
+diff --git a/HaikuXdgToplevel.h b/HaikuXdgToplevel.h
+index cd8c58f..32d7895 100644
+--- a/HaikuXdgToplevel.h
++++ b/HaikuXdgToplevel.h
+@@ -24,6 +24,10 @@ private:
+ 	int32_t fHeight = 0;
+ 	BRect fSavedPos;
+ 	BRect fSavedMaxPos;
++	// Own-frame clients (no server decoration): the invisible border around the xdg window geometry at the time the frame was
++	// saved (offset of the geometry in the buffer, buffer size minus geometry size).
++	struct SavedInsets {int32_t x = 0, y = 0, w = 0, h = 0;} fSavedMaxInsets, fSavedInsets;
++	SavedInsets CurrentInsets();
+ 	union {
+ 		struct {
+ 			uint32_t maximized: 1;
+-- 
+2.53.0
+

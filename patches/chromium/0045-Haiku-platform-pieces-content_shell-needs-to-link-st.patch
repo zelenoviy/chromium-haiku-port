@@ -1,0 +1,894 @@
+From 26cac8c9ca0e86b0d2f34f1b41f171424d06a70c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:36 +0700
+Subject: [PATCH 045/129] Haiku: platform pieces content_shell needs to link
+ (step 4.2)
+
+New Haiku files: child process launcher without zygote (written from Chromium's own Linux, Mac and Fuchsia helpers), renderer platform delegate (sandbox is stage 9), OSMetrics on
+team areas (private = writable non-shared areas), fake AudioManager, TTS,
+time zone monitor and GPU basic info stubs, animation defaults, sys_info
+CPU model and available memory. Linux/Ozone files reused for Haiku:
+image transport surface, layout theme, resource bundle, drag data, menu
+config, desktop window tree host platform, external begin frame adapter;
+Fuchsia idle and shell dialog stubs. dav1d without pthread affinity;
+system tracing connects to nothing (no perfetto IPC on Haiku).
+Postponed pieces are listed in the port's deferred.md.
+
+(cherry picked from commit d4dbd02bc9617203ca31f662f113f85ac3d4be97)
+
+Informed by R Chromium (rainygirl): stubs for time_zone_monitor, animation
+  and TTS (same shape, rewritten); the idea of launching children without a
+  zygote. The child process launcher itself is written from Chromium's own
+  Linux, Mac and Fuchsia helpers.
+Informed by the Firefox Haiku port (Gerasim Troeglazov), ProcInfo_haiku.cpp:
+  resident memory as the sum of ram_size over areas.
+Informed by qtwebengine-haiku (Jonata Bolzan Loss): os_metrics reviewed (not
+  taken, it counts every area as private).
+---
+ base/system/sys_info_haiku.cc                 |  19 +++
+ content/browser/BUILD.gn                      |   9 +-
+ .../child_process_launcher_helper_haiku.cc    | 137 ++++++++++++++++++
+ .../responsiveness/native_event_observer.cc   |   3 +-
+ content/browser/speech/tts_haiku.cc           |  50 +++++++
+ content/renderer/BUILD.gn                     |   4 +
+ .../renderer_main_platform_delegate_haiku.cc  |  27 ++++
+ gpu/config/BUILD.gn                           |   3 +
+ gpu/config/gpu_info_collector_haiku.cc        |  27 ++++
+ gpu/ipc/service/BUILD.gn                      |   2 +-
+ media/audio/BUILD.gn                          |   5 +
+ media/audio/haiku/audio_manager_haiku.cc      |  23 +++
+ media/media_options.gni                       |   3 +-
+ services/device/time_zone_monitor/BUILD.gn    |   4 +
+ .../time_zone_monitor_haiku.cc                |  34 +++++
+ .../cpp/memory_instrumentation/BUILD.gn       |   4 +
+ .../os_metrics_haiku.cc                       | 119 +++++++++++++++
+ .../public/cpp/system_tracing_service.cc      |   6 +
+ .../blink/renderer/core/layout/build.gni      |   2 +-
+ third_party/dav1d/BUILD.gn                    |   3 +-
+ ui/base/BUILD.gn                              |   4 +-
+ ui/base/idle/BUILD.gn                         |   2 +-
+ ui/compositor/BUILD.gn                        |   4 +-
+ ui/gfx/animation/BUILD.gn                     |   4 +
+ ui/gfx/animation/animation_haiku.cc           |  27 ++++
+ ui/shell_dialogs/BUILD.gn                     |   2 +-
+ ui/views/BUILD.gn                             |   7 +-
+ 27 files changed, 521 insertions(+), 13 deletions(-)
+ create mode 100644 content/browser/child_process_launcher_helper_haiku.cc
+ create mode 100644 content/browser/speech/tts_haiku.cc
+ create mode 100644 content/renderer/renderer_main_platform_delegate_haiku.cc
+ create mode 100644 gpu/config/gpu_info_collector_haiku.cc
+ create mode 100644 media/audio/haiku/audio_manager_haiku.cc
+ create mode 100644 services/device/time_zone_monitor/time_zone_monitor_haiku.cc
+ create mode 100644 services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics_haiku.cc
+ create mode 100644 ui/gfx/animation/animation_haiku.cc
+
+diff --git a/base/system/sys_info_haiku.cc b/base/system/sys_info_haiku.cc
+index def65763d34..0671cfb8820 100644
+--- a/base/system/sys_info_haiku.cc
++++ b/base/system/sys_info_haiku.cc
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "base/byte_size.h"
++#include "base/cpu.h"
+ 
+ namespace base {
+ 
+@@ -22,6 +23,24 @@ ByteSize SysInfo::AmountOfTotalPhysicalMemoryImpl() {
+   return ByteSize(info.max_pages * static_cast<uint64_t>(B_PAGE_SIZE));
+ }
+ 
++// static
++ByteSize SysInfo::AmountOfAvailablePhysicalMemoryImpl() {
++  system_info info;
++  if (get_system_info(&info) != B_OK) {
++    return ByteSize(0);
++  }
++  // free_memory is what is not committed; the kernel counts reclaimable
++  // caches as free there (same source as GetSystemMemoryInfo()).
++  const uint64_t total = info.max_pages * static_cast<uint64_t>(B_PAGE_SIZE);
++  return ByteSize(std::min<uint64_t>(info.free_memory, total));
++}
++
++// static
++std::string SysInfo::CPUModelName() {
++  // Linux reads /proc/cpuinfo; the CPUID brand string is the same text.
++  return CPU().cpu_brand();
++}
++
+ // static
+ SysInfo::HardwareInfo SysInfo::GetHardwareInfoSync() {
+   // TODO(haiku): manufacturer/model (SMBIOS) are not exposed to userland.
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 0666c022908..5ed10cf90ac 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2486,6 +2486,13 @@ source_set("browser") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [
++      "child_process_launcher_helper_haiku.cc",
++      "speech/tts_haiku.cc",
++    ]
++  }
++
+   if (is_linux || is_chromeos) {
+     sources -=
+         [ "file_system_access/file_path_watcher/file_path_watcher_stub.cc" ]
+@@ -3468,7 +3475,7 @@ source_set("browser") {
+   # NOTE: Fuchsia depends on this class, but probably shouldn't, as it doesn't
+   # support extensions.
+   if (is_win || is_apple || is_linux || is_chromeos || is_desktop_android ||
+-      is_fuchsia) {
++      is_fuchsia || is_haiku) {
+     sources += [
+       "service_worker/service_worker_usb_delegate_observer.cc",
+       "service_worker/service_worker_usb_delegate_observer.h",
+diff --git a/content/browser/child_process_launcher_helper_haiku.cc b/content/browser/child_process_launcher_helper_haiku.cc
+new file mode 100644
+index 00000000000..7f1f460665b
+--- /dev/null
++++ b/content/browser/child_process_launcher_helper_haiku.cc
+@@ -0,0 +1,137 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Child process launching on Haiku.
++//
++// Haiku has no zygote, namespaces or seccomp to warm up, and fork() of a large
++// multithreaded browser process is exactly what the zygote exists to avoid on
++// Linux, so every child (renderer, GPU, utility, ...) is started through plain
++// base::LaunchProcess (fork + exec). That makes this the non-zygote branch of
++// child_process_launcher_helper_linux.cc: the descriptor handling and the
++// termination handling follow the Linux, Mac and Fuchsia helpers, and the
++// shared POSIX pieces in child_process_launcher_helper_posix.cc are reused.
++// There is no sandbox yet (stage 9 of the port).
++
++#include "content/browser/child_process_launcher_helper.h"
++
++#include "base/files/file.h"
++#include "base/files/memory_mapped_file.h"
++#include "base/path_service.h"
++#include "base/posix/global_descriptors.h"
++#include "base/process/kill.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "content/browser/child_process_launcher.h"
++#include "content/browser/child_process_launcher_helper_posix.h"
++#include "content/browser/sandboxed_process_launcher_delegate.h"
++#include "content/public/browser/child_process_launcher_utils.h"
++#include "content/public/common/result_codes.h"
++
++namespace content {
++namespace internal {
++
++std::optional<mojo::NamedPlatformChannel>
++ChildProcessLauncherHelper::CreateNamedPlatformChannelOnLauncherThread() {
++  CHECK(CurrentlyOnProcessLauncherTaskRunner(), base::NotFatalUntil::M159);
++  return std::nullopt;
++}
++
++void ChildProcessLauncherHelper::BeforeLaunchOnClientThread() {
++  CHECK(client_task_runner_->RunsTasksInCurrentSequence(),
++        base::NotFatalUntil::M159);
++}
++
++std::unique_ptr<FileMappedForLaunch>
++ChildProcessLauncherHelper::GetFilesToMap() {
++  CHECK(CurrentlyOnProcessLauncherTaskRunner(), base::NotFatalUntil::M159);
++  return CreateDefaultPosixFilesToMap(
++      child_process_id(), mojo_channel_->remote_endpoint(),
++      file_data_->files_to_preload, GetProcessType(), command_line());
++}
++
++bool ChildProcessLauncherHelper::IsUsingLaunchOptions() {
++  // Always launched through base::LaunchProcess; there is no zygote.
++  return true;
++}
++
++bool ChildProcessLauncherHelper::BeforeLaunchOnLauncherThread(
++    PosixFileDescriptorInfo& files_to_register,
++    base::LaunchOptions* options) {
++  CHECK(options, base::NotFatalUntil::M159);
++  // Convert the FD mapping to a FileHandleMappingVector.
++  options->fds_to_remap = files_to_register.GetMappingWithIDAdjustment(
++      base::GlobalDescriptors::kBaseDescriptor);
++  options->environment = delegate_->GetEnvironment();
++  return true;
++}
++
++ChildProcessLauncherHelper::Process
++ChildProcessLauncherHelper::LaunchProcessOnLauncherThread(
++    const base::LaunchOptions* options,
++    std::unique_ptr<FileMappedForLaunch> files_to_register,
++    bool* is_synchronous_launch,
++    int* launch_result) {
++  *is_synchronous_launch = true;
++  Process process;
++  process.process = base::LaunchProcess(*command_line(), *options);
++  *launch_result = process.process.IsValid() ? LAUNCH_RESULT_SUCCESS
++                                             : LAUNCH_RESULT_FAILURE;
++  return process;
++}
++
++void ChildProcessLauncherHelper::AfterLaunchOnLauncherThread(
++    const ChildProcessLauncherHelper::Process& process,
++    const base::LaunchOptions* options) {
++  // Reset any FDs still held open: the child has its own copies now.
++  file_data_.reset();
++}
++
++ChildProcessTerminationInfo ChildProcessLauncherHelper::GetTerminationInfo(
++    const ChildProcessLauncherHelper::Process& process,
++    bool known_dead) {
++  ChildProcessTerminationInfo info;
++  info.status = known_dead ? base::GetKnownDeadTerminationStatus(
++                                 process.process.Handle(), &info.exit_code)
++                           : base::GetTerminationStatus(
++                                 process.process.Handle(), &info.exit_code);
++  return info;
++}
++
++// static
++bool ChildProcessLauncherHelper::TerminateProcess(const base::Process& process,
++                                                  int exit_code) {
++  return process.Terminate(exit_code, false);
++}
++
++// static
++void ChildProcessLauncherHelper::ForceNormalProcessTerminationSync(
++    ChildProcessLauncherHelper::Process process) {
++  CHECK(CurrentlyOnProcessLauncherTaskRunner(), base::NotFatalUntil::M159);
++  process.process.Terminate(RESULT_CODE_NORMAL_EXIT, false);
++  // On POSIX the child must also be reaped.
++  base::EnsureProcessTerminated(std::move(process.process));
++}
++
++void ChildProcessLauncherHelper::SetProcessPriorityOnLauncherThread(
++    base::Process process,
++    base::Process::Priority priority) {
++  CHECK(CurrentlyOnProcessLauncherTaskRunner(), base::NotFatalUntil::M159);
++  if (process.CanSetPriority()) {
++    process.SetPriority(priority);
++  }
++}
++
++base::File OpenFileToShare(const base::FilePath& path,
++                           base::MemoryMappedFile::Region* region) {
++  base::FilePath exe_dir;
++  bool result = base::PathService::Get(base::BasePathKey::DIR_EXE, &exe_dir);
++  CHECK(result, base::NotFatalUntil::M159);
++  base::File file(exe_dir.Append(path),
++                  base::File::FLAG_OPEN | base::File::FLAG_READ);
++  *region = base::MemoryMappedFile::Region::kWholeFile;
++  return file;
++}
++
++}  // namespace internal
++}  // namespace content
+diff --git a/content/browser/scheduler/responsiveness/native_event_observer.cc b/content/browser/scheduler/responsiveness/native_event_observer.cc
+index d9aa68da283..a7bc9eb7cf3 100644
+--- a/content/browser/scheduler/responsiveness/native_event_observer.cc
++++ b/content/browser/scheduler/responsiveness/native_event_observer.cc
+@@ -90,7 +90,8 @@ void BrowserUINativeEventObserver::DidRunNativeEvent(uintptr_t identifier) {
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS) || \
++    BUILDFLAG(IS_HAIKU)
+ void BrowserUINativeEventObserver::RegisterObserver() {}
+ void BrowserUINativeEventObserver::UnregisterObserver() {}
+ #endif
+diff --git a/content/browser/speech/tts_haiku.cc b/content/browser/speech/tts_haiku.cc
+new file mode 100644
+index 00000000000..f88127e6836
+--- /dev/null
++++ b/content/browser/speech/tts_haiku.cc
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/no_destructor.h"
++#include "content/browser/speech/tts_platform_impl.h"
++
++namespace content {
++
++namespace {
++
++// No speech backend on Haiku yet (postponed, deferred.md stage 7): the
++// platform reports itself unsupported, so Web Speech synthesis gets no
++// voices. Same shape as R Chromium's stub.
++class TtsPlatformImplHaiku : public TtsPlatformImpl {
++ public:
++  TtsPlatformImplHaiku() = default;
++  TtsPlatformImplHaiku(const TtsPlatformImplHaiku&) = delete;
++  TtsPlatformImplHaiku& operator=(const TtsPlatformImplHaiku&) = delete;
++
++  bool PlatformImplSupported() override { return false; }
++  bool PlatformImplInitialized() override { return false; }
++  void Speak(int utterance_id,
++             const std::string& utterance,
++             const std::string& lang,
++             const VoiceData& voice,
++             const UtteranceContinuousParameters& params,
++             base::OnceCallback<void(bool)> on_speak_finished) override {
++    std::move(on_speak_finished).Run(false);
++  }
++  bool StopSpeaking() override { return false; }
++  void Pause() override {}
++  void Resume() override {}
++  bool IsSpeaking() override { return false; }
++  void GetVoices(std::vector<VoiceData>* out_voices) override {}
++};
++
++}  // namespace
++
++// static
++TtsPlatformImpl* TtsPlatformImpl::GetInstance() {
++  static base::NoDestructor<TtsPlatformImplHaiku> tts;
++  return tts.get();
++}
++
++}  // namespace content
+diff --git a/content/renderer/BUILD.gn b/content/renderer/BUILD.gn
+index cf788146440..487227422c5 100644
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -190,6 +190,10 @@ target(link_target_type, "renderer") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "renderer_main_platform_delegate_haiku.cc" ]
++  }
++
+   if (is_linux || is_chromeos) {
+     sources += [ "renderer_main_platform_delegate_linux.cc" ]
+   }
+diff --git a/content/renderer/renderer_main_platform_delegate_haiku.cc b/content/renderer/renderer_main_platform_delegate_haiku.cc
+new file mode 100644
+index 00000000000..53ef06a1782
+--- /dev/null
++++ b/content/renderer/renderer_main_platform_delegate_haiku.cc
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/renderer/renderer_main_platform_delegate.h"
++
++namespace content {
++
++// The renderer sandbox is stage 9 (deferred.md); renderers run with
++// --no-sandbox until then, so there is nothing to set up here. R Chromium
++// drops to uid 65534 and calls a RenkuOS-only restrict_syscalls(); that is
++// input for the stage 9 design, not for this stub.
++
++RendererMainPlatformDelegate::RendererMainPlatformDelegate(
++    const MainFunctionParams& parameters) {}
++
++RendererMainPlatformDelegate::~RendererMainPlatformDelegate() = default;
++
++void RendererMainPlatformDelegate::PlatformInitialize() {}
++
++void RendererMainPlatformDelegate::PlatformUninitialize() {}
++
++bool RendererMainPlatformDelegate::EnableSandbox() {
++  return true;
++}
++
++}  // namespace content
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+index d780ec1a7aa..b2be595acdc 100644
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -192,6 +192,9 @@ component("config") {
+   if (is_ios) {
+     sources += [ "gpu_info_collector_ios.mm" ]
+   }
++  if (is_haiku) {
++    sources += [ "gpu_info_collector_haiku.cc" ]
++  }
+   if (is_linux || is_chromeos) {
+     sources += [ "gpu_info_collector_linux.cc" ]
+   }
+diff --git a/gpu/config/gpu_info_collector_haiku.cc b/gpu/config/gpu_info_collector_haiku.cc
+new file mode 100644
+index 00000000000..f814bbf4c69
+--- /dev/null
++++ b/gpu/config/gpu_info_collector_haiku.cc
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/check.h"
++#include "base/trace_event/trace_event.h"
++#include "gpu/config/gpu_info_collector.h"
++#include "ui/gl/gl_display.h"
++#include "ui/gl/gl_utils.h"
++
++namespace gpu {
++
++bool CollectContextGraphicsInfo(GPUInfo* gpu_info) {
++  DCHECK(gpu_info);
++  TRACE_EVENT0("gpu", "gpu_info_collector::CollectGraphicsInfo");
++  // Same as Linux: read vendor/renderer strings from the current GL context.
++  return CollectGraphicsInfoGL(gpu_info, gl::GetDefaultDisplay());
++}
++
++bool CollectBasicGraphicsInfo(GPUInfo* gpu_info) {
++  DCHECK(gpu_info);
++  // Linux asks ANGLE's SystemInfo (libpci/sysfs). Haiku has neither; PCI
++  // enumeration for the GPU is postponed to stage 8 (deferred.md).
++  return false;
++}
++
++}  // namespace gpu
+diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
+index 86a6d2345ca..f1792a5395b 100644
+--- a/gpu/ipc/service/BUILD.gn
++++ b/gpu/ipc/service/BUILD.gn
+@@ -145,7 +145,7 @@ component("service") {
+     sources += [ "image_transport_surface_android.cc" ]
+     libs += [ "android" ]
+   }
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_haiku) {
+     sources += [ "image_transport_surface_linux.cc" ]
+   }
+   if (is_chromeos) {
+diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
+index 8c5e4e584c4..be91a3e6375 100644
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -292,6 +292,11 @@ source_set("audio") {
+     deps += [ "//media/base/android:media_jni_headers" ]
+   }
+ 
++  if (is_haiku) {
++    # Fake output/input until the Media Kit backend (stage 7, deferred.md).
++    sources += [ "haiku/audio_manager_haiku.cc" ]
++  }
++
+   if (is_linux || is_chromeos) {
+     sources += [ "linux/audio_manager_linux.cc" ]
+   }
+diff --git a/media/audio/haiku/audio_manager_haiku.cc b/media/audio/haiku/audio_manager_haiku.cc
+new file mode 100644
+index 00000000000..342fc2d97ee
+--- /dev/null
++++ b/media/audio/haiku/audio_manager_haiku.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Haiku has no AudioManager backend yet: a fake one (silent output, no input)
++// until the Media Kit backend in stage 7 (deferred.md). Same idea as R
++// Chromium's stub.
++
++#include <memory>
++
++#include "media/audio/audio_manager.h"
++#include "media/audio/fake_audio_manager.h"
++
++namespace media {
++
++std::unique_ptr<AudioManager> CreateAudioManager(
++    std::unique_ptr<AudioThread> audio_thread,
++    AudioLogFactory* audio_log_factory) {
++  return std::make_unique<FakeAudioManager>(std::move(audio_thread),
++                                            audio_log_factory);
++}
++
++}  // namespace media
+diff --git a/media/media_options.gni b/media/media_options.gni
+index 96b141af59e..7c40dff8072 100644
+--- a/media/media_options.gni
++++ b/media/media_options.gni
+@@ -134,7 +134,8 @@ declare_args() {
+   # Determines if a GpuChannel is needed between media capture utility process
+   # and gpu process for a given platform.
+   enable_gpu_channel_media_capture =
+-      is_linux || is_win || is_chromeos || is_apple || is_android || is_fuchsia
++      is_linux || is_win || is_chromeos || is_apple || is_android || is_fuchsia ||
++      is_haiku
+ }
+ 
+ # Use another declare_args() to allow dependence on args defined above.
+diff --git a/services/device/time_zone_monitor/BUILD.gn b/services/device/time_zone_monitor/BUILD.gn
+index f2e607dd116..5c20a42cf95 100644
+--- a/services/device/time_zone_monitor/BUILD.gn
++++ b/services/device/time_zone_monitor/BUILD.gn
+@@ -40,6 +40,10 @@ source_set("time_zone_monitor") {
+     deps += [ "//ui/gfx" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "time_zone_monitor_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [ "time_zone_monitor_linux.cc" ]
+   }
+diff --git a/services/device/time_zone_monitor/time_zone_monitor_haiku.cc b/services/device/time_zone_monitor/time_zone_monitor_haiku.cc
+new file mode 100644
+index 00000000000..c0078f05306
+--- /dev/null
++++ b/services/device/time_zone_monitor/time_zone_monitor_haiku.cc
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "services/device/time_zone_monitor/time_zone_monitor.h"
++
++#include <memory>
++
++#include "base/task/sequenced_task_runner.h"
++
++namespace device {
++
++namespace {
++
++// Postponed (deferred.md, stage 7): Haiku has no inotify on /etc/localtime;
++// the real monitor would watch the locale/time settings via BMessage or node
++// monitoring. Until then the time zone read at startup stays in effect.
++class TimeZoneMonitorHaiku : public TimeZoneMonitor {
++ public:
++  TimeZoneMonitorHaiku() = default;
++  TimeZoneMonitorHaiku(const TimeZoneMonitorHaiku&) = delete;
++  TimeZoneMonitorHaiku& operator=(const TimeZoneMonitorHaiku&) = delete;
++  ~TimeZoneMonitorHaiku() override = default;
++};
++
++}  // namespace
++
++// static
++std::unique_ptr<TimeZoneMonitor> TimeZoneMonitor::Create(
++    scoped_refptr<base::SequencedTaskRunner> file_task_runner) {
++  return std::make_unique<TimeZoneMonitorHaiku>();
++}
++
++}  // namespace device
+diff --git a/services/resource_coordinator/public/cpp/memory_instrumentation/BUILD.gn b/services/resource_coordinator/public/cpp/memory_instrumentation/BUILD.gn
+index c1a52503b78..19bf8782c1e 100644
+--- a/services/resource_coordinator/public/cpp/memory_instrumentation/BUILD.gn
++++ b/services/resource_coordinator/public/cpp/memory_instrumentation/BUILD.gn
+@@ -27,6 +27,10 @@ component("memory_instrumentation") {
+     sources += [ "os_metrics_win.cc" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "os_metrics_haiku.cc" ]
++  }
++
+   if (is_android || is_linux || is_chromeos) {
+     sources += [ "os_metrics_linux.cc" ]
+   }
+diff --git a/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics_haiku.cc b/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics_haiku.cc
+new file mode 100644
+index 00000000000..8bd320cbb63
+--- /dev/null
++++ b/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics_haiku.cc
+@@ -0,0 +1,119 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Memory metrics on Haiku come from the team's areas (get_next_area_info),
++// the only per-process memory view the kernel exposes. Each area reports
++// ram_size: the bytes of it that are resident right now.
++//
++//   resident set   = sum of ram_size over all areas.
++//   private (anon) = sum of ram_size over areas nobody else can map:
++//                    writable, not B_CLONEABLE_AREA and not shared
++//                    (B_SHARED_AREA, kernel-private bit 13). Read-only and
++//                    executable areas (library text, read-only file maps)
++//                    are counted as shared.
++//   swap           = 0: Haiku has no per-team swap counter.
++//
++// qtwebengine-haiku counts every area as private, which double-counts
++// library text and shared memory in every process (see
++// docs/prior-art/qtwebengine-haiku.md). Firefox (ProcInfo_haiku.cpp) also
++// walks get_next_area_info for its resident number.
++//
++// Limits, documented in docs/notes: a writable private file mapping counts
++// its resident pages as private even before copy-on-write; mojo shared
++// memory regions are B_CLONEABLE/shared, so they count as shared. Good
++// enough for footprint trends; not byte-exact.
++
++#include "services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics.h"
++
++#include <OS.h>
++
++#include <vector>
++
++#include "base/numerics/safe_conversions.h"
++#include "base/process/process_handle.h"
++
++namespace memory_instrumentation {
++
++namespace {
++
++// From headers/private/system/vm_defs.h; not in the public OS.h.
++constexpr uint32 kHaikuSharedArea = 1 << 13;
++
++team_id TeamFor(base::ProcessHandle handle) {
++  return handle == base::kNullProcessHandle ? B_CURRENT_TEAM
++                                            : static_cast<team_id>(handle);
++}
++
++bool IsPrivateArea(const area_info& area) {
++  return (area.protection & B_WRITE_AREA) &&
++         !(area.protection & (B_CLONEABLE_AREA | kHaikuSharedArea));
++}
++
++}  // namespace
++
++// static
++bool OSMetrics::FillOSMemoryDump(base::ProcessHandle handle,
++                                 const MemDumpFlagSet& flags,
++                                 mojom::RawOSMemDump* dump) {
++  uint64_t resident = 0;
++  uint64_t private_resident = 0;
++  bool any = false;
++  ssize_t cookie = 0;
++  area_info area;
++  while (get_next_area_info(TeamFor(handle), &cookie, &area) == B_OK) {
++    any = true;
++    resident += area.ram_size;
++    if (IsPrivateArea(area)) {
++      private_resident += area.ram_size;
++    }
++  }
++  if (!any) {
++    return false;
++  }
++  dump->platform_private_footprint->rss_anon_bytes = private_resident;
++  dump->platform_private_footprint->vm_swap_bytes = 0;
++  dump->resident_set_kb = base::saturated_cast<uint32_t>(resident / 1024);
++  return true;
++}
++
++// static
++std::vector<mojom::VmRegionPtr> OSMetrics::GetProcessMemoryMaps(
++    base::ProcessHandle handle) {
++  std::vector<mojom::VmRegionPtr> maps;
++  ssize_t cookie = 0;
++  area_info area;
++  while (get_next_area_info(TeamFor(handle), &cookie, &area) == B_OK) {
++    auto region = mojom::VmRegion::New();
++    region->start_address = reinterpret_cast<uintptr_t>(area.address);
++    region->size_in_bytes = area.size;
++    uint32_t prot = 0;
++    if (area.protection & B_READ_AREA) {
++      prot |= mojom::VmRegion::kProtectionFlagsRead;
++    }
++    if (area.protection & B_WRITE_AREA) {
++      prot |= mojom::VmRegion::kProtectionFlagsWrite;
++    }
++    if (area.protection & B_EXECUTE_AREA) {
++      prot |= mojom::VmRegion::kProtectionFlagsExec;
++    }
++    const bool is_private = IsPrivateArea(area);
++    if (!is_private) {
++      prot |= mojom::VmRegion::kProtectionFlagsMayshare;
++    }
++    region->protection_flags = prot;
++    // Area names carry the image or file name ("libfoo.so_seg0ro", "heap").
++    region->mapped_file = area.name;
++    // Haiku does not split resident pages into clean/dirty.
++    if (is_private) {
++      region->byte_stats_private_dirty_resident = area.ram_size;
++    } else {
++      region->byte_stats_shared_clean_resident = area.ram_size;
++    }
++    region->byte_stats_proportional_resident = area.ram_size;
++    maps.push_back(std::move(region));
++  }
++  return maps;
++}
++
++}  // namespace memory_instrumentation
+diff --git a/services/tracing/public/cpp/system_tracing_service.cc b/services/tracing/public/cpp/system_tracing_service.cc
+index 03e222b7720..660457847c0 100644
+--- a/services/tracing/public/cpp/system_tracing_service.cc
++++ b/services/tracing/public/cpp/system_tracing_service.cc
+@@ -64,7 +64,13 @@ class ProducerSocketConnector
+   }
+ 
+   base::expected<bool, int> ConnectSocket() {
++#if BUILDFLAG(IS_HAIKU)
++    // No perfetto IPC (and no traced) on Haiku yet, see deferred.md: an empty
++    // name makes connect() fail and system tracing stays off.
++    std::string producer_sock_name;
++#else
+     std::string producer_sock_name = perfetto::GetProducerSocket();
++#endif
+     socket_fd_.reset(socket(AF_UNIX, SOCK_STREAM, 0));
+     if (socket_fd_.get() == -1) {
+       return base::unexpected(errno);
+diff --git a/third_party/blink/renderer/core/layout/build.gni b/third_party/blink/renderer/core/layout/build.gni
+index 3eabfae2da3..3b75f397b1e 100644
+--- a/third_party/blink/renderer/core/layout/build.gni
++++ b/third_party/blink/renderer/core/layout/build.gni
+@@ -732,7 +732,7 @@ if (is_win) {
+   blink_core_sources_layout += [ "layout_theme_font_provider_default.cc" ]
+ }
+ 
+-if (is_linux || is_chromeos) {
++if (is_linux || is_chromeos || is_haiku) {
+   blink_core_sources_layout += [
+     "layout_theme_linux.cc",
+     "layout_theme_linux.h",
+diff --git a/third_party/dav1d/BUILD.gn b/third_party/dav1d/BUILD.gn
+index d75d8237133..175b71a2be6 100644
+--- a/third_party/dav1d/BUILD.gn
++++ b/third_party/dav1d/BUILD.gn
+@@ -60,7 +60,8 @@ config("public_dav1d_config") {
+     defines = [ "CONFIG_LOG=1" ]
+   }
+ 
+-  if (!is_android && !is_apple && !is_win) {
++  # Haiku has no pthread_{get,set}affinity_np.
++  if (!is_android && !is_apple && !is_win && !is_haiku) {
+     defines += [
+       "HAVE_PTHREAD_GETAFFINITY_NP=1",
+       "HAVE_PTHREAD_SETAFFINITY_NP=1",
+diff --git a/ui/base/BUILD.gn b/ui/base/BUILD.gn
+index d49ede611f5..6b3102cbf4b 100644
+--- a/ui/base/BUILD.gn
++++ b/ui/base/BUILD.gn
+@@ -577,7 +577,7 @@ component("base") {
+     deps += [ "//ui/events" ]
+   }
+ 
+-  if (use_aura && (is_linux || is_chromeos)) {
++  if (use_aura && (is_linux || is_chromeos || is_haiku)) {
+     sources += [ "resource/resource_bundle_auralinux.cc" ]
+   }
+ 
+@@ -589,7 +589,7 @@ component("base") {
+     public_deps += [ "//ui/base/glib" ]
+   }
+ 
+-  if (is_chromeos || (use_aura && is_linux) || is_fuchsia) {
++  if (is_chromeos || (use_aura && is_linux) || is_fuchsia || is_haiku) {
+     sources += [
+       "dragdrop/os_exchange_data_provider_non_backed.cc",
+       "dragdrop/os_exchange_data_provider_non_backed.h",
+diff --git a/ui/base/idle/BUILD.gn b/ui/base/idle/BUILD.gn
+index 87294b0c2d9..71a78264941 100644
+--- a/ui/base/idle/BUILD.gn
++++ b/ui/base/idle/BUILD.gn
+@@ -61,7 +61,7 @@ component("idle") {
+     deps += [ "//ui/gfx" ]
+   }
+ 
+-  if (is_fuchsia) {
++  if (is_fuchsia || is_haiku) {
+     sources += [ "idle_fuchsia.cc" ]
+   }
+ 
+diff --git a/ui/compositor/BUILD.gn b/ui/compositor/BUILD.gn
+index fd1a3dfec24..e0385dcad91 100644
+--- a/ui/compositor/BUILD.gn
++++ b/ui/compositor/BUILD.gn
+@@ -109,7 +109,7 @@ component("compositor") {
+     ]
+   }
+ 
+-  if (is_linux || is_fuchsia) {
++  if (is_linux || is_fuchsia || is_haiku) {
+     sources += [
+       "external_begin_frame_adapter.cc",
+       "external_begin_frame_adapter.h",
+@@ -151,7 +151,7 @@ component("compositor") {
+     deps += [ "//ui/resources" ]
+   }
+ 
+-  if (is_linux || is_fuchsia) {
++  if (is_linux || is_fuchsia || is_haiku) {
+     deps += [ "//ui/platform_window" ]
+   }
+ }
+diff --git a/ui/gfx/animation/BUILD.gn b/ui/gfx/animation/BUILD.gn
+index 87e69174393..53bd3091cbc 100644
+--- a/ui/gfx/animation/BUILD.gn
++++ b/ui/gfx/animation/BUILD.gn
+@@ -50,6 +50,10 @@ component("animation") {
+     sources += [ "animation_win.cc" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "animation_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [ "animation_linux.cc" ]
+   }
+diff --git a/ui/gfx/animation/animation_haiku.cc b/ui/gfx/animation/animation_haiku.cc
+new file mode 100644
+index 00000000000..979d169bbf9
+--- /dev/null
++++ b/ui/gfx/animation/animation_haiku.cc
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/gfx/animation/animation.h"
++
++namespace gfx {
++
++// Haiku has no system setting for these (no "reduce motion" preference in
++// the Appearance prefs), so use the defaults other desktops use without one.
++
++// static
++bool Animation::ShouldRenderRichAnimationImpl() {
++  return true;
++}
++
++// static
++bool Animation::ScrollAnimationsEnabledBySystem() {
++  return true;
++}
++
++// static
++void Animation::UpdatePrefersReducedMotion() {
++  prefers_reduced_motion_ = false;
++}
++
++}  // namespace gfx
+diff --git a/ui/shell_dialogs/BUILD.gn b/ui/shell_dialogs/BUILD.gn
+index 088708fefa1..14f339741f3 100644
+--- a/ui/shell_dialogs/BUILD.gn
++++ b/ui/shell_dialogs/BUILD.gn
+@@ -45,7 +45,7 @@ component("shell_dialogs") {
+     "//url",
+   ]
+ 
+-  if (is_chromeos || is_castos) {
++  if (is_chromeos || is_castos || is_haiku) {
+     sources += [ "shell_dialog_stub.cc" ]
+   }
+ 
+diff --git a/ui/views/BUILD.gn b/ui/views/BUILD.gn
+index a24f7f2fc57..55818e436da 100644
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -709,6 +709,11 @@ component("views") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    # Haiku: same menu config as Linux on Ozone (bubble border only).
++    sources += [ "controls/menu/menu_config_linux.cc" ]
++  }
++
+   if (is_linux) {
+     public_deps += [ "//ui/linux:linux_ui" ]
+     deps += [ "//ui/base/ime/linux" ]
+@@ -986,7 +991,7 @@ component("views") {
+           "//ui/base:ozone_buildflags",
+         ]
+       }
+-      if (is_linux || is_fuchsia) {
++      if (is_linux || is_fuchsia || is_haiku) {
+         public += [
+           "widget/desktop_aura/desktop_drag_drop_client_ozone.h",
+           "widget/desktop_aura/desktop_window_tree_host_platform.h",
+-- 
+2.53.0
+

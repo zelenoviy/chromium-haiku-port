@@ -1,0 +1,33 @@
+From 46a4a177f8e6e7c1b7544d91cad3d02f82f00527 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:26:45 +0700
+Subject: [PATCH 065/129] Haiku: chrome/common does not depend on
+ //sandbox/linux
+
+The stage-6.1 GN rule (is_linux || is_chromeos in chrome/ means the Aura desktop) also pulled
+sandbox/linux:sandbox_services (sys/prctl.h, sys/syscall.h). It is used only for sandbox/linux/services/
+credentials.h under BUILDFLAG(IS_LINUX) in chrome_content_client.cc; Haiku has no Linux sandbox.
+---
+ chrome/common/BUILD.gn | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/common/BUILD.gn b/chrome/common/BUILD.gn
+index 6638d809790..2933f89f801 100644
+--- a/chrome/common/BUILD.gn
++++ b/chrome/common/BUILD.gn
+@@ -424,7 +424,11 @@ static_library("common_lib") {
+       "auto_start_linux.cc",
+       "auto_start_linux.h",
+     ]
+-    deps += [ "//sandbox/linux:sandbox_services" ]
++    if (!is_haiku) {
++      # Haiku has no Linux sandbox (namespaces/seccomp); credentials.h is used
++      # only under BUILDFLAG(IS_LINUX) in chrome_content_client.cc.
++      deps += [ "//sandbox/linux:sandbox_services" ]
++    }
+   }
+ 
+   if (enable_cdm_host_verification) {
+-- 
+2.53.0
+

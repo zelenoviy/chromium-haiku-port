@@ -1,0 +1,316 @@
+From 2ef2b06792b173ed1ff9b7514d77408ee00a9e62 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 28 Dec 2026 19:28:45 +0700
+Subject: [PATCH 140/140] haiku: stage 8.4 audio glitch tracking (API v12) and
+ V8 context snapshot
+
+---
+ media/audio/haiku/audio_manager_haiku.cc      |  8 ++-
+ .../audio/haiku/audio_output_stream_haiku.cc  | 44 +++++++++++++++-
+ media/audio/haiku/audio_output_stream_haiku.h |  6 +++
+ .../audio_output_stream_haiku_unittest.cc     | 51 ++++++++++++++++++-
+ media/base/audio_glitch_info.h                |  1 +
+ ui/haiku_native/haiku_native_api.h            | 23 ++++++++-
+ 6 files changed, 125 insertions(+), 8 deletions(-)
+
+diff --git a/media/audio/haiku/audio_manager_haiku.cc b/media/audio/haiku/audio_manager_haiku.cc
+index 4fd2a1af0d..a0d9d9f4e9 100644
+--- a/media/audio/haiku/audio_manager_haiku.cc
++++ b/media/audio/haiku/audio_manager_haiku.cc
+@@ -31,8 +31,12 @@ namespace {
+ constexpr int kDefaultSampleRate = 48000;
+ constexpr int kDefaultInputBufferSize = 1024;
+ constexpr int kMaxEnumeratedDevices = 16;
+-// 10 ms at 48 kHz; Chromium's buffer does not have to match the mixer's
+-// (AudioOutputStreamHaiku re-blocks), this is only the preferred size.
++// 10 ms: BSoundPlayer's default period on haiku-custom (960 frames at the
++// 96 kHz mixer, Latency() 137.1 ms). Smaller player buffers cut Latency() by
++// only a few milliseconds because the mixer itself runs 6144-frame / 64 ms
++// buffers; larger player buffers raise Latency() almost 1:1. Chromium's
++// buffer does not have to match the mixer's (AudioOutputStreamHaiku
++// re-blocks), this is only the preferred size.
+ constexpr base::TimeDelta kPreferredPeriod = base::Milliseconds(10);
+ 
+ const hn_api* AudioApi(const hn_api* api) {
+diff --git a/media/audio/haiku/audio_output_stream_haiku.cc b/media/audio/haiku/audio_output_stream_haiku.cc
+index 68ee4f1a71..8a7c5f29d8 100644
+--- a/media/audio/haiku/audio_output_stream_haiku.cc
++++ b/media/audio/haiku/audio_output_stream_haiku.cc
+@@ -67,6 +67,8 @@ void AudioOutputStreamHaiku::Start(AudioSourceCallback* callback) {
+   }
+   callback_ = callback;
+   bus_frames_ = bus_pos_ = 0;
++  last_fill_time_ = base::TimeTicks();
++  glitch_accumulator_.GetAndReset();
+   api_->audio_set_volume(stream_, static_cast<float>(volume_));
+   if (api_->audio_start(stream_) != HN_AUDIO_OK) {
+     api_->audio_stop(stream_);
+@@ -131,23 +133,61 @@ int AudioOutputStreamHaiku::FillThunk(void* ctx,
+                                                          delay_us);
+ }
+ 
++AudioGlitchInfo AudioOutputStreamHaiku::TakeGlitchInfo(int frames) {
++  if (hn_has_audio_v12(api_)) {
++    int64_t duration_us = 0;
++    uint32_t count = 0;
++    api_->audio_take_glitch(stream_, &duration_us, &count);
++    if (count == 0 || duration_us <= 0) {
++      return {};
++    }
++    AudioGlitchInfo info = AudioGlitchInfo::SingleBoundedSystemGlitch(
++        base::Microseconds(duration_us), AudioGlitchInfo::Direction::kRender);
++    if (count > 1) {
++      info.count = count;
++    }
++    return info;
++  }
++
++  // Older shim: count a late Fill() from the callback interval.
++  const base::TimeTicks now = base::TimeTicks::Now();
++  AudioGlitchInfo info;
++  if (!last_fill_time_.is_null() && frames > 0 && params_.sample_rate() > 0) {
++    const base::TimeDelta expected =
++        AudioTimestampHelper::FramesToTime(frames, params_.sample_rate());
++    const base::TimeDelta delta = now - last_fill_time_;
++    const base::TimeDelta slack = std::max(expected / 3, base::Milliseconds(1));
++    if (delta > expected + slack) {
++      info = AudioGlitchInfo::SingleBoundedSystemGlitch(
++          delta - expected, AudioGlitchInfo::Direction::kRender);
++    }
++  }
++  last_fill_time_ = now;
++  return info;
++}
++
+ int AudioOutputStreamHaiku::Fill(float* out, int frames, int64_t delay_us) {
+   // Media Kit real-time thread.
+   AudioSourceCallback* callback = callback_;
+   if (!callback || frames <= 0) {
+     return 0;
+   }
++  glitch_accumulator_.Add(TakeGlitchInfo(frames));
+   const int channels = params_.channels();
+   const base::TimeDelta latency = base::Microseconds(std::max<int64_t>(0, delay_us));
+   int written = 0;
++  bool first_pull = true;
+   while (written < frames) {
+     if (bus_pos_ >= bus_frames_) {
+       // The first frame of this buffer lands at |written| in |out|.
+       const base::TimeDelta delay =
+           latency + AudioTimestampHelper::FramesToTime(written,
+                                                        params_.sample_rate());
+-      const int got = callback->OnMoreData(delay, base::TimeTicks::Now(), {},
+-                                           bus_.get());
++      const AudioGlitchInfo glitch_info =
++          first_pull ? glitch_accumulator_.GetAndReset() : AudioGlitchInfo();
++      first_pull = false;
++      const int got = callback->OnMoreData(delay, base::TimeTicks::Now(),
++                                           glitch_info, bus_.get());
+       bus_frames_ = std::clamp(got, 0, bus_->frames());
+       bus_pos_ = 0;
+       if (bus_frames_ == 0) {
+diff --git a/media/audio/haiku/audio_output_stream_haiku.h b/media/audio/haiku/audio_output_stream_haiku.h
+index f542cb7d32..da5800a0cf 100644
+--- a/media/audio/haiku/audio_output_stream_haiku.h
++++ b/media/audio/haiku/audio_output_stream_haiku.h
+@@ -15,6 +15,7 @@
+ #include "base/timer/timer.h"
+ #include "media/audio/audio_io.h"
+ #include "media/base/audio_bus.h"
++#include "media/base/audio_glitch_info.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/base/media_export.h"
+ #include "ui/haiku_native/haiku_native_api.h"
+@@ -28,6 +29,8 @@ class AudioManagerHaiku;
+ // Chromium's frames_per_buffer: Fill() pulls whole Chromium buffers and keeps
+ // the remainder for the next call. The delay passed to OnMoreData is the
+ // player's latency plus the frames placed in front of the pulled buffer.
++// AudioGlitchInfo comes from the shim (API v12, BSoundPlayer::PerformanceTime
++// vs system_time) or, with an older shim, from Fill() callback intervals.
+ // Open/Start/Stop/Close run on the audio thread.
+ class MEDIA_EXPORT AudioOutputStreamHaiku : public AudioOutputStream {
+  public:
+@@ -60,6 +63,7 @@ class MEDIA_EXPORT AudioOutputStreamHaiku : public AudioOutputStream {
+ 
+   static int FillThunk(void* ctx, float* out, int frames, int64_t delay_us);
+   int Fill(float* out, int frames, int64_t delay_us);
++  AudioGlitchInfo TakeGlitchInfo(int frames);
+   void CheckProgress();
+ 
+   raw_ptr<AudioManagerHaiku> manager_;
+@@ -75,6 +79,8 @@ class MEDIA_EXPORT AudioOutputStreamHaiku : public AudioOutputStream {
+   std::unique_ptr<AudioBus> bus_;  // one Chromium buffer
+   int bus_frames_ = 0;             // valid frames in |bus_|
+   int bus_pos_ = 0;                // frames of |bus_| already handed out
++  base::TimeTicks last_fill_time_;
++  AudioGlitchInfo::Accumulator glitch_accumulator_;
+ 
+   base::RepeatingTimer watchdog_;
+   uint64_t last_fill_count_ = 0;
+diff --git a/media/audio/haiku/audio_output_stream_haiku_unittest.cc b/media/audio/haiku/audio_output_stream_haiku_unittest.cc
+index 171ecf4251..758b45a493 100644
+--- a/media/audio/haiku/audio_output_stream_haiku_unittest.cc
++++ b/media/audio/haiku/audio_output_stream_haiku_unittest.cc
+@@ -39,6 +39,8 @@ struct FakeShim {
+   bool running = false;
+   float volume = -1;
+   int64_t latency_us = 25000;
++  int64_t pending_glitch_us = 0;
++  uint32_t pending_glitch_count = 0;
+   std::atomic<uint64_t> fills{0};
+   int opened = 0, closed = 0;
+   int64_t server_id = 100;
+@@ -75,12 +77,30 @@ struct FakeShim {
+       self->running = false;
+     };
+     api.audio_set_volume = [](hn_audio_stream*, float v) { self->volume = v; };
+-    api.audio_close = [](hn_audio_stream*) { self->closed++; };
++    api.audio_close = [](hn_audio_stream*) {
++      self->closed++;
++      // Drop the callback pointers before AudioOutputStreamHaiku is deleted,
++      // otherwise BackupRefPtr reports a dangling raw_ptr in this fake.
++      self->fill = nullptr;
++      self->ctx = nullptr;
++    };
+     api.audio_refresh_latency = [](hn_audio_stream*) { return self->latency_us; };
+     api.audio_fill_count = [](hn_audio_stream*) -> uint64_t {
+       return self->fills.load();
+     };
+     api.audio_server_id = []() -> int64_t { return self->server_id; };
++    api.version = 12;
++    api.audio_take_glitch = [](hn_audio_stream*, int64_t* duration_us,
++                               uint32_t* count) {
++      if (duration_us) {
++        *duration_us = self->pending_glitch_us;
++      }
++      if (count) {
++        *count = self->pending_glitch_count;
++      }
++      self->pending_glitch_us = 0;
++      self->pending_glitch_count = 0;
++    };
+   }
+   // One Media Kit callback of |frames| frames.
+   int Pull(float* out, int frames) {
+@@ -97,9 +117,10 @@ class RampSource : public AudioOutputStream::AudioSourceCallback {
+  public:
+   int OnMoreData(base::TimeDelta delay,
+                  base::TimeTicks,
+-                 const AudioGlitchInfo&,
++                 const AudioGlitchInfo& glitch,
+                  AudioBus* dest) override {
+     delays.push_back(delay);
++    glitches.push_back(glitch);
+     calls++;
+     int frames = short_reads ? dest->frames() / 2 : dest->frames();
+     for (int i = 0; i < frames; i++) {
+@@ -114,6 +135,7 @@ class RampSource : public AudioOutputStream::AudioSourceCallback {
+   bool short_reads = false;
+   std::atomic<int> calls{0};
+   std::vector<base::TimeDelta> delays;
++  std::vector<AudioGlitchInfo> glitches;
+   std::vector<ErrorType> errors;
+ };
+ 
+@@ -224,6 +246,30 @@ TEST_F(AudioOutputStreamHaikuTest, NoFillAfterStop) {
+   EXPECT_EQ(1, shim_.closed);
+ }
+ 
++TEST_F(AudioOutputStreamHaikuTest, GlitchInfoIsForwardedOncePerFill) {
++  AudioOutputStream* s = Make(480);
++  ASSERT_TRUE(s->Open());
++  RampSource src;
++  s->Start(&src);
++  std::vector<float> out(1024 * 2);
++  shim_.pending_glitch_us = 12000;
++  shim_.pending_glitch_count = 2;
++  ASSERT_EQ(1024, shim_.Pull(out.data(), 1024));
++  ASSERT_FALSE(src.glitches.empty());
++  EXPECT_EQ(2u, src.glitches[0].count);
++  EXPECT_EQ(base::Milliseconds(12), src.glitches[0].duration);
++  for (size_t i = 1; i < src.glitches.size(); ++i) {
++    EXPECT_EQ(0u, src.glitches[i].count);
++    EXPECT_TRUE(src.glitches[i].duration.is_zero());
++  }
++  src.glitches.clear();
++  ASSERT_EQ(1024, shim_.Pull(out.data(), 1024));
++  ASSERT_FALSE(src.glitches.empty());
++  EXPECT_EQ(0u, src.glitches[0].count);
++  s->Stop();
++  s->Close();
++}
++
+ TEST_F(AudioOutputStreamHaikuTest, VolumeGoesToShim) {
+   AudioOutputStream* s = Make(480);
+   ASSERT_TRUE(s->Open());
+@@ -397,6 +443,7 @@ struct FakeV9Shim {
+       g->rec_cb = nullptr;
+       g->rec_ctx = nullptr;
+     };
++    api.audio_close = [](hn_audio_stream*) {};
+     api.audio_watch_changes = [](hn_audio_change_fn cb, void* ctx) -> int {
+       if (cb) {
+         g->watch_calls++;
+diff --git a/media/base/audio_glitch_info.h b/media/base/audio_glitch_info.h
+index 39b24f1952..5331199144 100644
+--- a/media/base/audio_glitch_info.h
++++ b/media/base/audio_glitch_info.h
+@@ -33,6 +33,7 @@ struct MEDIA_EXPORT AudioGlitchInfo {
+ 
+  private:
+   friend class AUHALStream;
++  friend class AudioOutputStreamHaiku;
+   friend class AUAudioInputStream;
+   friend class CrasInputStream;
+   friend class CrasUnifiedStream;
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index dd4ea97159..c8793e040d 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -35,8 +35,9 @@ extern "C" {
+  * checks |version| and |struct_size| before touching newer members, so an
+  * older library keeps the older services working. Do not ask get_api() for
+  * HN_API_VERSION from Chromium's Load(): an older shim would return NULL and
+- * Wayland file panels would break. The native platform checks hn_has_window(). */
+-#define HN_API_VERSION 11
++ * Wayland file panels would break. The native platform checks hn_has_window().
++ * Version 12: audio_take_glitch (stage 8.4). */
++#define HN_API_VERSION 12
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -854,6 +855,16 @@ typedef struct hn_api {
+   int32_t (*print_job_commit)(hn_print_job* job);
+   void (*print_job_cancel)(hn_print_job* job);
+   void (*print_job_destroy)(hn_print_job* job);
++
++  /* ---- version 12 (stage 8.4, AudioGlitchInfo) ----
++   * Returns the glitches observed since the previous call (or since
++   * audio_start) and clears the pending counters. |duration_us| is the extra
++   * time the Media Kit callback ran late versus the player's buffer duration,
++   * measured from BSoundPlayer::PerformanceTime() and system_time(). Safe on
++   * the Media Kit real-time thread. Either out pointer may be NULL. */
++  void (*audio_take_glitch)(hn_audio_stream* stream,
++                            int64_t* duration_us,
++                            uint32_t* count);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -1046,6 +1057,14 @@ static inline int hn_has_screen_capture(const hn_api* api) {
+          api->screen_capture_free != NULL;
+ }
+ 
++/* 1 if |api| has the version-12 audio glitch member. */
++static inline int hn_has_audio_v12(const hn_api* api) {
++  return api != NULL && api->version >= 12 &&
++         api->struct_size >= offsetof(hn_api, audio_take_glitch) +
++                                 sizeof(api->audio_take_glitch) &&
++         api->audio_take_glitch != NULL;
++}
++
+ /* 1 if |api| has the version-10 printing members. */
+ static inline int hn_has_printing(const hn_api* api) {
+   return api != NULL && api->version >= 10 &&
+-- 
+2.98.0
+

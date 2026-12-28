@@ -1,0 +1,557 @@
+From 233f6a0d313a5dbd48905d53499a853718537efe Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 14:28:15 +0700
+Subject: [PATCH 014/129] Haiku: //base links; base_unittests runs in the guest
+
+New Haiku files (our own code, prior art only consulted):
+* threading/platform_thread_haiku.cc: rename_thread() (not for the main
+  thread, which names the team), thread types -> Haiku priorities via
+  set_thread_priority(), 8 MiB default stack (Haiku gives 256 KiB).
+* process/process_haiku.cc: CreationTime from team_info::start_time; no
+  per-team priority on Haiku.
+* process/process_handle_haiku.cc: parent via get_team_info(), exe via
+  the B_APP_IMAGE image.
+* process/memory_haiku.cc: system malloc (no allocator shim).
+* system/sys_info_haiku.cc: total RAM via get_system_info().
+* base_paths_haiku.cc: FILE_EXE from the app image, desktop/cache via
+  find_directory().
+* FilePathWatcher: stub for now.
+* stack_trace_posix.cc: Haiku has no backtrace(); frame pointers +
+  dladdr(). enable_frame_pointers on Haiku.
+* PartitionAlloc: frame-pointer stack trace and the Linux test thread
+  helpers are generic, build them for Haiku.
+* libnetwork for sockets.
+* platform_shared_memory_region_unittest: read-only check via area_info.
+
+(cherry picked from commit 8933e01d12aad3ac4947a916f769c39913151554)
+
+Informed by R Chromium (rainygirl): process_haiku.cc.
+Informed by QtWebEngine 5.15 for Haiku (Gerasim Troeglazov et al.):
+  process_handle_haiku, sys_info_haiku, base_paths_haiku. Only consulted;
+  the code here is ours.
+---
+ base/BUILD.gn                                 |  10 ++
+ .../src/partition_alloc/BUILD.gn              |   5 +-
+ base/base_paths_haiku.cc                      |  65 +++++++++
+ base/debug/stack_trace_posix.cc               |  16 ++-
+ .../platform_shared_memory_region_unittest.cc |   8 ++
+ base/process/memory_haiku.cc                  |  45 ++++++
+ base/process/process_haiku.cc                 |  36 +++++
+ base/process/process_handle_haiku.cc          |  33 +++++
+ base/system/sys_info_haiku.cc                 |  28 ++++
+ base/threading/platform_thread_haiku.cc       | 135 ++++++++++++++++++
+ build/config/compiler/compiler.gni            |   2 +-
+ 11 files changed, 378 insertions(+), 5 deletions(-)
+ create mode 100644 base/base_paths_haiku.cc
+ create mode 100644 base/process/memory_haiku.cc
+ create mode 100644 base/process/process_haiku.cc
+ create mode 100644 base/process/process_handle_haiku.cc
+ create mode 100644 base/system/sys_info_haiku.cc
+ create mode 100644 base/threading/platform_thread_haiku.cc
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 5997a76012e..1474a5a3612 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -1790,12 +1790,22 @@ component("base") {
+ 
+   if (is_haiku) {
+     sources += [
++      "base_paths_haiku.cc",
+       "debug/elf_reader.cc",
+       "debug/elf_reader.h",
++      "files/file_path_watcher_stub.cc",
++      "process/memory_haiku.cc",
++      "process/process_haiku.cc",
++      "process/process_handle_haiku.cc",
+       "process/process_metrics_haiku.cc",
++      "system/sys_info_haiku.cc",
++      "threading/platform_thread_haiku.cc",
+       "threading/platform_thread_metrics_haiku.cc",
+     ]
+ 
++    # Sockets live in libnetwork on Haiku.
++    libs += [ "network" ]
++
+     # Linux-only signal-based stack copier; the POSIX StackSampler returns
+     # nullptr outside ChromeOS anyway.
+     sources -= [
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+index c47476ec63b..48e8f6a3e8e 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
++++ b/base/allocator/partition_allocator/src/partition_alloc/BUILD.gn
+@@ -793,7 +793,8 @@ if (is_clang_or_gcc) {
+         "partition_alloc_base/time/time_conversion_posix.cc",
+       ]
+ 
+-      if (is_linux || is_chromeos) {
++      # Frame-pointer unwinding only; nothing Linux-specific in it.
++      if (is_linux || is_chromeos || is_haiku) {
+         sources += [ "partition_alloc_base/debug/stack_trace_linux.cc" ]
+       }
+ 
+@@ -1306,7 +1307,7 @@ source_set("test_support") {
+       "Foundation.framework",
+     ]
+   }
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_haiku) {
+     sources += [
+       "partition_alloc_base/threading/platform_thread_linux_for_testing.cc",
+     ]
+diff --git a/base/base_paths_haiku.cc b/base/base_paths_haiku.cc
+new file mode 100644
+index 00000000000..67b45d9b3db
+--- /dev/null
++++ b/base/base_paths_haiku.cc
+@@ -0,0 +1,65 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <FindDirectory.h>
++#include <OS.h>
++#include <image.h>
++#include <limits.h>
++
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "base/notreached.h"
++#include "base/path_service.h"
++
++namespace base {
++
++namespace {
++
++bool FindHaikuDirectory(directory_which which, FilePath* result) {
++  char path[PATH_MAX];
++  if (find_directory(which, -1, /*createIt=*/false, path, sizeof(path)) !=
++      B_OK) {
++    return false;
++  }
++  *result = FilePath(path);
++  return true;
++}
++
++}  // namespace
++
++bool PathProviderPosix(int key, FilePath* result) {
++  switch (key) {
++    case FILE_EXE:
++    case FILE_MODULE: {
++      image_info info;
++      int32 cookie = 0;
++      while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
++        if (info.type == B_APP_IMAGE) {
++          *result = FilePath(info.name);
++          return true;
++        }
++      }
++      NOTREACHED() << "Unable to find the application image.";
++    }
++    case DIR_SRC_TEST_DATA_ROOT: {
++      // As on other POSIX systems: unit tests run two levels deep from the
++      // source root, e.g. out/Release/base_unittests.
++      FilePath path;
++      if (PathService::Get(DIR_EXE, &path)) {
++        *result = path.DirName().DirName();
++        return true;
++      }
++      DLOG(ERROR) << "Couldn't find your source root.";
++      return false;
++    }
++    case DIR_USER_DESKTOP:
++      return FindHaikuDirectory(B_DESKTOP_DIRECTORY, result);
++    case DIR_CACHE:
++      return FindHaikuDirectory(B_USER_CACHE_DIRECTORY, result);
++  }
++  return false;
++}
++
++}  // namespace base
+diff --git a/base/debug/stack_trace_posix.cc b/base/debug/stack_trace_posix.cc
+index efa5d8241f9..c2dfb19cc6a 100644
+--- a/base/debug/stack_trace_posix.cc
++++ b/base/debug/stack_trace_posix.cc
+@@ -55,6 +55,15 @@
+ #include <execinfo.h>
+ #endif
+ 
++// Haiku has no execinfo.h / backtrace(). Frames come from frame pointers (see
++// CollectStackTrace()) and are printed with dladdr(), so backtrace_symbols()
++// is never needed.
++#if BUILDFLAG(IS_HAIKU)
++#define HAVE_BACKTRACE
++#define HAVE_DLADDR
++#include <dlfcn.h>
++#endif
++
+ // Controls whether to include code to demangle C++ symbols.
+ #if !defined(USE_SYMBOLIZE) && defined(HAVE_BACKTRACE) && !defined(HAVE_DLADDR)
+ #define DEMANGLE_SYMBOLS
+@@ -1042,10 +1051,13 @@ size_t CollectStackTrace(span<const void*> trace) {
+   // NOTE: This code MUST be async-signal safe (it's used by in-process
+   // stack dumping signal handler). NO malloc or stdio is allowed here.
+ 
+-#if BUILDFLAG(EXCLUDE_UNWIND_TABLES) && \
++#if (BUILDFLAG(EXCLUDE_UNWIND_TABLES) || BUILDFLAG(IS_HAIKU)) && \
+     BUILDFLAG(CAN_UNWIND_WITH_FRAME_POINTERS)
+-  // If we do not have unwind tables, then try tracing using frame pointers.
++  // If we do not have unwind tables (or, on Haiku, no backtrace()), then try
++  // tracing using frame pointers.
+   return base::debug::TraceStackFramePointers(trace, 0);
++#elif BUILDFLAG(IS_HAIKU)
++  return 0;
+ #elif defined(HAVE_BACKTRACE)
+   // Though the backtrace API man page does not list any possible negative
+   // return values, we take no chance.
+diff --git a/base/memory/platform_shared_memory_region_unittest.cc b/base/memory/platform_shared_memory_region_unittest.cc
+index 2f7d5f4726b..ae12600abb7 100644
+--- a/base/memory/platform_shared_memory_region_unittest.cc
++++ b/base/memory/platform_shared_memory_region_unittest.cc
+@@ -24,6 +24,9 @@
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#if BUILDFLAG(IS_HAIKU)
++#include <OS.h>
++#endif
+ 
+ #include "base/debug/proc_maps_linux.h"
+ #include "base/files/file_path.h"
+@@ -517,6 +520,11 @@ void CheckReadOnlyMapProtection(void* addr) {
+   ASSERT_EQ(kr, KERN_SUCCESS);
+   EXPECT_EQ(basic_info.protection & VM_PROT_ALL, VM_PROT_READ);
+   EXPECT_EQ(basic_info.max_protection & VM_PROT_ALL, VM_PROT_READ);
++#elif BUILDFLAG(IS_HAIKU)
++  // No /proc/self/maps; ask the kernel about the area instead.
++  area_info info;
++  ASSERT_EQ(get_area_info(area_for(addr), &info), B_OK);
++  EXPECT_FALSE(info.protection & B_WRITE_AREA);
+ #elif BUILDFLAG(IS_POSIX)
+   std::string proc_maps;
+   ASSERT_TRUE(base::debug::ReadProcMaps(&proc_maps));
+diff --git a/base/process/memory_haiku.cc b/base/process/memory_haiku.cc
+new file mode 100644
+index 00000000000..2fc1fe28a0e
+--- /dev/null
++++ b/base/process/memory_haiku.cc
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/process/memory.h"
++
++#include <stdlib.h>
++
++#include <new>
++
++namespace base {
++
++namespace {
++
++void OnNoMemory() {
++  TerminateBecauseOutOfMemory(0);
++}
++
++}  // namespace
++
++void EnableTerminationOnHeapCorruption() {
++  // Nothing to do; Haiku's malloc aborts on detected corruption itself.
++}
++
++void EnableTerminationOnOutOfMemory() {
++  // Without the allocator shim only operator new can be hooked.
++  std::set_new_handler(&OnNoMemory);
++}
++
++// Without the allocator shim (ADR-0009) malloc is the system one.
++bool UncheckedMalloc(size_t size, void** result) {
++  *result = malloc(size);
++  return *result != nullptr;
++}
++
++bool UncheckedCalloc(size_t num_items, size_t size, void** result) {
++  *result = calloc(num_items, size);
++  return *result != nullptr;
++}
++
++void UncheckedFree(void* ptr) {
++  free(ptr);
++}
++
++}  // namespace base
+diff --git a/base/process/process_haiku.cc b/base/process/process_haiku.cc
+new file mode 100644
+index 00000000000..364afb03988
+--- /dev/null
++++ b/base/process/process_haiku.cc
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/process/process.h"
++
++#include <OS.h>
++
++#include "base/time/time.h"
++
++namespace base {
++
++Time Process::CreationTime() const {
++  team_info info;
++  if (get_team_info(is_current() ? B_CURRENT_TEAM : Pid(), &info) != B_OK) {
++    return Time();
++  }
++  // start_time is system_time() (microseconds since boot) at creation.
++  return Time::Now() - Microseconds(system_time() - info.start_time);
++}
++
++// Haiku has no per-team priority; only threads have one.
++// static
++bool Process::CanSetPriority() {
++  return false;
++}
++
++Process::Priority Process::GetPriority() const {
++  return Priority::kUserBlocking;
++}
++
++bool Process::SetPriority(Priority priority) {
++  return false;
++}
++
++}  // namespace base
+diff --git a/base/process/process_handle_haiku.cc b/base/process/process_handle_haiku.cc
+new file mode 100644
+index 00000000000..0b4777d4d42
+--- /dev/null
++++ b/base/process/process_handle_haiku.cc
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/process/process_handle.h"
++
++#include <OS.h>
++#include <image.h>
++
++#include "base/files/file_path.h"
++
++namespace base {
++
++ProcessId GetParentProcessId(ProcessHandle process) {
++  team_info info;
++  if (get_team_info(process, &info) != B_OK) {
++    return -1;
++  }
++  return info.parent;
++}
++
++FilePath GetProcessExecutablePath(ProcessHandle process) {
++  image_info info;
++  int32 cookie = 0;
++  while (get_next_image_info(process, &cookie, &info) == B_OK) {
++    if (info.type == B_APP_IMAGE) {
++      return FilePath(info.name);
++    }
++  }
++  return FilePath();
++}
++
++}  // namespace base
+diff --git a/base/system/sys_info_haiku.cc b/base/system/sys_info_haiku.cc
+new file mode 100644
+index 00000000000..5527db3632c
+--- /dev/null
++++ b/base/system/sys_info_haiku.cc
+@@ -0,0 +1,28 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/system/sys_info.h"
++
++#include <OS.h>
++
++#include "base/byte_size.h"
++
++namespace base {
++
++// static
++ByteSize SysInfo::AmountOfTotalPhysicalMemoryImpl() {
++  system_info info;
++  if (get_system_info(&info) != B_OK) {
++    return ByteSize(0);
++  }
++  return ByteSize(info.max_pages * static_cast<uint64_t>(B_PAGE_SIZE));
++}
++
++// static
++SysInfo::HardwareInfo SysInfo::GetHardwareInfoSync() {
++  // TODO(haiku): manufacturer/model (SMBIOS) are not exposed to userland.
++  return HardwareInfo();
++}
++
++}  // namespace base
+diff --git a/base/threading/platform_thread_haiku.cc b/base/threading/platform_thread_haiku.cc
+new file mode 100644
+index 00000000000..6ce778610e5
+--- /dev/null
++++ b/base/threading/platform_thread_haiku.cc
+@@ -0,0 +1,135 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/threading/platform_thread.h"
++
++#include <OS.h>
++#include <pthread.h>
++#include <unistd.h>
++
++#include <optional>
++#include <string>
++
++#include "base/threading/platform_thread_internal_posix.h"
++
++namespace base {
++
++namespace {
++
++// Haiku schedules by thread priority (1..120), not by nice values.
++int32 HaikuPriorityFor(ThreadType thread_type) {
++  switch (thread_type) {
++    case ThreadType::kBackground:
++      return B_LOW_PRIORITY;  // 5
++    case ThreadType::kUtility:
++      return (B_LOW_PRIORITY + B_NORMAL_PRIORITY) / 2;  // 7
++    case ThreadType::kDefault:
++      return B_NORMAL_PRIORITY;  // 10
++    case ThreadType::kPresentation:
++    case ThreadType::kAudioProcessing:
++      return B_DISPLAY_PRIORITY;  // 15
++    case ThreadType::kRealtimeAudio:
++      return B_URGENT_DISPLAY_PRIORITY;  // 20, below the real-time band
++  }
++  return B_NORMAL_PRIORITY;
++}
++
++thread_id ThreadIdFor(PlatformThreadHandle handle) {
++  return get_pthread_thread_id(handle.platform_handle());
++}
++
++}  // namespace
++
++void InitThreading() {}
++
++void TerminateOnThread() {}
++
++size_t GetDefaultThreadStackSize(const pthread_attr_t& attributes) {
++  // Haiku gives non-main threads 256 KiB by default. Chromium and V8 assume
++  // the 8 MiB glibc default (V8 may use about 1 MiB before its own stack
++  // limit check triggers), so ask for that.
++  return 8u << 20;
++}
++
++void PlatformThreadBase::SetName(const std::string& name) {
++  SetNameCommon(name);
++
++  // The main thread's name is the team's name in ps and Deskbar; keep it,
++  // as Linux does. On Haiku the main thread id equals the team id (getpid()).
++  const thread_id self = find_thread(nullptr);
++  if (self == static_cast<thread_id>(getpid())) {
++    return;
++  }
++  // rename_thread() truncates to B_OS_NAME_LENGTH.
++  rename_thread(self, name.c_str());
++}
++
++namespace internal {
++
++// Only used for the nice-value based CanChangeThreadType() and tests; the
++// values mirror Linux.
++const ThreadTypeToNiceValuePairForTest kThreadTypeToNiceValueMapForTest[7] = {
++    {ThreadType::kRealtimeAudio, -10}, {ThreadType::kPresentation, -8},
++    {ThreadType::kDefault, 0},         {ThreadType::kUtility, 2},
++    {ThreadType::kBackground, 10},
++};
++
++int ThreadTypeToNiceValue(ThreadType thread_type) {
++  for (const auto& pair : kThreadTypeToNiceValueMapForTest) {
++    if (pair.priority == thread_type) {
++      return pair.nice_value;
++    }
++  }
++  if (thread_type == ThreadType::kAudioProcessing) {
++    return -8;
++  }
++  return 0;
++}
++
++bool CanSetThreadTypeToRealtimeAudio() {
++  // Any team may raise its threads up to B_URGENT_DISPLAY_PRIORITY.
++  return true;
++}
++
++void SetCurrentThreadTypeImpl(ThreadType thread_type,
++                              MessagePumpType pump_type_hint) {
++  set_thread_priority(find_thread(nullptr), HaikuPriorityFor(thread_type));
++}
++
++std::optional<ThreadType> GetCurrentEffectiveThreadTypeForPlatformForTest() {
++  thread_info info;
++  if (get_thread_info(find_thread(nullptr), &info) != B_OK) {
++    return std::nullopt;
++  }
++  for (ThreadType type :
++       {ThreadType::kBackground, ThreadType::kUtility, ThreadType::kDefault,
++        ThreadType::kPresentation, ThreadType::kRealtimeAudio}) {
++    if (HaikuPriorityFor(type) == info.priority) {
++      return type;
++    }
++  }
++  return std::nullopt;
++}
++
++PlatformPriorityOverride SetThreadTypeOverride(
++    PlatformThreadHandle thread_handle,
++    ThreadType thread_type) {
++  return set_thread_priority(ThreadIdFor(thread_handle),
++                             HaikuPriorityFor(thread_type)) >= B_OK;
++}
++
++void RemoveThreadTypeOverride(
++    PlatformThreadHandle thread_handle,
++    const PlatformPriorityOverride& priority_override_handle,
++    ThreadType initial_thread_type) {
++  if (!priority_override_handle) {
++    return;
++  }
++  set_thread_priority(ThreadIdFor(thread_handle),
++                      HaikuPriorityFor(initial_thread_type));
++}
++
++}  // namespace internal
++
++}  // namespace base
+diff --git a/build/config/compiler/compiler.gni b/build/config/compiler/compiler.gni
+index a312b04c074..fdb44efbebd 100644
+--- a/build/config/compiler/compiler.gni
++++ b/build/config/compiler/compiler.gni
+@@ -296,7 +296,7 @@ if (is_chromeos || (enable_cast_receiver && is_linux)) {
+   # by binary size; disabling frame ptrs for ARM32 builds can save
+   # several MB.
+   enable_frame_pointers = current_cpu != "arm"
+-} else if (is_apple || is_linux) {
++} else if (is_apple || is_linux || is_haiku) {
+   enable_frame_pointers = true
+ } else if (is_win) {
+   # 64-bit Windows ABI doesn't support frame pointers.
+-- 
+2.53.0
+

@@ -1,0 +1,6 @@
+# Pinned commit of x512 libwayland fork ($REFS/wayland-x547, github.com/X547/wayland branch inproc-haiku).
+# Cross-built by build-wayland-server.sh with private SONAMEs (libchromium_wayland_{client,cursor,egl,server}.so.N)
+# so chrome and libchromium_wayland_server_inproc.so always load our bundled copy from ./lib/ and never collide
+# with system HaikuPorts wayland / wayland_server packages.
+# License: MIT (licenses/LICENSE-libwayland-MIT.txt).
+fd5a7bff0454d977b7fa1095512a049dccdcf439

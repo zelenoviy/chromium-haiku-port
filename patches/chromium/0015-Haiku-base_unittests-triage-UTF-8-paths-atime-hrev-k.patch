@@ -1,0 +1,267 @@
+From 240cb77d933449e785c81c1ff2665af3388595fe Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 15:41:03 +0700
+Subject: [PATCH 015/129] Haiku: base_unittests triage (UTF-8 paths, atime,
+ hrev kernel version, MSG_CTRUNC workaround, SO_PEERCRED, small_ctor
+ .init_array, test expectations)
+
+(cherry picked from commit c2ccf3cb570eb40a7c375c99fa0340d94790e213)
+---
+ base/BUILD.gn                                 |  6 +++--
+ base/files/file_proxy_unittest.cc             |  4 ++--
+ base/files/file_unittest.cc                   |  9 +++++---
+ base/files/file_util_unittest.cc              | 13 ++++++++---
+ .../platform_shared_memory_region_unittest.cc |  4 ++--
+ base/posix/unix_domain_socket.cc              | 22 ++++++++++++++++++-
+ base/system/sys_info_posix.cc                 |  6 +++++
+ .../environment_config_unittest.cc            |  7 +++---
+ .../process_memory_dump_unittest.cc           |  4 ++--
+ .../vendor/small_ctor-v0_1/src/lib.rs         |  4 ++++
+ 10 files changed, 61 insertions(+), 18 deletions(-)
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 1474a5a3612..8892203da84 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -1252,7 +1252,8 @@ component("base") {
+ 
+   # Allow more direct string conversions on platforms with native utf8
+   # strings
+-  if (is_apple || is_chromeos || is_castos || is_cast_android || is_fuchsia) {
++  if (is_apple || is_chromeos || is_castos || is_cast_android || is_fuchsia ||
++      is_haiku) {
+     defines += [ "SYSTEM_NATIVE_UTF8" ]
+   }
+ 
+@@ -4552,7 +4553,8 @@ test("base_unittests") {
+ 
+   # Allow more direct string conversions on platforms with native utf8
+   # strings
+-  if (is_apple || is_chromeos || is_castos || is_cast_android || is_fuchsia) {
++  if (is_apple || is_chromeos || is_castos || is_cast_android || is_fuchsia ||
++      is_haiku) {
+     defines += [ "SYSTEM_NATIVE_UTF8" ]
+   }
+ 
+diff --git a/base/files/file_proxy_unittest.cc b/base/files/file_proxy_unittest.cc
+index f87e59df567..194c0e708de 100644
+--- a/base/files/file_proxy_unittest.cc
++++ b/base/files/file_proxy_unittest.cc
+@@ -383,8 +383,8 @@ TEST_F(FileProxyTest, MAYBE_SetTimes) {
+   EXPECT_EQ(static_cast<int>(last_modified_time.InSecondsFSinceUnixEpoch()),
+             static_cast<int>(info.last_modified.InSecondsFSinceUnixEpoch()));
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)
+-  // On Fuchsia, /tmp is noatime
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
++  // On Fuchsia, /tmp is noatime. Haiku's BFS does not store access times.
+   EXPECT_EQ(static_cast<int>(last_accessed_time.InSecondsFSinceUnixEpoch()),
+             static_cast<int>(info.last_accessed.InSecondsFSinceUnixEpoch()));
+ #endif  // BUILDFLAG(IS_FUCHSIA)
+diff --git a/base/files/file_unittest.cc b/base/files/file_unittest.cc
+index 378fe194dc3..644ecbe3e09 100644
+--- a/base/files/file_unittest.cc
++++ b/base/files/file_unittest.cc
+@@ -691,7 +691,9 @@ TEST(FileTest, Length) {
+     EXPECT_EQ(data_to_write[i], data_read[i]);
+   }
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)  // Fuchsia doesn't seem to support big files.
++// Fuchsia doesn't seem to support big files; Haiku's BFS has no sparse files,
++// so this would zero-fill 5 GB.
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+   // Expand the file past the 4 GB limit.
+   const int64_t kBigFileLength = 5'000'000'000;
+   EXPECT_TRUE(file.SetLength(kBigFileLength));
+@@ -950,8 +952,9 @@ TEST(FileTest, TracedValueSupport) {
+             "{is_valid:true,created:true,async:false,error_details:FILE_OK}");
+ }
+ 
+-#if !BUILDFLAG(IS_WIN)
+-// This test is too slow on Windows which ends up with Timeout.
++#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_HAIKU)
++// This test is too slow on Windows which ends up with Timeout. Haiku's BFS has
++// no sparse files either.
+ // Writing to a large offset can be slow on some filesystems if they don't
+ // efficiently support sparse files.
+ TEST(FileTest, ReadWriteDataToLargeOffset) {
+diff --git a/base/files/file_util_unittest.cc b/base/files/file_util_unittest.cc
+index 4de9129b84a..718099ab46f 100644
+--- a/base/files/file_util_unittest.cc
++++ b/base/files/file_util_unittest.cc
+@@ -1689,8 +1689,14 @@ TEST_F(FileUtilTest, DeleteDeep) {
+         HANDLE_EINTR(open(dir_path.value().c_str(), O_DIRECTORY | O_CLOEXEC)));
+     ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+ 
++#if BUILDFLAG(IS_HAIKU)
++    // Haiku's NAME_MAX (256) counts the terminating NUL.
++    constexpr size_t kNameMax = NAME_MAX - 1;
++#else
++    constexpr size_t kNameMax = NAME_MAX;
++#endif
+     for (char c = 'a'; c <= 'z'; ++c) {
+-      const std::string name(NAME_MAX, c);
++      const std::string name(kNameMax, c);
+       ASSERT_EQ(HANDLE_EINTR(mkdirat(fd.get(), name.c_str(), 0777)), 0)
+           << strerror(errno);
+ 
+@@ -4417,7 +4423,7 @@ TEST_F(FileUtilTest, ReadFileToStringWithNamedPipe) {
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)  // Haiku: no /proc
+ TEST_F(FileUtilTest, ReadFileToStringWithProcFileSystem) {
+   FilePath file_path("/proc/cpuinfo");
+   std::string data = "temp";
+@@ -4554,8 +4560,9 @@ TEST_F(FileUtilTest, TouchFile) {
+   ASSERT_TRUE(TouchFile(foobar, access_time, modification_time));
+   File::Info file_info;
+   ASSERT_TRUE(GetFileInfo(foobar, &file_info));
+-#if !BUILDFLAG(IS_FUCHSIA)
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+   // Access time is not supported on Fuchsia, see https://crbug.com/735233.
++  // Haiku's BFS does not store access times.
+   EXPECT_EQ(access_time.ToInternalValue(),
+             file_info.last_accessed.ToInternalValue());
+ #endif
+diff --git a/base/memory/platform_shared_memory_region_unittest.cc b/base/memory/platform_shared_memory_region_unittest.cc
+index ae12600abb7..9587975dae9 100644
+--- a/base/memory/platform_shared_memory_region_unittest.cc
++++ b/base/memory/platform_shared_memory_region_unittest.cc
+@@ -278,7 +278,7 @@ TEST_F(PlatformSharedMemoryRegionTest, TakeOrFailWritable) {
+     auto result = PlatformSharedMemoryRegion::TakeOrFail(
+         region.PassPlatformHandle(), PlatformSharedMemoryRegion::Mode::kUnsafe,
+         region.GetSize(), region.GetGUID());
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     EXPECT_THAT(
+         result,
+         ErrorIs(PlatformSharedMemoryRegion::TakeError::kUnexpectedReadOnlyFd));
+@@ -329,7 +329,7 @@ TEST_F(PlatformSharedMemoryRegionTest, TakeOrFailUnsafe) {
+         region.PassPlatformHandle(),
+         PlatformSharedMemoryRegion::Mode::kWritable, region.GetSize(),
+         region.GetGUID());
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     EXPECT_THAT(result,
+                 ErrorIs(PlatformSharedMemoryRegion::TakeError::kFcntlFailed));
+ #else
+diff --git a/base/posix/unix_domain_socket.cc b/base/posix/unix_domain_socket.cc
+index b1702303517..b8c10f302f6 100644
+--- a/base/posix/unix_domain_socket.cc
++++ b/base/posix/unix_domain_socket.cc
+@@ -184,7 +184,16 @@ ssize_t UnixDomainSocket::RecvMsgWithFlags(int fd,
+     return -1;
+   }
+ 
+-  if (msg_hdr.msg_flags & MSG_CTRUNC) {
++  bool control_truncated = msg_hdr.msg_flags & MSG_CTRUNC;
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku's net stack sets MSG_CTRUNC whenever a message carries no ancillary
++  // data at all (net_socket.cpp, process_ancillary_data with a NULL container),
++  // leaving msg_controllen at 0. Real truncation leaves some control data.
++  if (control_truncated && msg_hdr.msg_controllen == 0) {
++    control_truncated = false;
++  }
++#endif
++  if (control_truncated) {
+     // This can happen if this process is out of FDs and can't receive a FD.
+     LOG(ERROR) << "recvmsg returned MSG_CTRUNC flag, FD exhaustion?";
+     fds->clear();
+@@ -197,6 +206,17 @@ ssize_t UnixDomainSocket::RecvMsgWithFlags(int fd,
+     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pid_size) != 0) {
+       pid = -1;
+     }
++#elif BUILDFLAG(IS_HAIKU)
++    // No SCM_CREDENTIALS on Haiku. Like LOCAL_PEERPID on macOS, SO_PEERCRED
++    // gives the peer that created/connected the socket, not the sender of
++    // this particular message.
++    struct ucred cred = {};
++    socklen_t cred_size = sizeof(cred);
++    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_size) == 0) {
++      pid = cred.pid;
++    } else {
++      pid = -1;
++    }
+ #else
+     // |pid| will legitimately be -1 if we read EOF, so only DCHECK if we
+     // actually received a message.  Unfortunately, Linux allows sending zero
+diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
+index 3d7ed5c87b6..a0c5d63216e 100644
+--- a/base/system/sys_info_posix.cc
++++ b/base/system/sys_info_posix.cc
+@@ -93,8 +93,14 @@ void GetKernelVersionNumbers(int32_t* major_version,
+                              int32_t* bugfix_version) {
+   struct utsname info;
+   CHECK_EQ(uname(&info), 0);
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku's release is "R1~beta6+development"; the only monotonic kernel
++  // version is the hrev in the version string ("hrev60580 Dec  8 2026 ...").
++  int num_read = UNSAFE_TODO(sscanf(info.version, "hrev%d", major_version));
++#else
+   int num_read = UNSAFE_TODO(sscanf(info.release, "%d.%d.%d", major_version,
+                                     minor_version, bugfix_version));
++#endif
+   if (num_read < 1) {
+     *major_version = 0;
+   }
+diff --git a/base/task/thread_pool/environment_config_unittest.cc b/base/task/thread_pool/environment_config_unittest.cc
+index 79caaac6b74..7c8ad1c1c84 100644
+--- a/base/task/thread_pool/environment_config_unittest.cc
++++ b/base/task/thread_pool/environment_config_unittest.cc
+@@ -20,10 +20,11 @@ TEST(ThreadPoolEnvironmentConfig, CanUseBackgroundPriorityForWorker) {
+ #error Platform doesn't match any block
+ #endif
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_ANDROID)
+-  EXPECT_TRUE(CanUseUtilityThreadTypeForWorkerThread());
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CHROMEOS) || \
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_ANDROID) || \
+     BUILDFLAG(IS_HAIKU)
++  // Haiku: any thread may change its own priority, see platform_thread_haiku.cc.
++  EXPECT_TRUE(CanUseUtilityThreadTypeForWorkerThread());
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CHROMEOS)
+   EXPECT_FALSE(CanUseUtilityThreadTypeForWorkerThread());
+ #else
+ #error Platform doesn't match any block
+diff --git a/base/trace_event/process_memory_dump_unittest.cc b/base/trace_event/process_memory_dump_unittest.cc
+index 5b953e0f404..88b66ecf764 100644
+--- a/base/trace_event/process_memory_dump_unittest.cc
++++ b/base/trace_event/process_memory_dump_unittest.cc
+@@ -431,7 +431,7 @@ TEST(ProcessMemoryDumpTest, GuidsTest) {
+   ASSERT_EQ(mad1->guid(), pmd1.GetDumpId("foo"));
+ }
+ 
+-#if BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)  // Haiku: no mincore()
+ // TODO(crbug.com/42050620): Counting resident bytes is not supported on
+ // Fuchsia.
+ #define MAYBE_CountResidentBytes DISABLED_CountResidentBytes
+@@ -485,7 +485,7 @@ TEST(ProcessMemoryDumpTest, MAYBE_CountResidentBytes) {
+   Unmap(memory2);
+ }
+ 
+-#if BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)  // Haiku: no mincore()
+ // TODO(crbug.com/42050620): Counting resident bytes is not supported on
+ // Fuchsia.
+ #define MAYBE_CountResidentBytesInSharedMemory \
+diff --git a/third_party/rust/chromium_crates_io/vendor/small_ctor-v0_1/src/lib.rs b/third_party/rust/chromium_crates_io/vendor/small_ctor-v0_1/src/lib.rs
+index 900a0aabd3b..928782da757 100644
+--- a/third_party/rust/chromium_crates_io/vendor/small_ctor-v0_1/src/lib.rs
++++ b/third_party/rust/chromium_crates_io/vendor/small_ctor-v0_1/src/lib.rs
+@@ -191,6 +191,10 @@ pub fn ctor(args: TokenStream, input: TokenStream) -> TokenStream {
+                                 TokenTree::Ident(Ident::new("target_os", Span::call_site())),
+                                 TokenTree::Punct(Punct::new('=', Spacing::Alone)),
+                                 TokenTree::Literal(Literal::string("android")),
++                                TokenTree::Punct(Punct::new(',', Spacing::Alone)),
++                                TokenTree::Ident(Ident::new("target_os", Span::call_site())),
++                                TokenTree::Punct(Punct::new('=', Spacing::Alone)),
++                                TokenTree::Literal(Literal::string("haiku")),
+                             ],
+                         )),
+                         TokenTree::Punct(Punct::new(',', Spacing::Alone)),
+-- 
+2.53.0
+

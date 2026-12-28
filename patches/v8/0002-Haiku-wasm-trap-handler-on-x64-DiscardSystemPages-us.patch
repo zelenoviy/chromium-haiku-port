@@ -1,0 +1,103 @@
+From ed269d7828eab42cb7f66587910229a386d039a1 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 19:52:21 +0700
+Subject: [PATCH 2/3] Haiku: wasm trap handler on x64; DiscardSystemPages uses
+ MADV_FREE
+
+- trap handler: V8_TRAP_HANDLER_SUPPORTED for Haiku x64, kOobSignal SIGSEGV,
+  registers from struct vregs (uc_mcontext.rip etc.), posix handler sources
+  built for is_haiku. Haiku reports page faults with SEGV_MAPERR/ACCERR, so
+  IsKernelGeneratedSignal() works unchanged. wasm mjsunit: same results as
+  without it; a memory-bound loop is 4x faster (66 -> 16 ms, Linux 15 ms).
+- DiscardSystemPages: Haiku's MADV_DONTNEED is a no-op (vm.cpp TODO), only
+  MADV_FREE gives pages back, so freed V8 pages (also SetPermissions
+  kNoAccess) were never returned to the system.
+
+(cherry picked from commit 207f26e5ea5b1afe33ea1bbf97fa1c34cfdb6b4e)
+
+Informed by the QtWebEngine 5.15 Haiku port (Gerasim Troeglazov): the wasm
+  trap handler on Haiku x64.
+---
+ BUILD.gn                                 | 2 +-
+ src/base/platform/platform-posix.cc      | 3 +++
+ src/trap-handler/handler-inside-posix.cc | 3 +++
+ src/trap-handler/handler-inside-posix.h  | 4 ++--
+ src/trap-handler/trap-handler.h          | 2 +-
+ 5 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/BUILD.gn b/BUILD.gn
+index fa7c3d47c75..892d280746b 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -7166,7 +7166,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+       # iOS Xcode simulator builds run on an x64 target. iOS and macOS are both
+       # based on Darwin and thus POSIX-compliant to a similar degree.
+       if (is_linux || is_chromeos || is_mac || is_ios ||
+-          target_os == "freebsd") {
++          target_os == "freebsd" || is_haiku) {
+         sources += [
+           "src/trap-handler/handler-inside-posix.cc",
+           "src/trap-handler/handler-outside-posix.cc",
+diff --git a/src/base/platform/platform-posix.cc b/src/base/platform/platform-posix.cc
+index ff13a6ac6ef..c9ad4f205d5 100644
+--- a/src/base/platform/platform-posix.cc
++++ b/src/base/platform/platform-posix.cc
+@@ -671,6 +671,9 @@ bool OS::DiscardSystemPages(void* address, size_t size) {
+   if (ret != 0 && errno == EINVAL) {
+     ret = madvise(reinterpret_cast<caddr_t>(address), size, MADV_DONTNEED);
+   }
++#elif defined(V8_OS_HAIKU)
++  // Haiku's MADV_DONTNEED is a no-op; only MADV_FREE gives the pages back.
++  int ret = madvise(address, size, MADV_FREE);
+ #else
+   int ret = madvise(address, size, MADV_DONTNEED);
+ #endif
+diff --git a/src/trap-handler/handler-inside-posix.cc b/src/trap-handler/handler-inside-posix.cc
+index e9e1f0ca882..201c24f93c4 100644
+--- a/src/trap-handler/handler-inside-posix.cc
++++ b/src/trap-handler/handler-inside-posix.cc
+@@ -62,6 +62,9 @@ namespace trap_handler {
+ #define CONTEXT_REG(reg, REG) &uc->uc_mcontext->__ss.__##reg
+ #elif V8_OS_FREEBSD
+ #define CONTEXT_REG(reg, REG) &uc->uc_mcontext.mc_##reg
++#elif V8_OS_HAIKU
++// Haiku: mcontext_t is struct vregs with plain lowercase register names.
++#define CONTEXT_REG(reg, REG) &uc->uc_mcontext.reg
+ #else
+ #error "Unsupported platform."
+ #endif
+diff --git a/src/trap-handler/handler-inside-posix.h b/src/trap-handler/handler-inside-posix.h
+index 745e92d501d..c381782365a 100644
+--- a/src/trap-handler/handler-inside-posix.h
++++ b/src/trap-handler/handler-inside-posix.h
+@@ -13,12 +13,12 @@ namespace v8 {
+ namespace internal {
+ namespace trap_handler {
+ 
+-#if V8_OS_LINUX || V8_OS_FREEBSD
++#if V8_OS_LINUX || V8_OS_FREEBSD || V8_OS_HAIKU
+ constexpr int kOobSignal = SIGSEGV;
+ #elif V8_OS_DARWIN
+ constexpr int kOobSignal = SIGBUS;
+ #else
+-#error Posix trap handlers are only supported on Linux, MacOSX and FreeBSD.
++#error Posix trap handlers are only supported on Linux, MacOSX, FreeBSD and Haiku.
+ #endif
+ 
+ void HandleSignal(int signum, siginfo_t* info, void* context);
+diff --git a/src/trap-handler/trap-handler.h b/src/trap-handler/trap-handler.h
+index fa4fc80c9c2..bac3dccf749 100644
+--- a/src/trap-handler/trap-handler.h
++++ b/src/trap-handler/trap-handler.h
+@@ -18,7 +18,7 @@ namespace v8::internal::trap_handler {
+ // X64 on Linux, Windows, MacOS, FreeBSD.
+ #if V8_HOST_ARCH_X64 && V8_TARGET_ARCH_X64 &&                        \
+     ((V8_OS_LINUX && !V8_OS_ANDROID) || V8_OS_WIN || V8_OS_DARWIN || \
+-     V8_OS_FREEBSD)
++     V8_OS_FREEBSD || V8_OS_HAIKU)
+ #define V8_TRAP_HANDLER_SUPPORTED true
+ // Arm64 native on Linux, Windows, MacOS.
+ #elif V8_TARGET_ARCH_ARM64 && V8_HOST_ARCH_ARM64 && \
+-- 
+2.53.0
+

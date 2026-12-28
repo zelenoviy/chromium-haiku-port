@@ -1,0 +1,33 @@
+# build outputs and scratch
+out/
+tests-libcxx/out/
+gn-work/default-ninja-before/
+*.o
+*.a
+*.so
+*.log
+# test binaries built in tests/
+tests/hello_c
+tests/hello_cpp
+tests/threads
+tests/usemylib
+tests/usemylib_norpath
+# scratch output of tools/build-k0.sh
+scratch/
+# local test results (JSON/logs from run-gtest-in-guest.sh; the runner uses them as baseline)
+results/
+# small Haiku repro programs: keep sources, ignore binaries
+tests/crashstat/cs
+tests/monotonic/mono
+tests/utime/ut
+tests/rlimit/rl
+tests/getcwd/gc
+tests/shm/shmprobe
+tests/shm/fdmax
+tests/nodemon/nodemon
+tests/out/
+__pycache__/
+# local-only copy of the original internal documentation
+/docs-internal/
+# local-only tests and soak checks
+/tests/

@@ -1,0 +1,225 @@
+From bccf3f80db5d9c1f2b88c5f62cd8ee8345f4d1ce Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:56:10 +0700
+Subject: [PATCH 074/129] Haiku: platform branches round 2 (crash keys, frame
+ view, DM token, strings, key systems, shortcuts, actions)
+
+- crash_keys.cc: AppendStringAnnotationsCommandLineSwitch is a no-op without USE_CRASHPAD_ANNOTATION (stub crash keys have no Value()); FreeBSD cuts the function out and its callers; we keep the symbol.
+- browser_frame_view_factory_views: Haiku uses the Linux frame views (server decoration under x512, patch 0055).
+- chrome_browser_cloud_management_controller_desktop: BrowserDMTokenStorageLinux.
+- chrome_action_id.h: kUseSystemTitleBar/kRestoreWindow as on Linux.
+- password_credential_ui_controller, relaunch_chrome_banner, motherboard, icon_badging: Linux branch.
+- ui/accessibility: WasmTtsEngineAutoInstallDisabled feature on Haiku.
+- chrome_content_renderer_client: Run({}, {}): GetSupportedKeySystemsCB takes two arguments; the else branch never compiled without library CDMs (also a Linux build with widevine off; candidate for UPSTREAM).
+
+Informed by FreeBSD ports www/chromium: crash_keys handling.
+---
+ .../chrome_browser_cloud_management_controller_desktop.cc   | 6 +++---
+ chrome/browser/shortcuts/icon_badging.cc                    | 2 +-
+ chrome/browser/ui/actions/chrome_action_id.h                | 2 +-
+ .../ui/views/frame/browser_frame_view_factory_views.cc      | 6 +++---
+ .../notification_cards/relaunch_chrome_banner.cc            | 4 ++--
+ .../browser/webauthn/password_credential_ui_controller.cc   | 2 +-
+ chrome/common/crash_keys.cc                                 | 5 +++++
+ chrome/renderer/chrome_content_renderer_client.cc           | 3 ++-
+ components/metrics/motherboard.cc                           | 2 +-
+ ui/accessibility/accessibility_features.cc                  | 2 +-
+ ui/accessibility/accessibility_features.h                   | 2 +-
+ 11 files changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc b/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc
+index 02a188163c0..bf2533ec446 100644
+--- a/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc
++++ b/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc
+@@ -60,9 +60,9 @@
+ #include "chrome/browser/policy/browser_dm_token_storage_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_CHROMEOS)
+ #include "chrome/browser/policy/browser_dm_token_storage_linux.h"
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "chrome/browser/policy/browser_dm_token_storage_win.h"
+@@ -117,7 +117,7 @@ void ChromeBrowserCloudManagementControllerDesktop::
+ 
+ #if BUILDFLAG(IS_MAC)
+   storage_delegate = std::make_unique<BrowserDMTokenStorageMac>();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_CHROMEOS)
+   storage_delegate = std::make_unique<BrowserDMTokenStorageLinux>();
+ #elif BUILDFLAG(IS_WIN)
+   storage_delegate = std::make_unique<BrowserDMTokenStorageWin>();
+diff --git a/chrome/browser/shortcuts/icon_badging.cc b/chrome/browser/shortcuts/icon_badging.cc
+index 35cd2cb10bf..e5b06d2f012 100644
+--- a/chrome/browser/shortcuts/icon_badging.cc
++++ b/chrome/browser/shortcuts/icon_badging.cc
+@@ -58,7 +58,7 @@ enum class BadgeSize {
+ constexpr ShortcutSize kSizesNeededForShortcutCreation[] = {
+     ShortcutSize::k16, ShortcutSize::k32, ShortcutSize::k128,
+     ShortcutSize::k256, ShortcutSize::k512};
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ constexpr ShortcutSize kSizesNeededForShortcutCreation[] = {ShortcutSize::k32,
+                                                             ShortcutSize::k128};
+ #elif BUILDFLAG(IS_WIN)
+diff --git a/chrome/browser/ui/actions/chrome_action_id.h b/chrome/browser/ui/actions/chrome_action_id.h
+index 04e31117fcf..65315911882 100644
+--- a/chrome/browser/ui/actions/chrome_action_id.h
++++ b/chrome/browser/ui/actions/chrome_action_id.h
+@@ -299,7 +299,7 @@
+   E(kActionVisitDesktopOfLruUser4, IDC_VISIT_DESKTOP_OF_LRU_USER_4) \
+   E(kActionVisitDesktopOfLruUser5, IDC_VISIT_DESKTOP_OF_LRU_USER_5) \
+   E(kActionMoveToDesksSubmenu)
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #define CHROME_PLATFORM_SPECIFIC_ACTION_IDS \
+   E(kUseSystemTitleBar, IDC_USE_SYSTEM_TITLE_BAR) \
+   E(kRestoreWindow, IDC_RESTORE_WINDOW)
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view_factory_views.cc b/chrome/browser/ui/views/frame/browser_frame_view_factory_views.cc
+index 7752581d8c6..b5b098b1e99 100644
+--- a/chrome/browser/ui/views/frame/browser_frame_view_factory_views.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_factory_views.cc
+@@ -16,7 +16,7 @@
+ #include "chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #include "chrome/browser/ui/views/frame/browser_frame_view_layout_linux.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view_layout_linux_native.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view_linux.h"
+@@ -31,7 +31,7 @@ namespace chrome {
+ 
+ namespace {
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ std::unique_ptr<OpaqueBrowserFrameView> CreateOpaqueBrowserFrameViewLinux(
+     BrowserWidget* widget,
+     BrowserView* browser_view) {
+@@ -91,7 +91,7 @@ std::unique_ptr<BrowserFrameView> CreateBrowserFrameViewLinux(
+ 
+   return opaque_browser_view;
+ }
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ #if BUILDFLAG(IS_WIN)
+ std::unique_ptr<BrowserFrameView> CreateBrowserFrameViewWin(
+diff --git a/chrome/browser/ui/webui/password_manager/notification_cards/relaunch_chrome_banner.cc b/chrome/browser/ui/webui/password_manager/notification_cards/relaunch_chrome_banner.cc
+index 1cd02b7bf67..2f89baa0b93 100644
+--- a/chrome/browser/ui/webui/password_manager/notification_cards/relaunch_chrome_banner.cc
++++ b/chrome/browser/ui/webui/password_manager/notification_cards/relaunch_chrome_banner.cc
+@@ -44,7 +44,7 @@ std::u16string RelaunchChromeBanner::GetTitle() const {
+   return l10n_util::GetStringUTF16(
+ #if BUILDFLAG(IS_MAC)
+       IDS_PASSWORD_MANAGER_UI_RELAUNCH_CHROME_PROMO_CARD_TITLE
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+       IDS_PASSWORD_MANAGER_UI_RELAUNCH_CHROME_PROMO_CARD_TITLE_LINUX
+ #endif
+   );
+@@ -54,7 +54,7 @@ std::u16string RelaunchChromeBanner::GetDescription() const {
+   return l10n_util::GetStringUTF16(
+ #if BUILDFLAG(IS_MAC)
+       IDS_PASSWORD_MANAGER_UI_RELAUNCH_CHROME_PROMO_CARD_DESCRIPTION
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+       IDS_PASSWORD_MANAGER_UI_RELAUNCH_CHROME_PROMO_CARD_DESCRIPTION_LINUX
+ #endif
+   );
+diff --git a/chrome/browser/webauthn/password_credential_ui_controller.cc b/chrome/browser/webauthn/password_credential_ui_controller.cc
+index 3f903bb0292..575edf1648b 100644
+--- a/chrome/browser/webauthn/password_credential_ui_controller.cc
++++ b/chrome/browser/webauthn/password_credential_ui_controller.cc
+@@ -26,7 +26,7 @@ using content::WebContents;
+ namespace {
+ 
+ std::u16string GetAuthenticationMessage(std::string_view rp_id) {
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   return u"";
+ #else
+   return l10n_util::GetStringFUTF16(IDS_PASSWORD_MANAGER_FILLING_REAUTH,
+diff --git a/chrome/common/crash_keys.cc b/chrome/common/crash_keys.cc
+index 523879a76b6..ef872f977d6 100644
+--- a/chrome/common/crash_keys.cc
++++ b/chrome/common/crash_keys.cc
+@@ -127,6 +127,10 @@ void AllocateCrashKeyInBrowserAndChildren(std::string_view key,
+ }
+ 
+ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
++#if !BUILDFLAG(USE_CRASHPAD_ANNOTATION)
++  // Haiku: crash keys are stubs without Value() (docs/deferred.md "Crashpad in chrome").
++  return;
++#else
+   std::string string_annotations;
+   for (const auto& crash_key : GetCommandLineStringAnnotations()) {
+     if (!string_annotations.empty()) {
+@@ -139,6 +143,7 @@ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
+     return;
+   }
+   command_line->AppendSwitchASCII(kStringAnnotationsSwitch, string_annotations);
++#endif  // !BUILDFLAG(USE_CRASHPAD_ANNOTATION)
+ }
+ 
+ void SetCrashKeysFromCommandLine(const base::CommandLine& command_line) {
+diff --git a/chrome/renderer/chrome_content_renderer_client.cc b/chrome/renderer/chrome_content_renderer_client.cc
+index 42af7dae2cf..100cbc84985 100644
+--- a/chrome/renderer/chrome_content_renderer_client.cc
++++ b/chrome/renderer/chrome_content_renderer_client.cc
+@@ -1480,7 +1480,8 @@ ChromeContentRendererClient::GetSupportedKeySystems(
+ #if BUILDFLAG(ENABLE_LIBRARY_CDMS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+   return GetChromeKeySystems(render_frame, std::move(cb));
+ #else
+-  std::move(cb).Run({});
++  // The callback takes (key systems, pending key systems); there are no CDMs here.
++  std::move(cb).Run({}, {});
+   return nullptr;
+ #endif
+ }
+diff --git a/components/metrics/motherboard.cc b/components/metrics/motherboard.cc
+index 15b2786aaec..1502619e617 100644
+--- a/components/metrics/motherboard.cc
++++ b/components/metrics/motherboard.cc
+@@ -34,7 +34,7 @@ struct MotherboardDetails {
+   std::optional<Motherboard::BiosType> bios_type;
+ };
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ using base::FilePath;
+ using base::PathExists;
+ using base::ReadFileToString;
+diff --git a/ui/accessibility/accessibility_features.cc b/ui/accessibility/accessibility_features.cc
+index a4de1d38ba3..1d557d844d7 100644
+--- a/ui/accessibility/accessibility_features.cc
++++ b/ui/accessibility/accessibility_features.cc
+@@ -462,7 +462,7 @@ bool IsMacAccessibilityTextOperationEnabled() {
+ }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ BASE_FEATURE(kWasmTtsEngineAutoInstallDisabled,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ bool IsWasmTtsEngineAutoInstallDisabled() {
+diff --git a/ui/accessibility/accessibility_features.h b/ui/accessibility/accessibility_features.h
+index f7486b782bc..8efe869a13a 100644
+--- a/ui/accessibility/accessibility_features.h
++++ b/ui/accessibility/accessibility_features.h
+@@ -387,7 +387,7 @@ AX_BASE_EXPORT BASE_DECLARE_FEATURE(kMacAccessibilityTextOperation);
+ AX_BASE_EXPORT bool IsMacAccessibilityTextOperationEnabled();
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ // Disable the wasm tts engine component to use dev version local extension
+ // files.
+ AX_BASE_EXPORT BASE_DECLARE_FEATURE(kWasmTtsEngineAutoInstallDisabled);
+-- 
+2.53.0
+

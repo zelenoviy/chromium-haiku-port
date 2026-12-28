@@ -1,0 +1,36 @@
+From 23ebef7bc133da0658deb683ff481c7d2cf6f23e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 15:42:28 +0700
+Subject: [PATCH 102/129] Haiku: default download directory ~/Downloads
+
+Haiku has no xdg user-dirs, so DIR_DEFAULT_DOWNLOADS (GetXDGUserDirectory
+"DOWNLOAD") resolves to the home directory and downloads landed in
+/boot/home. Treat the home directory as a dangerous download path on Haiku
+as on Linux, so DownloadPrefs falls back to DIR_DEFAULT_DOWNLOADS_SAFE
+(~/Downloads, /boot/home/Downloads), which the first download creates.
+
+Informed by FreeBSD ports www/chromium (download_prefs.cc: IS_BSD in
+DownloadPathIsDangerous()).
+---
+ chrome/browser/download/download_prefs.cc | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/browser/download/download_prefs.cc b/chrome/browser/download/download_prefs.cc
+index c656e7b67a7..114155a9f9d 100644
+--- a/chrome/browser/download/download_prefs.cc
++++ b/chrome/browser/download/download_prefs.cc
+@@ -81,7 +81,10 @@ namespace {
+ // Consider downloads 'dangerous' if they go to the home directory on Linux and
+ // to the desktop on any platform.
+ bool DownloadPathIsDangerous(const base::FilePath& download_path) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++// Haiku: no xdg user-dirs, so DIR_DEFAULT_DOWNLOADS resolves to the home
++// directory; this sends it to DIR_DEFAULT_DOWNLOADS_SAFE (~/Downloads, created
++// by the first download) as on Linux (FreeBSD does the same for IS_BSD).
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   base::FilePath home_dir = base::GetHomeDir();
+   if (download_path == home_dir) {
+     return true;
+-- 
+2.53.0
+

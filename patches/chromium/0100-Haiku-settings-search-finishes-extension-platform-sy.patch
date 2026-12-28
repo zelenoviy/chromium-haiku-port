@@ -1,0 +1,73 @@
+From 218233a2d69fb6576462acc38fcb43173f6d2d1c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 14:44:57 +0700
+Subject: [PATCH 100/129] Haiku: settings search finishes (extension platform,
+ system_theme pref)
+
+The chrome://settings search spinner never stopped: sections threw while
+rendering. chrome.autofillPrivate was undefined because
+Feature::GetCurrentPlatform() returned UNSPECIFIED_PLATFORM on Haiku, so
+every API limited to desktop platforms was hidden; and the WebUI (built with
+its is_linux branches) asserted on the missing pref
+extensions.theme.system_theme. Map Haiku to LINUX_PLATFORM and register the
+pref (always kDefault) plus its settingsPrivate allowlist entry.
+
+Informed by FreeBSD ports www/chromium (feature.cc: IS_BSD -> LINUX_PLATFORM).
+---
+ .../browser/extensions/api/settings_private/prefs_util.cc  | 4 ++++
+ chrome/browser/themes/theme_service.cc                     | 7 +++++++
+ extensions/common/features/feature.cc                      | 5 +++++
+ 3 files changed, 16 insertions(+)
+
+diff --git a/chrome/browser/extensions/api/settings_private/prefs_util.cc b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+index a2ab7ec45e0..7fc37e65c27 100644
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -323,6 +323,10 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
+   (*s_allowlist)[themes::kPolicyThemeColor] = settings_api::PrefType::kNumber;
+ #if BUILDFLAG(IS_LINUX)
+   (*s_allowlist)[::prefs::kSystemTheme] = settings_api::PrefType::kNumber;
++#elif BUILDFLAG(IS_HAIKU)
++  // Registered in ThemeService for the settings WebUI (always kDefault).
++  (*s_allowlist)["extensions.theme.system_theme"] =
++      settings_api::PrefType::kNumber;
+ #endif
+   (*s_allowlist)[::prefs::kHomePage] = settings_api::PrefType::kUrl;
+   (*s_allowlist)[::prefs::kHomePageIsNewTabPage] =
+diff --git a/chrome/browser/themes/theme_service.cc b/chrome/browser/themes/theme_service.cc
+index a52a48802bd..f0f4d297705 100644
+--- a/chrome/browser/themes/theme_service.cc
++++ b/chrome/browser/themes/theme_service.cc
+@@ -318,6 +318,13 @@ void ThemeService::RegisterProfilePrefs(
+ #if BUILDFLAG(IS_LINUX)
+   registry->RegisterIntegerPref(prefs::kSystemTheme,
+                                 static_cast<int>(ui::GetDefaultSystemTheme()));
++#elif BUILDFLAG(IS_HAIKU)
++  // The settings WebUI (built with its is_linux branches) reads this pref and
++  // stops rendering when it is missing. Haiku has no GTK/Qt theme to pick.
++  // prefs::kSystemTheme is declared for Linux only (pref_names.h is included
++  // almost everywhere, so it is not touched).
++  registry->RegisterIntegerPref("extensions.theme.system_theme",
++                                static_cast<int>(ui::SystemTheme::kDefault));
+ #endif
+   registry->RegisterFilePathPref(prefs::kCurrentThemePackFilename,
+                                  base::FilePath());
+diff --git a/extensions/common/features/feature.cc b/extensions/common/features/feature.cc
+index d506fb6d19c..435c3244f7e 100644
+--- a/extensions/common/features/feature.cc
++++ b/extensions/common/features/feature.cc
+@@ -29,6 +29,11 @@ Feature::Platform Feature::GetCurrentPlatform() {
+   return WIN_PLATFORM;
+ #elif BUILDFLAG(ENABLE_DESKTOP_ANDROID_EXTENSIONS)
+   return DESKTOP_ANDROID_PLATFORM;
++#elif BUILDFLAG(IS_HAIKU)
++  // Haiku builds the desktop Linux feature set (WebUI is built with is_linux
++  // branches too), so APIs listed for "linux" (autofillPrivate, ...) must be
++  // available, as the FreeBSD port does for IS_BSD.
++  return LINUX_PLATFORM;
+ #else
+   return UNSPECIFIED_PLATFORM;
+ #endif
+-- 
+2.53.0
+

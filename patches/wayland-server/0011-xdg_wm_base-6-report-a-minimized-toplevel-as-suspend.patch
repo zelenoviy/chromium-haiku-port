@@ -1,0 +1,241 @@
+From fb27e133fbfc22bb5ff7787342592efd981b756a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 16 Dec 2026 19:52:56 +0700
+Subject: [PATCH] xdg_wm_base 6: report a minimized toplevel as suspended, and
+ send key repeat
+
+Chromium binds xdg_wm_base at min(advertised, 6) and only then reads the
+suspended state. A minimized BWindow was invisible to the client, so the
+page kept painting. Versions 4, 5 and 6 add no requests; configure_bounds
+and wm_capabilities stay optional and are not sent.
+
+wl_keyboard.repeat_info is taken from get_key_repeat_rate/delay. The
+Keyboard slider is not characters per second: the virtio driver waits
+10000000/rate microseconds, so the Wayland rate is slider/10 (default
+250 becomes 25/s) and the delay is microseconds/1000 (default 500 ms).
+---
+ HaikuSeat.cpp          | 41 +++++++++++++++++++++++++++++++++++++++++
+ HaikuSeat.h            |  4 ++++
+ HaikuXdgActivation.cpp |  2 ++
+ HaikuXdgShell.cpp      |  7 ++++++-
+ HaikuXdgToplevel.cpp   | 40 ++++++++++++++++++++++++++++++++++++++--
+ HaikuXdgToplevel.h     |  7 +++++++
+ 6 files changed, 98 insertions(+), 3 deletions(-)
+
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index 59df2c2..dcf1a5a 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -483,6 +483,8 @@ void HaikuSeatGlobal::SetKeyboardFocus(HaikuSurface *surface, bool setFocus)
+ 				if (keyboard->Client() != surface->Client()) continue;
+ 				keyboard->SendEnter(NextSerial(), surface->ToResource(), &keys);
+ 			}
++			// Re-read on focus so a Keyboard pref change is picked up without a watcher.
++			SendKeyRepeatInfo();
+ 			if (fTextInput != NULL) {
+ 				fTextInput->Enter(surface);
+ 			}
+@@ -924,6 +926,44 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 	return false;
+ }
+ 
++void HaikuSeatGlobal::SendKeyRepeatInfo(HaikuKeyboard* only)
++{
++	// get_key_repeat_rate returns the Keyboard preference slider (20..300, default 250).
++	// The virtio keyboard turns that into a period of 10000000/rate microseconds, so
++	// characters per second is rate/10. get_key_repeat_delay is microseconds (default 500000).
++	// wl_keyboard.repeat_info wants characters per second and a delay in milliseconds.
++	// A new wl_keyboard (only != NULL) has never heard the event, so it is always sent.
++	// On focus (only == NULL) resend only when the settings changed.
++	int32 rate = 250;
++	bigtime_t delay = 500000;
++	if (get_key_repeat_rate(&rate) != B_OK || rate < 20 || rate > 300)
++		rate = 250;
++	if (get_key_repeat_delay(&delay) != B_OK || delay < 0)
++		delay = 500000;
++	int32 rateCps = rate / 10;
++	if (rateCps < 1)
++		rateCps = 1;
++	int32 delayMs = (int32)(delay / 1000);
++	if (delayMs < 0)
++		delayMs = 0;
++	bool changed = rateCps != fRepeatRate || delayMs != fRepeatDelay;
++	fRepeatRate = rateCps;
++	fRepeatDelay = delayMs;
++	if (only != NULL) {
++		if (only->Version() >= 4)
++			only->SendRepeatInfo(rateCps, delayMs);
++		return;
++	}
++	if (!changed)
++		return;
++	for (HaikuKeyboard *keyboard = fKeyboardIfaces.First(); keyboard != NULL; keyboard = fKeyboardIfaces.GetNext(keyboard)) {
++		// repeat_info exists since wl_keyboard version 4. The seat is advertised at version 8.
++		if (keyboard->Version() < 4)
++			continue;
++		keyboard->SendRepeatInfo(rateCps, delayMs);
++	}
++}
++
+ void HaikuSeatGlobal::UpdateKeymap()
+ {
+ 	int fd;
+@@ -970,6 +1010,7 @@ void HaikuSeat::HandleGetKeyboard(uint32_t id)
+ 	fGlobal->fKeyboardIfaces.Insert(keyboard);
+ 
+ 	fGlobal->UpdateKeymap();
++	fGlobal->SendKeyRepeatInfo(keyboard);
+ 
+ 	uint32_t currentModifiers = FromHaikuModifiers(modifiers());
+ 	keyboard->SendModifiers(fGlobal->NextSerial(), currentModifiers, 0, 0, 0);
+diff --git a/HaikuSeat.h b/HaikuSeat.h
+index 44d7919..180cf7a 100644
+--- a/HaikuSeat.h
++++ b/HaikuSeat.h
+@@ -84,6 +84,10 @@ private:
+ 	HaikuSurface *fKeyboardFocus{};
+ 	uint32 fOldMouseBtns{};
+ 	Track fTrack;
++	// Last wl_keyboard.repeat_info sent. Haiku slider units are converted in SendKeyRepeatInfo.
++	int32 fRepeatRate = -1;
++	int32 fRepeatDelay = -1;
++	void SendKeyRepeatInfo(HaikuKeyboard* only = nullptr);
+ 	// Toplevel drag only. Concluded: do not re-enter trackDrag while the button is still down.
+ 	// SuppressDrop: the WasDropped of that same gesture is not a wl_data_device.drop.
+ 	// Cleared on mouse-up (concluded) and on that WasDropped, or when a later drag starts.
+diff --git a/HaikuXdgActivation.cpp b/HaikuXdgActivation.cpp
+index 05b61bb..7458e89 100644
+--- a/HaikuXdgActivation.cpp
++++ b/HaikuXdgActivation.cpp
+@@ -104,6 +104,8 @@ void HaikuXdgActivation::HandleActivate(const char *token, struct wl_resource *_
+ 	if (locked->IsMinimized())
+ 		locked->Minimize(false);
+ 	locked->Activate(true);
++	// Wayland thread. Clear suspended after the BWindow is shown again.
++	toplevel->SetSuspended(false);
+ }
+ 
+ 
+diff --git a/HaikuXdgShell.cpp b/HaikuXdgShell.cpp
+index bdf16e6..2c0ee2a 100644
+--- a/HaikuXdgShell.cpp
++++ b/HaikuXdgShell.cpp
+@@ -9,7 +9,12 @@
+ 
+ #include <stdio.h>
+ 
+-#define WM_BASE_VERSION 3
++// Version 6 is the first that has xdg_toplevel state suspended. Chromium on
++// this branch binds min(advertised, 6) and only reads suspended at version >= 6.
++// Requests added in versions 3..6 (positioner reactive/parent size, popup
++// reposition) are already implemented. configure_bounds and wm_capabilities are
++// optional events; clients ignore their absence.
++#define WM_BASE_VERSION 6
+ 
+ static void Assert(bool cond) {if (!cond) abort();}
+ 
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index bada459..8567309 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -356,6 +356,14 @@ void WaylandWindow::DispatchMessage(BMessage *msg, BHandler *target)
+ 		ApplyDragOps();
+ 		return;
+ 	}
++	// Deskbar and the app_server deliver minimize/restore as B_MINIMIZE. BWindow::Minimize
++	// is not virtual, so this is the hook for a user toggle. set_minimized and
++	// xdg_activation call Minimize() directly and update suspended themselves.
++	if (msg->what == B_MINIMIZE && fToplevel != NULL) {
++		BWindow::DispatchMessage(msg, target);
++		fToplevel->SetSuspendedFromWindowThread(IsMinimized());
++		return;
++	}
+ 	switch (msg->what) {
+ 	case B_KEY_UP:
+ 	case B_UNMAPPED_KEY_UP:
+@@ -406,7 +414,7 @@ void WaylandWindow::UpdateRefreshRate()
+ 
+ void HaikuXdgToplevel::DoSendConfigure()
+ {
+-	uint32_t stateArray[3];
++	uint32_t stateArray[4];
+ 	struct wl_array state {
+ 		.size = 0,
+ 		.alloc = sizeof(stateArray),
+@@ -416,12 +424,37 @@ void HaikuXdgToplevel::DoSendConfigure()
+ 
+ 	if (fState.maximized ) {*p++ = XdgToplevel::stateMaximized;}
+ 	if (fState.fullscreen) {*p++ = XdgToplevel::stateFullscreen;}
+-	if (fState.activated ) {*p++ = XdgToplevel::stateActivated;}
++	// Chromium treats an activated configure as "the compositor undid minimize".
++	// A minimized window must not be reported activated, or the client shows it again.
++	if (fState.activated && !fState.suspended) {*p++ = XdgToplevel::stateActivated;}
++	// state suspended exists since xdg_wm_base version 6. Older binds must not see it.
++	if (fState.suspended && Version() >= 6) {*p++ = XdgToplevel::stateSuspended;}
+ 
+ 	state.size = (uint8_t*)p - (uint8_t*)state.data;
+ 	SendConfigure(fWidth, fHeight, &state);
+ }
+ 
++void HaikuXdgToplevel::SetSuspended(bool suspended)
++{
++	// Caller holds the wayland looper lock.
++	if ((bool)fState.suspended == suspended && !(suspended && fState.activated))
++		return;
++	fState.suspended = suspended;
++	if (suspended)
++		fState.activated = false;
++	DoSendConfigure();
++	if (fXdgSurface != NULL)
++		fXdgSurface->SendConfigure(fXdgSurface->NextSerial());
++}
++
++void HaikuXdgToplevel::SetSuspendedFromWindowThread(bool suspended)
++{
++	if (fWindow == NULL)
++		return;
++	WaylandEnv env(fWindow);
++	SetSuspended(suspended);
++}
++
+ void HaikuXdgToplevel::HandleSetParent(struct wl_resource *_parent)
+ {
+ 	// TODO: update root window when parent window is closed
+@@ -573,6 +606,9 @@ void HaikuXdgToplevel::HandleSetMinimized()
+ 	// through xdg_activation_v1 (HaikuXdgActivation.cpp).
+ 	SetHitMinimized(true);
+ 	fWindow->Minimize(true);
++	// Wayland thread already holds the wayland lock. Tell the client the toplevel is suspended
++	// so it stops painting. Restore comes from B_MINIMIZE(false) or xdg_activation.
++	SetSuspended(true);
+ }
+ 
+ void HaikuXdgToplevel::SetHitViewOrigin(float x, float y)
+diff --git a/HaikuXdgToplevel.h b/HaikuXdgToplevel.h
+index cee4f0e..07f1677 100644
+--- a/HaikuXdgToplevel.h
++++ b/HaikuXdgToplevel.h
+@@ -36,6 +36,9 @@ private:
+ 			uint32_t maximized: 1;
+ 			uint32_t fullscreen: 1;
+ 			uint32_t activated: 1;
++			// xdg_toplevel state suspended (since xdg_wm_base v6). Set while the
++			// BWindow is minimized. There is no xdg minimized state.
++			uint32_t suspended: 1;
+ 		};
+ 		uint32_t val;
+ 	} fState {};
+@@ -79,6 +82,10 @@ public:
+ 	void MinSize(int32_t &width, int32_t &height) {width = fMinWidth; height = fMinHeight;}
+ 	void MaxSize(int32_t &width, int32_t &height) {width = fMaxWidth; height = fMaxHeight;}
+ 	void DoSendConfigure();
++	// Wayland thread, wayland looper already locked.
++	void SetSuspended(bool suspended);
++	// Window thread, this window's lock held.
++	void SetSuspendedFromWindowThread(bool suspended);
+ 
+ 	void HandleSetParent(struct wl_resource *parent) override;
+ 	void HandleSetTitle(const char *title) override;
+-- 
+2.53.0
+

@@ -1,0 +1,277 @@
+From 81582b54ffb616e3f57fd44dc7feede8b5807322 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 21 Dec 2026 10:19:11 +0700
+Subject: [PATCH 113/129] Haiku: Settings without the background-mode toggle
+ and GTK/Qt themes, window icon menu in Chrome's own frame
+
+Settings:
+- chrome/common/features.gni passes enable_background_mode and is_haiku to
+  grit. The "Continue running background apps when Google Chrome is closed"
+  toggle on the System page is shown only when enable_background_mode is
+  true; Haiku builds with it false, so the toggle that did nothing is gone.
+- Appearance: the GTK / Qt / classic theme choices are Linux-only
+  (is_linux and not is_haiku); Haiku gets the non-Linux layout with
+  "Reset to default theme", as the other non-Linux platforms.
+
+Chrome's own frame:
+- OpaqueBrowserFrameView::WindowIconPressed() and menu_runner_ now also
+  cover IS_HAIKU, so a click on the window icon opens the system menu
+  (restore, minimize, maximize, close), as on Linux.
+---
+ chrome/app/settings_strings.grdp              |  4 ++--
+ .../appearance_browser_proxy.ts               |  4 ++--
+ .../appearance_page/appearance_page.html.ts   |  4 ++--
+ .../appearance_page/appearance_page.ts        | 20 +++++++++----------
+ .../settings/system_page/system_page.html.ts  |  2 +-
+ .../views/frame/opaque_browser_frame_view.cc  |  4 ++--
+ .../views/frame/opaque_browser_frame_view.h   |  2 +-
+ .../settings_localized_strings_provider.cc    |  4 ++--
+ chrome/common/features.gni                    |  2 ++
+ 9 files changed, 24 insertions(+), 22 deletions(-)
+
+diff --git a/chrome/app/settings_strings.grdp b/chrome/app/settings_strings.grdp
+index 3bea0f2645b..f2c6e13e698 100644
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -269,7 +269,7 @@
+         Theme
+       </message>
+     </if>
+-    <if expr="is_linux">
++    <if expr="is_linux and not is_haiku">
+       <message name="IDS_SETTINGS_GTK_THEME" desc="Text of the label describing the system (GTK) browser theme on Linux">
+         GTK
+       </message>
+@@ -292,7 +292,7 @@
+     <message name="IDS_SETTINGS_RESET_TO_DEFAULT" desc="Name of the control which resets a browser setting back to the default value">
+       Reset to default
+     </message>
+-    <if expr="not is_linux">
++    <if expr="not is_linux or is_haiku">
+       <message name="IDS_SETTINGS_RESET_TO_DEFAULT_THEME" desc="Accessibility label of the button which resets the browser theme back to the default value">
+         Reset to default theme
+       </message>
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_browser_proxy.ts b/chrome/browser/resources/settings/appearance_page/appearance_browser_proxy.ts
+index 765cd890929..43bde45940c 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_browser_proxy.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_browser_proxy.ts
+@@ -24,7 +24,7 @@ export interface AppearanceBrowserProxy {
+   resetPinnedToolbarActions(): void;
+   useDefaultTheme(): void;
+ 
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   useGtkTheme(): void;
+   useQtTheme(): void;
+   // </if>
+@@ -80,7 +80,7 @@ export class AppearanceBrowserProxyImpl implements AppearanceBrowserProxy {
+     chrome.send('useDefaultTheme');
+   }
+ 
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   useGtkTheme() {
+     chrome.send('useGtkTheme');
+   }
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+index 8755288ddf6..41d99022b45 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -17,7 +17,7 @@ export function getHtml(this: SettingsAppearancePageElement) {
+           sub-label="${this.themeSublabel_}" @click="${this.onThemeClick_}"
+           external>
+       </cr-link-row>
+-<if expr="not is_linux">
++<if expr="not is_linux or is_haiku">
+       ${this.themeIdPref_?.value ? html`
+         <div class="separator"></div>
+         <cr-button id="useDefault" @click="${this.onUseDefaultClick_}"
+@@ -26,7 +26,7 @@ export function getHtml(this: SettingsAppearancePageElement) {
+         </cr-button>
+       ` : ''}
+ </if>
+-<if expr="is_linux">
++<if expr="is_linux and not is_haiku">
+       <div class="settings-row continuation"
+           ?hidden="${!this.showThemesSecondary_()}" id="themesSecondaryActions">
+         <div class="separator"></div>
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+index 775ff04ac2d..80d868b0fb1 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -82,7 +82,7 @@ export interface SettingsAppearancePageElement {
+ export enum SystemTheme {
+   // Either classic or web theme.
+   DEFAULT = 0,
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   GTK = 1,
+   QT = 2,
+   // </if>
+@@ -153,7 +153,7 @@ export class SettingsAppearancePageElement extends
+       themePolicyColorPref_: {type: Object},
+       verticalTabsEnabledPref_: {type: Object},
+ 
+-      // <if expr="is_linux">
++      // <if expr="is_linux and not is_haiku">
+       themeSystemThemePref_: {type: Object},
+       // </if>
+ 
+@@ -226,7 +226,7 @@ export class SettingsAppearancePageElement extends
+   protected accessor verticalTabsEnabledPref_: PrefObject<boolean>|undefined =
+       undefined;
+ 
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   private accessor themeSystemThemePref_: PrefObject<number>|undefined =
+       undefined;
+   // </if>
+@@ -346,7 +346,7 @@ export class SettingsAppearancePageElement extends
+       'browser.show_forward_button': 'showForwardButtonPref_',
+       'browser.show_home_button': 'showHomeButtonPref_',
+       'extensions.theme.id': 'themeIdPref_',
+-      // <if expr="is_linux">
++      // <if expr="is_linux and not is_haiku">
+       'extensions.theme.system_theme': 'themeSystemThemePref_',
+       // </if>
+       'homepage': 'homepagePref_',
+@@ -393,7 +393,7 @@ export class SettingsAppearancePageElement extends
+       this.defaultFontSizeChanged_();
+     }
+ 
+-    // <if expr="is_linux">
++    // <if expr="is_linux and not is_haiku">
+     if (changedPrivateProperties.has('themeSystemThemePref_')) {
+       this.systemTheme_ = this.themeSystemThemePref_!.value;
+     }
+@@ -402,7 +402,7 @@ export class SettingsAppearancePageElement extends
+     if (changedPrivateProperties.has('themeIdPref_') ||
+         changedPrivateProperties.has('systemTheme_') ||
+         changedPrivateProperties.has('themePolicyColorPref_')
+-        // <if expr="is_linux">
++        // <if expr="is_linux and not is_haiku">
+         || changedPrivateProperties.has('themeSystemThemePref_')
+         // </if>
+     ) {
+@@ -500,7 +500,7 @@ export class SettingsAppearancePageElement extends
+     this.appearanceBrowserProxy_.resetPinnedToolbarActions();
+   }
+ 
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   /** @return Whether to show the "USE CLASSIC" button. */
+   protected showUseClassic_(): boolean {
+     const themeId = this.themeIdPref_?.value;
+@@ -555,7 +555,7 @@ export class SettingsAppearancePageElement extends
+   }
+   // </if>
+ 
+-  // <if expr="not is_linux">
++  // <if expr="not is_linux or is_haiku">
+   protected showColorSchemeMode_(): boolean {
+     return true;
+   }
+@@ -587,7 +587,7 @@ export class SettingsAppearancePageElement extends
+       return;
+     }
+ 
+-    // <if expr="is_linux">
++    // <if expr="is_linux and not is_haiku">
+     let i18nId: string;
+     switch (this.systemTheme_) {
+       case SystemTheme.GTK:
+@@ -602,7 +602,7 @@ export class SettingsAppearancePageElement extends
+     }
+     this.themeSublabel_ = this.i18n(i18nId);
+     // </if>
+-    // <if expr="not is_linux">
++    // <if expr="not is_linux or is_haiku">
+       this.themeSublabel_ = '';
+     // </if>
+   }
+diff --git a/chrome/browser/resources/settings/system_page/system_page.html.ts b/chrome/browser/resources/settings/system_page/system_page.html.ts
+index 6d5a7821498..41be9d41177 100644
+--- a/chrome/browser/resources/settings/system_page/system_page.html.ts
++++ b/chrome/browser/resources/settings/system_page/system_page.html.ts
+@@ -12,7 +12,7 @@ export function getHtml(this: SettingsSystemPageElement) {
+   return html`<!--_html_template_start_-->
+ <settings-section page-title="$i18n{systemPageTitle}"
+     class="cr-centered-card-container">
+-<if expr="not is_macosx">
++<if expr="enable_background_mode and not is_macosx">
+   <settings-toggle-button pref-key="background_mode.enabled"
+       label="$i18n{backgroundAppsLabel}">
+   </settings-toggle-button>
+diff --git a/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc b/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc
+index ac1de80cbcb..8878ae31301 100644
+--- a/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc
++++ b/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc
+@@ -57,7 +57,7 @@
+ #include "ui/views/window/vector_icons/vector_icons.h"
+ #include "ui/views/window/window_shape.h"
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ #include "ui/views/controls/menu/menu_runner.h"
+ #endif
+ 
+@@ -862,7 +862,7 @@ gfx::Rect OpaqueBrowserFrameView::GetIconBounds() const {
+ }
+ 
+ void OpaqueBrowserFrameView::WindowIconPressed() {
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   // Chrome OS doesn't show the window icon, and Windows handles this on its own
+   // due to the hit test being HTSYSMENU.
+   menu_runner_ = std::make_unique<views::MenuRunner>(
+diff --git a/chrome/browser/ui/views/frame/opaque_browser_frame_view.h b/chrome/browser/ui/views/frame/opaque_browser_frame_view.h
+index a553901ea71..0ecbcd3942a 100644
+--- a/chrome/browser/ui/views/frame/opaque_browser_frame_view.h
++++ b/chrome/browser/ui/views/frame/opaque_browser_frame_view.h
+@@ -227,7 +227,7 @@ class OpaqueBrowserFrameView : public BrowserFrameView,
+   // Background painter for the window frame.
+   std::unique_ptr<views::FrameBackground> frame_background_;
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   std::unique_ptr<views::MenuRunner> menu_runner_;
+ #endif
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 75f3f3bfedc..27ae2c16562 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -629,7 +629,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"uiFeatureAlignSide", IDS_SETTINGS_UI_FEATURE_ALIGN_SIDE},
+       {"uiFeatureAlignTop", IDS_SETTINGS_UI_FEATURE_ALIGN_TOP},
+       {"resetToDefault", IDS_SETTINGS_RESET_TO_DEFAULT},
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
++#if BUILDFLAG(IS_LINUX)
+       {"gtkTheme", IDS_SETTINGS_GTK_THEME},
+       {"useGtkTheme", IDS_SETTINGS_USE_GTK_THEME},
+       {"qtTheme", IDS_SETTINGS_QT_THEME},
+@@ -637,7 +637,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"classicTheme", IDS_SETTINGS_CLASSIC_THEME},
+       {"useClassicTheme", IDS_SETTINGS_USE_CLASSIC_THEME},
+ #endif
+-#if !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU))
++#if !BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+       {"resetToDefaultTheme", IDS_SETTINGS_RESET_TO_DEFAULT_THEME},
+ #endif
+       {"resetToolbarToDefault", IDS_SETTINGS_RESET_TOOLBAR_TO_DEFAULT},
+diff --git a/chrome/common/features.gni b/chrome/common/features.gni
+index 3a5d93dd7c0..57931398223 100644
+--- a/chrome/common/features.gni
++++ b/chrome/common/features.gni
+@@ -87,6 +87,8 @@ use_brlapi = is_chromeos
+ # Every grit target in //chrome should apply these defines so that the
+ # proper build flags can be set.
+ chrome_grit_defines = [
++  "enable_background_mode=$enable_background_mode",
++  "is_haiku=$is_haiku",
+   "enable_arcore=$enable_arcore",
+   "enable_cardboard=$enable_cardboard",
+   "enable_compose=$enable_compose",
+-- 
+2.53.0
+

@@ -1,0 +1,31 @@
+From 475c095075464a2b86c8a2cb9a43c463cf7bb72a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:35 +0700
+Subject: [PATCH 044/129] Haiku: Blink heap TLS uses local-dynamic, as V8 does
+ (step 4.2)
+
+Haiku links executables -shared and runtime_loader has no static TLS
+(TPOFF) relocations, so initial/local-exec TLS cannot link. Same choice as
+V8_TLS_MODEL for Haiku and Android.
+
+(cherry picked from commit ddc77b80b93b786dd2e343a470941274bdb1b831)
+---
+ third_party/blink/renderer/platform/heap/thread_local.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/third_party/blink/renderer/platform/heap/thread_local.h b/third_party/blink/renderer/platform/heap/thread_local.h
+index 8133da0183e..586752a3fdc 100644
+--- a/third_party/blink/renderer/platform/heap/thread_local.h
++++ b/third_party/blink/renderer/platform/heap/thread_local.h
+@@ -39,7 +39,7 @@
+ #else
+ #if BUILDFLAG(IS_WIN)
+ #define BLINK_HEAP_THREAD_LOCAL_MODEL "initial-exec"
+-#elif BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
+ #define BLINK_HEAP_THREAD_LOCAL_MODEL "local-dynamic"
+ #else
+ #define BLINK_HEAP_THREAD_LOCAL_MODEL "local-exec"
+-- 
+2.53.0
+

@@ -1,0 +1,226 @@
+From 9d7e1f45efc71d259119f813a213d636247e184f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:35 +0700
+Subject: [PATCH 043/129] Haiku: haiku_ua_report_haiku GN switch for the UA
+ platform (step 4.2)
+
+Default keeps the frozen Linux tokens (X11; Linux x86_64, UA-CH Linux,
+navigator.platform Linux x86_64). haiku_ua_report_haiku=true reports Haiku
+in the UA string, navigator.platform and UA-CH together. ADR-0015.
+
+(cherry picked from commit c69fc896e7cf8117f06125ab17491b990d9e5210)
+
+Informed by FreeBSD ports www/chromium: the frozen Linux tokens in the User-
+  Agent.
+---
+ base/version_info/version_info.h              |  2 ++
+ build/config/haiku/BUILD.gn                   |  8 +++++
+ build/config/haiku/haiku.gni                  |  6 ++++
+ components/embedder_support/BUILD.gn          |  3 ++
+ .../embedder_support/user_agent_utils.cc      | 36 ++++++++++++++++---
+ third_party/blink/renderer/core/BUILD.gn      |  3 ++
+ .../core/execution_context/navigator_base.cc  | 17 +++++++--
+ 7 files changed, 67 insertions(+), 8 deletions(-)
+
+diff --git a/base/version_info/version_info.h b/base/version_info/version_info.h
+index 3d83451f3ac..0147cd78ef2 100644
+--- a/base/version_info/version_info.h
++++ b/base/version_info/version_info.h
+@@ -82,6 +82,8 @@ constexpr std::string_view GetOSType() {
+   return "Solaris";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
++#elif BUILDFLAG(IS_HAIKU)
++  return "Haiku";
+ #else
+   return "Unknown";
+ #endif
+diff --git a/build/config/haiku/BUILD.gn b/build/config/haiku/BUILD.gn
+index 4055233c26b..fc8cfe0b8d2 100644
+--- a/build/config/haiku/BUILD.gn
++++ b/build/config/haiku/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/buildflag_header.gni")
+ import("//build/config/haiku/haiku.gni")
+ 
+ assert(is_haiku)
+@@ -44,3 +45,10 @@ config("shared_library_config") {
+     configs = [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+   }
+ }
++
++# HAIKU_UA_REPORT_HAIKU for components/embedder_support (UA string, UA-CH) and
++# Blink (navigator.platform); both must agree.
++buildflag_header("ua_buildflags") {
++  header = "ua_buildflags.h"
++  flags = [ "HAIKU_UA_REPORT_HAIKU=$haiku_ua_report_haiku" ]
++}
+diff --git a/build/config/haiku/haiku.gni b/build/config/haiku/haiku.gni
+index 3a17df4c52b..f12ad25d479 100644
+--- a/build/config/haiku/haiku.gni
++++ b/build/config/haiku/haiku.gni
+@@ -27,6 +27,12 @@ declare_args() {
+   # headers from here, but those are unused with use_custom_libcxx=true.
+   # Empty means the gcc directory inside haiku_sysroot.
+   haiku_gcc_lib_dir = ""
++
++  # How Haiku presents itself to web sites: false (default) sends the frozen
++  # Linux tokens ("X11; Linux x86_64", navigator.platform "Linux x86_64",
++  # Sec-CH-UA-Platform "Linux") for web compatibility, as FreeBSD does; true
++  # names Haiku everywhere instead. See docs/notes/haiku-user-agent.md.
++  haiku_ua_report_haiku = false
+ }
+ 
+ if (current_cpu == "x64") {
+diff --git a/components/embedder_support/BUILD.gn b/components/embedder_support/BUILD.gn
+index 4fcfc8913e4..170ef2adca2 100644
+--- a/components/embedder_support/BUILD.gn
++++ b/components/embedder_support/BUILD.gn
+@@ -63,6 +63,9 @@ static_library("user_agent") {
+     "//third_party/blink/public/common:headers",
+     "//ui/base",
+   ]
++  if (is_haiku) {
++    deps += [ "//build/config/haiku:ua_buildflags" ]
++  }
+ }
+ 
+ source_set("unit_tests") {
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 02ac15f3782..8a11af8ab91 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -31,6 +31,10 @@
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "build/config/haiku/ua_buildflags.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
+ 
+@@ -260,9 +264,14 @@ std::string GetUserAgentPlatform() {
+   return "";
+ #elif BUILDFLAG(IS_MAC)
+   return "Macintosh; ";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+-  // Haiku uses the frozen Linux tokens (as FreeBSD does); see
+-  // GetReducedNavigatorPlatform() in blink's navigator_base.cc.
++#elif BUILDFLAG(IS_HAIKU)
++  // See haiku_ua_report_haiku in build/config/haiku/haiku.gni.
++#if BUILDFLAG(HAIKU_UA_REPORT_HAIKU)
++  return "";
++#else
++  return "X11; ";
++#endif
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   return "X11; ";  // strange, but that's what Firefox uses
+ #elif BUILDFLAG(IS_ANDROID)
+   return "Linux; ";
+@@ -302,8 +311,15 @@ std::string GetUnifiedPlatform() {
+   return "Windows NT 10.0; Win64; x64";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
++#elif BUILDFLAG(IS_LINUX)
+   return "X11; Linux x86_64";
++#elif BUILDFLAG(IS_HAIKU)
++  // Frozen like the Linux value; keep in sync with navigator_base.cc.
++#if BUILDFLAG(HAIKU_UA_REPORT_HAIKU)
++  return "Haiku x86_64";
++#else
++  return "X11; Linux x86_64";
++#endif
+ #elif BUILDFLAG(IS_IOS)
+   if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
+     return "iPad; CPU iPad OS 14_0 like Mac OS X";
+@@ -592,7 +608,8 @@ std::string GetPlatformVersion() {
+ 
+ #if BUILDFLAG(IS_WIN)
+   return GetWindowsPlatformVersion();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || \
++    (BUILDFLAG(IS_HAIKU) && !BUILDFLAG(HAIKU_UA_REPORT_HAIKU))
+   return std::string();
+ #else
+ 
+@@ -629,6 +646,8 @@ std::string GetPlatformForUAMetadata() {
+ #else
+   return "Chromium OS";
+ #endif
++#elif BUILDFLAG(IS_HAIKU) && !BUILDFLAG(HAIKU_UA_REPORT_HAIKU)
++  return "Linux";
+ #else
+   return std::string(version_info::GetOSType());
+ #endif
+@@ -803,6 +822,13 @@ std::string BuildOSCpuInfoFromOSVersionAndCpuType(const std::string& os_version,
+ #elif BUILDFLAG(IS_IOS)
+                       "CPU %s OS %s like Mac OS X", cpu_type.c_str(),
+                       os_version.c_str()
++#elif BUILDFLAG(IS_HAIKU)
++#if BUILDFLAG(HAIKU_UA_REPORT_HAIKU)
++                      "Haiku %s",
++#else
++                      "Linux %s",
++#endif
++                      cpu_type.c_str()
+ #elif BUILDFLAG(IS_POSIX)
+                       "%s %s",
+                       unixinfo.sysname,  // e.g. Linux
+diff --git a/third_party/blink/renderer/core/BUILD.gn b/third_party/blink/renderer/core/BUILD.gn
+index 2f9de855471..38472a91fc4 100644
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -452,6 +452,9 @@ component("core") {
+     deps += [ "//ui/base/mojom" ]
+   }
+ 
++  if (is_haiku) {
++    deps += [ "//build/config/haiku:ua_buildflags" ]  # navigator_base.cc
++  }
+   if (is_win) {
+     deps += [ "//components/stylus_handwriting/win" ]
+   }
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 1a05f24fb9e..3aabe49ad67 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -6,6 +6,10 @@
+ 
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
++
++#if BUILDFLAG(IS_HAIKU)
++#include "build/config/haiku/ua_buildflags.h"
++#endif
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+@@ -47,9 +51,16 @@ String GetReducedNavigatorPlatform() {
+   return "Win32";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+-  // Haiku reports the frozen Linux token like FreeBSD does: the reduced
+-  // platform is a fixed web-compat value, not a description of the system.
++#elif BUILDFLAG(IS_HAIKU)
++  // Fixed value like the Linux one; see haiku_ua_report_haiku in
++  // build/config/haiku/haiku.gni and GetUnifiedPlatform() in
++  // components/embedder_support/user_agent_utils.cc.
++#if BUILDFLAG(HAIKU_UA_REPORT_HAIKU)
++  return "Haiku x86_64";
++#else
++  return kLinuxX86_64;
++#endif
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   return kLinuxX86_64;
+ #elif BUILDFLAG(IS_IOS)
+   return "iPhone";
+-- 
+2.53.0
+

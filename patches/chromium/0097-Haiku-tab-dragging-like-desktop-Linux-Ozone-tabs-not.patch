@@ -1,0 +1,167 @@
+From f99eec47656f9a26dfaf4b302948d239dc0fdbd4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 13:36:54 +0700
+Subject: [PATCH 097/129] Haiku: tab dragging like desktop Linux (Ozone), tabs
+ not detachable yet
+
+Take the desktop-Linux branches of TabDragController (capture handling,
+move loop, drag image update) on Haiku as well, and enable
+DragDropClient::UpdateDragImage for the Ozone desktop client.
+
+The Wayland server has no xdg_toplevel_drag_v1 yet, so a tab dragged out
+of the strip landed in a browser window that was never mapped and the
+tab vanished. Mark tabs not detachable on Haiku until the server gets the
+window-drag protocol; reordering inside the strip keeps working.
+
+Informed by FreeBSD ports www/chromium:
+patch-chrome_browser_ui_views_tabs_dragging_tab__drag__controller.cc
+(IS_BSD added at the same IS_LINUX sites).
+---
+ .../tabs/dragging/tab_drag_controller.cc      | 24 ++++++++++++-------
+ ui/aura/client/drag_drop_client.h             |  2 +-
+ .../desktop_drag_drop_client_ozone.cc         |  2 +-
+ .../desktop_drag_drop_client_ozone.h          |  4 ++--
+ 4 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+index b486175d412..442d502a598 100644
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -110,7 +110,7 @@
+ #include "ui/wm/core/window_modality_controller.h"  // nogncheck
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #include "ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.h"
+ #endif
+ 
+@@ -187,7 +187,7 @@ void CloseOrRestoreDeferredEmptyBrowsers(
+     if (weak_browser->GetTabStripModel()->empty()) {
+       weak_browser->GetWindow()->Close();
+     } else {
+-#if !BUILDFLAG(IS_LINUX)
++#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_HAIKU)
+       weak_browser->GetWindow()->ShowInactive();
+ #endif
+     }
+@@ -264,7 +264,7 @@ BrowserView* GetBrowserViewForContext(const TabDragContext* context) {
+ 
+ void UpdateSystemDnDDragImage(TabDragContext* attached_context,
+                               const gfx::ImageSkia& image) {
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   VLOG(1) << __func__ << " image size=" << image.size().ToString();
+   aura::Window* root_window =
+       attached_context->GetWidget()->GetNativeWindow()->GetRootWindow();
+@@ -477,7 +477,7 @@ TabDragController::Liveness TabDragController::Init(
+   //     synchronous on desktop Linux, so use that.
+   // - ChromeOS Ash
+   //     Releasing capture on Ash cancels gestures so avoid it.
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   ref->can_release_capture_ = false;
+ #endif
+   ref->start_point_in_screen_ =
+@@ -531,6 +531,13 @@ TabDragController::Liveness TabDragController::Init(
+       ref->detach_behavior_ = DetachBehavior::kNotDetachable;
+     }
+   }
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku: the Wayland server has no xdg_toplevel_drag_v1 yet, so a detached
++  // tab would land in a browser window that is never mapped and the tab
++  // would vanish. Keep tabs in their strip (reordering still works) until
++  // the server implements the window-drag protocol (PLAN 6.5c follow-up).
++  ref->detach_behavior_ = DetachBehavior::kNotDetachable;
++#endif
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+   ref->source_context_emptiness_tracker_ =
+@@ -1184,7 +1191,7 @@ TabDragController::Liveness TabDragController::DragBrowserToNewTabStrip(
+       CHECK_EQ(SetCapture(target_context), Liveness::kAlive);
+     }
+ 
+-#if !BUILDFLAG(IS_LINUX)
++#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_HAIKU)
+     const bool is_dragging_all_tabs =
+         source_context_ && drag_data_.num_dragging_tabs() ==
+                                source_context_->GetTabStripModel()->count();
+@@ -1627,7 +1634,7 @@ void TabDragController::AttachToNewContext(
+ }
+ 
+ void TabDragController::HideDeferredEmptyBrowsers() {
+-#if !BUILDFLAG(IS_LINUX)
++#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_HAIKU)
+   // `Browser::TabStripEmpty()` normally closes the window, which hides it
+   // immediately. Since the close is deferred until the drag ends, hide the
+   // window here so it doesn't linger on screen tabless for the rest of the
+@@ -1960,7 +1967,7 @@ TabDragController::DetachIntoNewBrowserAndRunMoveLoop(
+       current_state_ = DragState::kWaitingForWindowToShow;
+       VisibilityWaiter waiter(dragged_widget);
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+       // VisibilityWaiter runs a kNestableTasksAllowed loop while the user holds
+       // the pointer button, before the move loop's own suppression scope is
+       // established; suppress data drags for its duration as well.
+@@ -2637,7 +2644,8 @@ void TabDragController::CompleteDrag() {
+     }
+ 
+     // If source window was maximized - maximize the new window as well.
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MAC) && \
++    !BUILDFLAG(IS_HAIKU)
+     // Keeping maximized state breaks snap to Grid on Windows when dragging
+     // tabs from maximized windows. TODO:(crbug.com/41321838) Explore doing this
+     // for other desktop OS's. kMaximizedStateRetainedOnTabDrag in
+diff --git a/ui/aura/client/drag_drop_client.h b/ui/aura/client/drag_drop_client.h
+index 630226832ee..8e22744a04a 100644
+--- a/ui/aura/client/drag_drop_client.h
++++ b/ui/aura/client/drag_drop_client.h
+@@ -44,7 +44,7 @@ class AURA_EXPORT DragDropClient {
+       int allowed_operations,
+       ui::mojom::DragEventSource source) = 0;
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   // Updates the drag image. An empty |image| may be used to hide a previously
+   // set non-empty drag image, and a non-empty |image| shows the drag image
+   // again if it was previously hidden.
+diff --git a/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.cc b/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.cc
+index f5508aef6a1..7d17fae298a 100644
+--- a/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.cc
++++ b/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.cc
+@@ -266,7 +266,7 @@ DragOperation DesktopDragDropClientOzone::StartDragAndDrop(
+   return selected_operation_;
+ }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ void DesktopDragDropClientOzone::UpdateDragImage(const gfx::ImageSkia& image,
+                                                  const gfx::Vector2d& offset) {
+   CHECK(drag_handler_, base::NotFatalUntil::M163);
+diff --git a/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.h b/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.h
+index 80853d7bbcb..16eb936099e 100644
+--- a/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.h
++++ b/ui/views/widget/desktop_aura/desktop_drag_drop_client_ozone.h
+@@ -79,7 +79,7 @@ class VIEWS_EXPORT DesktopDragDropClientOzone
+     // The offset of |drag_widget_| relative to the mouse position.
+     gfx::Vector2d offset;
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     // The last received drag location.  The drag widget is moved asynchronously
+     // so its position is updated when the UI thread has time for that.  When
+     // the first change to the location happens, a call to UpdateDragWidget()
+@@ -100,7 +100,7 @@ class VIEWS_EXPORT DesktopDragDropClientOzone
+       const gfx::Point& root_location,
+       int allowed_operations,
+       ui::mojom::DragEventSource source) override;
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override;
+ #endif
+-- 
+2.53.0
+

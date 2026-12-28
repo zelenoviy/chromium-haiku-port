@@ -1,0 +1,204 @@
+From e6fd4e6dbd3923cc318d7b7958469c1c42d0c32a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 23 Dec 2026 01:47:41 +0700
+Subject: [PATCH 127/129] haiku-native: follow Haiku's real minimized state for
+ picture-in-picture
+
+HaikuWindow::Minimize() switched Chromium to kMinimized before asking the
+shim. Haiku ignores Minimize on floating windows such as
+picture-in-picture, so the window stayed on screen with its compositor
+hidden (frozen), and the state stayed kMinimized after the window was shown
+again, so later Minimize clicks did nothing.
+
+Minimize() now asks the shim first and only enters kMinimized if the shim's
+new synchronous window_is_minimized says Haiku really minimized the window
+(the shim temporarily makes floating windows normal so Haiku minimizes
+them). Show() calls SyncMinimizedWithShim(), which unminimizes a window
+Haiku still has minimized and puts Chromium back to kNormal, so repeated
+Minimize clicks keep working. Older shims without window_is_minimized keep
+the old behaviour; the member is detected by struct_size, API version stays 4.
+
+Adds HaikuM4bWindowTest.MinimizeOnlyWhenHaikuMinimizedAndShowResyncs.
+---
+ ui/haiku_native/haiku_m4b_unittest.cc   | 61 +++++++++++++++++++++++++
+ ui/haiku_native/haiku_native_api.h      | 13 ++++++
+ ui/ozone/platform/haiku/haiku_window.cc | 32 ++++++++++++-
+ ui/ozone/platform/haiku/haiku_window.h  |  1 +
+ 4 files changed, 105 insertions(+), 2 deletions(-)
+
+diff --git a/ui/haiku_native/haiku_m4b_unittest.cc b/ui/haiku_native/haiku_m4b_unittest.cc
+index 96692cf4e79..d8750e6eadf 100644
+--- a/ui/haiku_native/haiku_m4b_unittest.cc
++++ b/ui/haiku_native/haiku_m4b_unittest.cc
+@@ -128,6 +128,16 @@ int FakeWindowSetCursorBitmap(uint32_t,
+   return 0;
+ }
+ void FakeWindowMinimize(uint32_t, int) {}
++// Fake Haiku minimize state for the window_is_minimized checks.
++int g_fake_minimized = 0;
++int g_fake_minimize_ignored = 0;
++void FakeMinimizeTracksState(uint32_t, int minimize) {
++  if (!g_fake_minimize_ignored)
++    g_fake_minimized = minimize ? 1 : 0;
++}
++int FakeWindowIsMinimized(uint32_t) {
++  return g_fake_minimized;
++}
+ void FakeWindowMaximize(uint32_t) {}
+ void FakeWindowRestore(uint32_t) {}
+ void FakeWindowSetFullscreen(uint32_t, int) {}
+@@ -445,5 +455,56 @@ TEST_F(HaikuM4bWindowTest, SecondaryButtonPressAndReleaseFlags) {
+   EXPECT_EQ(0u, helper.ButtonDownMask());
+ }
+ 
++// Picture-in-picture minimize: Chromium must follow what Haiku really did.
++TEST_F(HaikuM4bWindowTest, MinimizeOnlyWhenHaikuMinimizedAndShowResyncs) {
++  UseFakeShim();
++  g_window_api.version = 4;
++  g_window_api.window_minimize = &FakeMinimizeTracksState;
++  g_window_api.window_is_minimized = &FakeWindowIsMinimized;
++  g_fake_minimized = 0;
++  g_fake_minimize_ignored = 0;
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.bounds = gfx::Rect(10, 20, 400, 300);
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++  window.Show(false);
++
++  // Haiku ignored the request (floating window before the shim workaround):
++  // Chromium stays in its previous state.
++  g_fake_minimize_ignored = 1;
++  window.Minimize();
++  EXPECT_EQ(PlatformWindowState::kNormal, window.GetPlatformWindowState());
++  EXPECT_TRUE(delegate.state_changes.empty());
++
++  // Haiku minimized it: Chromium becomes minimized.
++  g_fake_minimize_ignored = 0;
++  window.Minimize();
++  EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
++
++  // Shown again (picture-in-picture reopened from its tab): the window is
++  // unminimized and Chromium's state follows.
++  window.Show(false);
++  EXPECT_EQ(0, g_fake_minimized);
++  EXPECT_EQ(PlatformWindowState::kNormal, window.GetPlatformWindowState());
++
++  // A second minimize works.
++  window.Minimize();
++  EXPECT_EQ(1, g_fake_minimized);
++  EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
++
++  // The shim confirms the minimize.
++  PostState(&manager, window.widget(), HN_STATE_MINIMIZED);
++  EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
++
++  // Restored from the Deskbar: the shim reports the normal state.
++  g_fake_minimized = 0;
++  PostState(&manager, window.widget(), HN_STATE_NORMAL);
++  EXPECT_EQ(PlatformWindowState::kNormal, window.GetPlatformWindowState());
++  window.Minimize();
++  EXPECT_EQ(1, g_fake_minimized);
++  EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
++}
++
+ }  // namespace
+ }  // namespace ui
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 1fa5612e734..6d841240704 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -467,6 +467,11 @@ typedef struct hn_window_api {
+   int (*screen_get)(int32_t index, hn_screen_info* out);
+   /* SCREEN_CHANGED on B_SCREEN_CHANGED, B_COLORS_UPDATED, B_FONTS_UPDATED. */
+   int (*screen_watch)(void);
++
++  /* Appended. Callers check struct_size (hn_window_api_has_is_minimized). */
++  /* 1 if BWindow::IsMinimized(). Synchronous, so the caller can see whether a
++   * window_minimize request really took effect. */
++  int (*window_is_minimized)(uint32_t id);
+ } hn_window_api;
+ 
+ /* Values stored in hn_window_create_params::kind. */
+@@ -744,6 +749,14 @@ static inline int hn_window_api_has_v4(const hn_window_api* w) {
+          w->screen_get != NULL && w->screen_watch != NULL;
+ }
+ 
++/* 1 if |w| has the appended window_is_minimized member. */
++static inline int hn_window_api_has_is_minimized(const hn_window_api* w) {
++  return w != NULL && w->version >= 4 &&
++         w->struct_size >= offsetof(hn_window_api, window_is_minimized) +
++                               sizeof(w->window_is_minimized) &&
++         w->window_is_minimized != NULL;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 825412110f1..d8f57665a63 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -687,6 +687,7 @@ void HaikuWindow::Show(bool inactive) {
+   visible_ = true;
+   if (const hn_window_api* api = WindowApi())
+     api->window_show(widget_);
++  SyncMinimizedWithShim();
+   if (!inactive && activatable_)
+     Activate();
+ }
+@@ -827,10 +828,37 @@ void HaikuWindow::Maximize() {
+ }
+ 
+ void HaikuWindow::Minimize() {
++  const hn_window_api* api = WindowApi();
++  if (api)
++    api->window_minimize(widget_, 1);
++  // Only treat the window as minimized if Haiku really minimized it. Haiku
++  // ignores Minimize on floating (always-on-top) windows such as
++  // picture-in-picture; entering kMinimized anyway hid the compositor, so the
++  // window stayed on screen frozen, and the state stayed kMinimized after the
++  // window was shown again, which made later Minimize calls do nothing.
++  // window_minimize runs synchronously in the shim, so the answer is final.
++  if (api && hn_window_api_has_is_minimized(api) &&
++      !api->window_is_minimized(widget_)) {
++    pending_state_.reset();
++    return;
++  }
+   pending_state_ = PlatformWindowState::kMinimized;
+   ApplyWindowState(PlatformWindowState::kMinimized);
+-  if (const hn_window_api* api = WindowApi())
+-    api->window_minimize(widget_, 1);
++}
++
++void HaikuWindow::SyncMinimizedWithShim() {
++  // Showing a minimized window again (picture-in-picture reopened from its
++  // tab) must leave Chromium's state matching Haiku. The shim's window_show
++  // does not unminimize, so if Haiku still has it minimized, unminimize it.
++  if (state_ != PlatformWindowState::kMinimized)
++    return;
++  const hn_window_api* api = WindowApi();
++  if (api && hn_window_api_has_is_minimized(api) &&
++      api->window_is_minimized(widget_)) {
++    api->window_minimize(widget_, 0);
++  }
++  pending_state_ = PlatformWindowState::kNormal;
++  ApplyWindowState(PlatformWindowState::kNormal);
+ }
+ 
+ void HaikuWindow::Restore() {
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 9f0081c4e76..50a48effcbd 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -262,6 +262,7 @@ class HaikuWindow : public PlatformWindow,
+   void DispatchPointer(const hn_window_event& event);
+   void DispatchWheel(const hn_window_event& event);
+   void DispatchState(const hn_window_event& event);
++  void SyncMinimizedWithShim();
+   base::TimeTicks EventTime(const hn_window_event& event) const;
+   void ApplyCursor(scoped_refptr<PlatformCursor> cursor);
+ 
+-- 
+2.53.0
+

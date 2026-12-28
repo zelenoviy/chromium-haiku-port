@@ -1,0 +1,53 @@
+From 2da4cc8172415f37cdcab9000bee9a3b3960869a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:42:38 +0700
+Subject: [PATCH 01/11] kernel: Fix wait_for_thread() failing for a thread in
+ the middle of exiting.
+
+thread_exit() first adds the thread's death entry to its team's dead_threads
+list (if nobody is waiting for it yet), then sets exit.sem to -1 and deletes
+the semaphore, but the Thread stays in the thread hash until the undertaker
+has deleted it, which happens only after the user stack area has been
+deleted and the debugger notified.
+
+wait_for_thread_etc() called in that window found the Thread, saw
+exit.sem < 0 and returned B_BAD_THREAD_ID without looking at dead_threads, so
+pthread_join() returned ESRCH for a joinable thread that had exited normally,
+and the death entry leaked until the team died. Seen with Chromium's
+base_unittests on SMP machines; a test program that joins threads right after
+they signal completion fails about once per 100000-250000 joins on 4 CPUs
+(never on 1 CPU), and joining again a moment later succeeds with the right
+exit status.
+
+Fall through to the dead_threads lookup in that case.
+---
+ src/system/kernel/thread.cpp | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/system/kernel/thread.cpp b/src/system/kernel/thread.cpp
+index eeaa5d8ebad..28ccc8f7c6d 100644
+--- a/src/system/kernel/thread.cpp
++++ b/src/system/kernel/thread.cpp
+@@ -2657,12 +2657,14 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
+ 			thread->exit.waiters.Add(&death, false);
+ 
+ 		thread->UnlockAndReleaseReference();
++	}
+ 
+-		if (exitSem < 0)
+-			return B_BAD_THREAD_ID;
+-	} else {
+-		// we couldn't find this thread -- maybe it's already gone, and we'll
+-		// find its death entry in our team
++	if (exitSem < 0) {
++		// We couldn't find this thread, or it is so far into thread_exit()
++		// that it has already deleted its exit semaphore, but is still in the
++		// thread hash (until the undertaker has deleted it). In both cases it
++		// has already put its death entry into its team (if nobody was waiting
++		// for it at that time), so look there.
+ 		Team* team = thread_get_current_thread()->team;
+ 		TeamLocker teamLocker(team);
+ 
+-- 
+2.98.0
+

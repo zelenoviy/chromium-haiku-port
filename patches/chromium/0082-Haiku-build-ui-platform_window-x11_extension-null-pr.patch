@@ -1,0 +1,30 @@
+From 7112ea9e3442623f292ef49bfd9e2ca30046849e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 23:05:55 +0700
+Subject: [PATCH 082/129] Haiku: build ui/platform_window x11_extension (null
+ property) for DesktopWindowTreeHostLinux (stage 6.1 round 6)
+
+---
+ ui/platform_window/BUILD.gn | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/ui/platform_window/BUILD.gn b/ui/platform_window/BUILD.gn
+index 6424e770f58..25221658fd4 100644
+--- a/ui/platform_window/BUILD.gn
++++ b/ui/platform_window/BUILD.gn
+@@ -64,6 +64,12 @@ component("platform_window") {
+       "extensions/system_modal_extension.h",
+       "extensions/wayland_extension.cc",
+       "extensions/wayland_extension.h",
++
++      # DesktopWindowTreeHostLinux queries GetX11Extension(); on Haiku the
++      # property stays null, so every X11-only branch is skipped.
++      "extensions/x11_extension.cc",
++      "extensions/x11_extension.h",
++      "extensions/x11_extension_delegate.h",
+     ]
+     deps += [ "//ui/base/dragdrop/mojom:mojom_headers" ]
+   }
+-- 
+2.53.0
+

@@ -1,0 +1,254 @@
+From a94269105f16d69ec9f912767463a8ac7ae92d1d Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 00:08:05 +0700
+Subject: [PATCH 031/129] Haiku: UDP multicast via ip_mreq/ip_mreq_source,
+ DONTFRAG, SO_REUSEPORT; own timegm for UTC (ICU backend off-by-one pre-1970);
+ quiche gitlink
+
+(cherry picked from commit 162eccc5043f773766dc44570831ac93f1e31ec5)
+---
+ base/time/time_exploded_posix.cc |  23 +++++++
+ net/socket/udp_socket_posix.cc   | 112 ++++++++++++++++++++++++-------
+ net/third_party/quiche/src       |   2 +-
+ 3 files changed, 112 insertions(+), 25 deletions(-)
+
+diff --git a/base/time/time_exploded_posix.cc b/base/time/time_exploded_posix.cc
+index 073b27e40f6..6c78ce3a627 100644
+--- a/base/time/time_exploded_posix.cc
++++ b/base/time/time_exploded_posix.cc
+@@ -102,9 +102,32 @@ void SysTimeToTimeStruct(SysTime t, struct tm* timestruct, bool is_local) {
+ 
+ typedef time_t SysTime;
+ 
++#if BUILDFLAG(IS_HAIKU)
++// Haiku's timegm() (ICU backend, ICUTimeConversion::_Mktime) keeps the current
++// calendar's millisecond field and truncates toward zero, so before 1970 the
++// result is one second late whenever that field is non-zero. Do the arithmetic
++// directly (Howard Hinnant's days_from_civil); the fields are already in range
++// because Time::FromExploded() validates them first.
++time_t HaikuTimegm(const struct tm* tm) {
++  int64_t year = int64_t{tm->tm_year} + 1900;
++  const int64_t month = tm->tm_mon + 1;
++  year -= month <= 2;
++  const int64_t era = (year >= 0 ? year : year - 399) / 400;
++  const int64_t yoe = year - era * 400;
++  const int64_t doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + tm->tm_mday - 1;
++  const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++  const int64_t days = era * 146097 + doe - 719468;
++  return static_cast<time_t>(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
++}
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ SysTime SysTimeFromTimeStruct(struct tm* timestruct, bool is_local) {
+   base::AutoLock locked(*GetSysTimeToTimeStructLock());
++#if BUILDFLAG(IS_HAIKU)
++  return is_local ? mktime(timestruct) : HaikuTimegm(timestruct);
++#else
+   return is_local ? mktime(timestruct) : timegm(timestruct);
++#endif
+ }
+ 
+ void SysTimeToTimeStruct(SysTime t, struct tm* timestruct, bool is_local) {
+diff --git a/net/socket/udp_socket_posix.cc b/net/socket/udp_socket_posix.cc
+index b2a31a7e790..f2025014708 100644
+--- a/net/socket/udp_socket_posix.cc
++++ b/net/socket/udp_socket_posix.cc
+@@ -20,6 +20,9 @@
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
++#if BUILDFLAG(IS_HAIKU)
++#include <sys/sockio.h>
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -147,7 +150,9 @@ uint32_t GetInterfaceForDestination(const IPAddress& destination_address) {
+ }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_FUCHSIA)
++// Haiku has no group_source_req (RFC 3678); it uses ip_mreq_source, see below.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_FUCHSIA) && \
++    !BUILDFLAG(IS_HAIKU)
+ // Helper for IPv4 SSM. Sets sin_len on macOS, no-op on Linux.
+ group_source_req CreateIPv4SourceGroupRequest(const IPAddress& group_address,
+                                               const IPAddress& source_address,
+@@ -207,7 +212,7 @@ group_source_req CreateSourceGroupRequest(const IPAddress& group_address,
+   return CreateIPv6SourceGroupRequest(group_address, source_address,
+                                       interface_index);
+ }
+-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_FUCHSIA)
++#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+ 
+ }  // namespace
+ 
+@@ -737,7 +742,17 @@ int UDPSocketPosix::SetDoNotFragment() {
+   DCHECK_NE(socket_, kInvalidSocket);
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+ 
+-#if !defined(IP_PMTUDISC_DO) && !BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku's IPv4 stack honours IP_DONTFRAG (sets DF in the header, ipv4.cpp);
++  // its IPv6 has no DONTFRAG/MTU_DISCOVER, so QUIC must not think PMTUD works there.
++  if (addr_family_ == AF_INET6) {
++    return ERR_NOT_IMPLEMENTED;
++  }
++  int val = 1;
++  int rv = setsockopt(socket_, IPPROTO_IP, IP_DONTFRAG, &val, sizeof(val));
++  return rv == 0 ? OK : MapSystemError(errno);
++
++#elif !defined(IP_PMTUDISC_DO) && !BUILDFLAG(IS_MAC)
+   return ERR_NOT_IMPLEMENTED;
+ 
+ #elif BUILDFLAG(IS_MAC)
+@@ -827,6 +842,14 @@ int UDPSocketPosix::AllowAddressReuse() {
+   DCHECK_NE(socket_, kInvalidSocket);
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   DCHECK(!is_connected());
++#if BUILDFLAG(IS_HAIKU)
++  // On Haiku SO_REUSEADDR alone does not let two UDP sockets bind the same
++  // port (bind() -> EADDRINUSE); SO_REUSEPORT does (tests/netprobe/udpprobe.c).
++  int one = 1;
++  if (setsockopt(socket_, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) {
++    return MapSystemError(errno);
++  }
++#endif
+   return SetReuseAddr(socket_, true);
+ }
+ 
+@@ -1467,6 +1490,31 @@ int UDPSocketPosix::InternalSendTo(IOBuffer* buf,
+   return result;
+ }
+ 
++#if BUILDFLAG(IS_HAIKU)
++namespace {
++// Haiku's IPv4 multicast socket options (IP_MULTICAST_IF, IP_ADD_MEMBERSHIP, IP_ADD_SOURCE_MEMBERSHIP)
++// take an interface *address*; there is no ip_mreqn, and the RFC 3678 MCAST_* forms are rejected with
++// EINVAL by hrev60580 (tests/netprobe/udpprobe.c). Index 0 means INADDR_ANY (default interface).
++bool InterfaceIPv4Address(uint32_t index, in_addr* out) {
++  if (index == 0) {
++    out->s_addr = htonl(INADDR_ANY);
++    return true;
++  }
++  ifreq req = {};
++  if (!if_indextoname(index, req.ifr_name)) {
++    errno = ENXIO;
++    return false;
++  }
++  base::ScopedFD fd(socket(AF_INET, SOCK_DGRAM, 0));
++  if (!fd.is_valid() || ioctl(fd.get(), SIOCGIFADDR, &req) < 0) {
++    return false;
++  }
++  *out = reinterpret_cast<sockaddr_in*>(&req.ifr_addr)->sin_addr;
++  return true;
++}
++}  // namespace
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ int UDPSocketPosix::SetMulticastOptions() {
+   if (!(socket_options_ & SOCKET_OPTION_MULTICAST_LOOP)) {
+     int rv;
+@@ -1501,9 +1549,15 @@ int UDPSocketPosix::SetMulticastOptions() {
+     switch (addr_family_) {
+       case AF_INET: {
+ #if BUILDFLAG(IS_HAIKU)
+-        // Haiku's IP_MULTICAST_IF takes only an interface address, not an
+-        // index (no ip_mreqn).
+-        return ERR_NOT_IMPLEMENTED;
++        in_addr iface = {};
++        if (!InterfaceIPv4Address(multicast_interface_, &iface)) {
++          return MapSystemError(errno);
++        }
++        int rv = setsockopt(socket_, IPPROTO_IP, IP_MULTICAST_IF, &iface,
++                            sizeof(iface));
++        if (rv)
++          return MapSystemError(errno);
++        break;
+ #else
+         ip_mreqn mreq = {};
+         mreq.imr_ifindex = multicast_interface_;
+@@ -1573,16 +1627,12 @@ int UDPSocketPosix::JoinGroup(const IPAddress& group_address) const {
+       if (addr_family_ != AF_INET)
+         return ERR_ADDRESS_INVALID;
+ #if BUILDFLAG(IS_HAIKU)
+-      // No ip_mreqn on Haiku; the RFC 3678 group_req form takes the index.
+-      group_req mreq = {};
+-      mreq.gr_interface = multicast_interface_;
+-      socklen_t group_len = sizeof(mreq.gr_group);
+-      if (!IPEndPoint(group_address, 0)
+-               .ToSockAddr(reinterpret_cast<sockaddr*>(&mreq.gr_group),
+-                           &group_len)) {
+-        return ERR_ADDRESS_INVALID;
++      ip_mreq mreq = {};
++      if (!InterfaceIPv4Address(multicast_interface_, &mreq.imr_interface)) {
++        return MapSystemError(errno);
+       }
+-      int rv = setsockopt(socket_, IPPROTO_IP, MCAST_JOIN_GROUP, &mreq, sizeof(mreq));
++      mreq.imr_multiaddr = ToInAddr(group_address);
++      int rv = setsockopt(socket_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+ #else
+       ip_mreqn mreq = {};
+       mreq.imr_ifindex = multicast_interface_;
+@@ -1623,16 +1673,12 @@ int UDPSocketPosix::LeaveGroup(const IPAddress& group_address) const {
+       if (addr_family_ != AF_INET)
+         return ERR_ADDRESS_INVALID;
+ #if BUILDFLAG(IS_HAIKU)
+-      // No ip_mreqn on Haiku; the RFC 3678 group_req form takes the index.
+-      group_req mreq = {};
+-      mreq.gr_interface = multicast_interface_;
+-      socklen_t group_len = sizeof(mreq.gr_group);
+-      if (!IPEndPoint(group_address, 0)
+-               .ToSockAddr(reinterpret_cast<sockaddr*>(&mreq.gr_group),
+-                           &group_len)) {
+-        return ERR_ADDRESS_INVALID;
++      ip_mreq mreq = {};
++      if (!InterfaceIPv4Address(multicast_interface_, &mreq.imr_interface)) {
++        return MapSystemError(errno);
+       }
+-      int rv = setsockopt(socket_, IPPROTO_IP, MCAST_LEAVE_GROUP, &mreq, sizeof(mreq));
++      mreq.imr_multiaddr = ToInAddr(group_address);
++      int rv = setsockopt(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
+ #else
+       ip_mreqn mreq = {};
+       mreq.imr_ifindex = multicast_interface_;
+@@ -1687,11 +1733,29 @@ int UDPSocketPosix::SetSourceGroupMembership(const IPAddress& group_address,
+     return ERR_ADDRESS_INVALID;
+   }
+ 
++#if BUILDFLAG(IS_HAIKU)
++  // IPv4 only (Haiku's IPv6 has no group membership); address-based ip_mreq_source form.
++  if (!group_address.IsIPv4()) {
++    return ERR_NOT_IMPLEMENTED;
++  }
++  ip_mreq_source src_mreq = {};
++  if (!InterfaceIPv4Address(interface_index, &src_mreq.imr_interface)) {
++    return MapSystemError(errno);
++  }
++  src_mreq.imr_multiaddr = ToInAddr(group_address);
++  src_mreq.imr_sourceaddr = ToInAddr(source_address);
++  int haiku_option = option == MCAST_JOIN_SOURCE_GROUP ? IP_ADD_SOURCE_MEMBERSHIP
++                                                       : IP_DROP_SOURCE_MEMBERSHIP;
++  int haiku_rv = setsockopt(socket_, IPPROTO_IP, haiku_option, &src_mreq,
++                            sizeof(src_mreq));
++  return haiku_rv < 0 ? MapSystemError(errno) : OK;
++#else
+   group_source_req mreq =
+       CreateSourceGroupRequest(group_address, source_address, interface_index);
+   int proto = group_address.IsIPv4() ? IPPROTO_IP : IPPROTO_IPV6;
+   int rv = setsockopt(socket_, proto, option, &mreq, sizeof(mreq));
+   return rv < 0 ? MapSystemError(errno) : OK;
++#endif  // BUILDFLAG(IS_HAIKU)
+ #endif
+ }
+ 
+diff --git a/net/third_party/quiche/src b/net/third_party/quiche/src
+index ac027f3065b..7d9c2391157 160000
+--- a/net/third_party/quiche/src
++++ b/net/third_party/quiche/src
+@@ -1 +1 @@
+-Subproject commit ac027f3065b8dcdf268386040785a5dc759f79a9
++Subproject commit 7d9c2391157412666f352420bd8971cc9c3f2bd4
+-- 
+2.53.0
+

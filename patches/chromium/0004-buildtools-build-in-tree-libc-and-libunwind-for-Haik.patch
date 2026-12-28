@@ -1,0 +1,64 @@
+From d2e1ffc88b643444a5756b2b3226b74e23926db5 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:45:47 +0700
+Subject: [PATCH 004/129] buildtools: build in-tree libc++ and libunwind for
+ Haiku
+
+libc++: also build filesystem/directory_entry.cpp (std::filesystem). libunwind: dl_iterate_phdr comes from libbsd (_LIBUNWIND_USE_HAIKU_BSD_LIB, -lbsd); Haiku names the segment PT_EH_FRAME. libc++abi needs no GN change (no futex; cxa_thread_atexit is already built for is_posix).
+
+(cherry picked from commit 512708a588cd666638e28611a0e467153292cc18)
+---
+ buildtools/third_party/libc++/BUILD.gn    |  6 +++---
+ buildtools/third_party/libunwind/BUILD.gn | 12 ++++++++++++
+ 2 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/buildtools/third_party/libc++/BUILD.gn b/buildtools/third_party/libc++/BUILD.gn
+index e459bcb42f4..e444d2f7f6c 100644
+--- a/buildtools/third_party/libc++/BUILD.gn
++++ b/buildtools/third_party/libc++/BUILD.gn
+@@ -511,9 +511,9 @@ target(libcxx_target_type, "libc++") {
+     sources += [ "//third_party/libc++/src/src/new.cpp" ]
+   }
+ 
+-  if (is_linux) {
+-    # These sources are necessary for the Centipede fuzzer,
+-    # which currently only needs to run on Linux.
++  # These sources are necessary for the Centipede fuzzer, which currently only
++  # needs to run on Linux. Haiku needs them for std::filesystem.
++  if (is_linux || is_haiku) {
+     sources += [ "//third_party/libc++/src/src/filesystem/directory_entry.cpp" ]
+   }
+ 
+diff --git a/buildtools/third_party/libunwind/BUILD.gn b/buildtools/third_party/libunwind/BUILD.gn
+index 90833afc528..909fac2b8e1 100644
+--- a/buildtools/third_party/libunwind/BUILD.gn
++++ b/buildtools/third_party/libunwind/BUILD.gn
+@@ -17,6 +17,15 @@ config("libunwind_config") {
+     # unwind its own frames.
+     "-funwind-tables",
+   ]
++  if (is_haiku) {
++    defines += [
++      # dl_iterate_phdr() is in Haiku's libbsd, not in libroot.
++      "_LIBUNWIND_USE_HAIKU_BSD_LIB=1",
++
++      # Haiku's <elf.h> calls this segment type PT_EH_FRAME.
++      "PT_GNU_EH_FRAME=PT_EH_FRAME",
++    ]
++  }
+ }
+ 
+ # TODO(crbug.com/40273848): Move this build file to third_party/libc++/BUILD.gn
+@@ -36,6 +45,9 @@ source_set("libunwind") {
+   # in //build/modules:system, so they conflict in a modules build.
+   use_libcxx_modules = false
+ 
++  if (is_haiku) {
++    libs = [ "bsd" ]
++  }
+   sources = [
+     # C++ sources
+     "//third_party/libunwind/src/src/Unwind-EHABI.cpp",
+-- 
+2.53.0
+

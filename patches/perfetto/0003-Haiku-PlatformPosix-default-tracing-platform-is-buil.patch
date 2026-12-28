@@ -1,0 +1,27 @@
+From c09368fbebca7228368353e330a7ceaa26b1ccf6 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 14:28:12 +0700
+Subject: [PATCH 3/3] Haiku: PlatformPosix (default tracing platform) is built
+ for Haiku
+
+(cherry picked from commit f0b1f8da0b4a98dd7e79b27099c50cb690e1e816)
+---
+ src/tracing/platform_posix.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/tracing/platform_posix.cc b/src/tracing/platform_posix.cc
+index c45d9bcde1..1607413b53 100644
+--- a/src/tracing/platform_posix.cc
++++ b/src/tracing/platform_posix.cc
+@@ -20,7 +20,7 @@
+     PERFETTO_BUILDFLAG(PERFETTO_OS_ANDROID) || \
+     PERFETTO_BUILDFLAG(PERFETTO_OS_FUCHSIA) || \
+     PERFETTO_BUILDFLAG(PERFETTO_OS_FREEBSD) || \
+-    PERFETTO_BUILDFLAG(PERFETTO_OS_APPLE)
++    PERFETTO_BUILDFLAG(PERFETTO_OS_APPLE) || defined(__HAIKU__)
+ 
+ #include "perfetto/ext/base/file_utils.h"
+ #include "perfetto/ext/base/thread_task_runner.h"
+-- 
+2.53.0
+

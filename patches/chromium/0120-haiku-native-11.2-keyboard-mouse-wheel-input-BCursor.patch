@@ -1,0 +1,1569 @@
+From 7252417cc247fab55201e2f47267e6ecd2ad09a6 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 07:14:28 +0700
+Subject: [PATCH 120/129] haiku-native(11.2): keyboard/mouse/wheel input,
+ BCursor, window states, CSD drag, clean quit
+
+---
+ ui/haiku_native/BUILD.gn                      |  11 +-
+ ui/haiku_native/haiku_input_unittest.cc       |  64 +++
+ ui/haiku_native/haiku_native_api.h            | 149 +++++-
+ ui/ozone/platform/haiku/BUILD.gn              |   4 +
+ ui/ozone/platform/haiku/haiku_input.cc        | 335 ++++++++++++
+ ui/ozone/platform/haiku/haiku_input.h         |  50 ++
+ ui/ozone/platform/haiku/haiku_screen.cc       |  21 +-
+ ui/ozone/platform/haiku/haiku_screen.h        |   9 +-
+ ui/ozone/platform/haiku/haiku_window.cc       | 492 +++++++++++++++++-
+ ui/ozone/platform/haiku/haiku_window.h        |  34 +-
+ .../platform/haiku/ozone_platform_haiku.cc    |  21 +-
+ 11 files changed, 1144 insertions(+), 46 deletions(-)
+ create mode 100644 ui/haiku_native/haiku_input_unittest.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_input.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_input.h
+
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index 58a6f42bb49..bc92740b0bc 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -28,13 +28,22 @@ component("haiku_native") {
+ }
+ 
+ test("haiku_native_unittests") {
+-  sources = [ "select_file_dialog_haiku_unittest.cc" ]
++  sources = [
++    "haiku_input_unittest.cc",
++    "select_file_dialog_haiku_unittest.cc",
++  ]
++  # haiku_input.cc is already in //ui/ozone/platform/haiku:haiku, which this
++  # test links through //ui/shell_dialogs. Compiling it again duplicates the
++  # symbols.
+   deps = [
+     ":haiku_native",
+     "//base",
+     "//base/test:run_all_unittests",
+     "//base/test:test_support",
+     "//testing/gtest",
++    "//ui/events",
++    "//ui/events:dom_keycode_converter",
++    "//ui/events:events_base",
+     "//ui/shell_dialogs",
+   ]
+ }
+diff --git a/ui/haiku_native/haiku_input_unittest.cc b/ui/haiku_native/haiku_input_unittest.cc
+new file mode 100644
+index 00000000000..bda41b711b6
+--- /dev/null
++++ b/ui/haiku_native/haiku_input_unittest.cc
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_input.h"
++
++#include "base/containers/span.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
++#include "ui/events/keycodes/dom/dom_key.h"
++
++namespace ui {
++namespace {
++
++TEST(HaikuInputTest, ModifiersMatchWaylandShortcutMapping) {
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000002), EF_CONTROL_DOWN);
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000004), EF_ALT_DOWN);
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000040), EF_ALTGR_DOWN);
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000001), EF_SHIFT_DOWN);
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000008), EF_CAPS_LOCK_ON);
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000020), EF_NUM_LOCK_ON);
++  EXPECT_EQ(HaikuModifiersToEventFlags(0x00000002 | 0x00000001),
++            EF_CONTROL_DOWN | EF_SHIFT_DOWN);
++}
++
++TEST(HaikuInputTest, ScancodesMatchPhysicalKeys) {
++  EXPECT_EQ(HaikuScancodeToDomCode(0x12), DomCode::DIGIT1);
++  EXPECT_EQ(HaikuDomCodeToKeyboardCode(DomCode::DIGIT1), VKEY_1);
++  EXPECT_EQ(HaikuScancodeToDomCode(0x3c), DomCode::US_A);
++  EXPECT_EQ(HaikuDomCodeToKeyboardCode(DomCode::US_A), VKEY_A);
++  EXPECT_EQ(HaikuScancodeToDomCode(0x5d), DomCode::ALT_LEFT);
++  EXPECT_EQ(HaikuScancodeToDomCode(0x57), DomCode::ARROW_UP);
++  EXPECT_EQ(HaikuDomKey(DomCode::ARROW_UP, {}), DomKey::ARROW_UP);
++  EXPECT_EQ(HaikuScancodeToDomCode(0x6c), DomCode::NONE);
++}
++
++TEST(HaikuInputTest, Utf8CyrillicAndControlBytes) {
++  const uint8_t cyrillic[] = {0xd0, 0x90};
++  const uint8_t home_byte[] = {0x01};
++  EXPECT_EQ(HaikuDomKey(DomCode::US_A, cyrillic), DomKey::FromCharacter(0x0410));
++  EXPECT_EQ(HaikuDomKey(DomCode::US_A, home_byte), DomKey::NONE);
++  EXPECT_EQ(HaikuDomKey(DomCode::NUMPAD7, home_byte), DomKey::HOME);
++  EXPECT_EQ(HaikuDomKey(DomCode::ESCAPE, {}), DomKey::ESCAPE);
++}
++
++TEST(HaikuInputTest, WheelSignMatchesWaylandClient) {
++  EXPECT_EQ(HaikuWheelDeltaToOffset(1.f), -MouseWheelEvent::kWheelDelta);
++  EXPECT_EQ(HaikuWheelDeltaToOffset(-1.f), MouseWheelEvent::kWheelDelta);
++  EXPECT_EQ(HaikuWheelDeltaToOffset(0.f), 0);
++}
++
++TEST(HaikuInputTest, MouseButtonsFollowHaikuSeat) {
++  EXPECT_EQ(HaikuButtonBitToEventFlag(0), EF_LEFT_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonBitToEventFlag(1), EF_RIGHT_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonBitToEventFlag(2), EF_MIDDLE_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonBitToEventFlag(3), EF_FORWARD_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonBitToEventFlag(4), EF_BACK_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonsToEventFlags(0x1 | 0x4),
++            EF_LEFT_MOUSE_BUTTON | EF_MIDDLE_MOUSE_BUTTON);
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index b47fd20daaa..0ac9d495125 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -159,16 +159,86 @@ typedef void (*hn_notify_click_fn)(void* ctx, const char* message_id);
+  * back into this API from the callback. The GPU process must not call any of
+  * these (they live in the browser, next to BApplication). */
+ 
+-#define HN_WINDOW_API_VERSION 1
++#define HN_WINDOW_API_VERSION 2
+ 
+ enum hn_window_event_kind {
+   HN_WINDOW_EVENT_BOUNDS = 1,
+   HN_WINDOW_EVENT_CLOSE_REQUEST = 2,
+   HN_WINDOW_EVENT_ACTIVATION = 3,
++  /* ---- version 2 (stage 11.2). Old kinds stay. ---- */
++  HN_WINDOW_EVENT_KEY = 4,
++  HN_WINDOW_EVENT_POINTER = 5,
++  HN_WINDOW_EVENT_WHEEL = 6,
++  HN_WINDOW_EVENT_STATE = 7,
++  HN_WINDOW_EVENT_CAPTURE_LOST = 8,
++  /* window_id 0. Haiku asked the application to quit (shutdown or Deskbar). */
++  HN_WINDOW_EVENT_APP_QUIT = 9,
++};
++
++enum hn_platform_state {
++  HN_STATE_NORMAL = 0,
++  HN_STATE_MAXIMIZED = 1,
++  HN_STATE_MINIMIZED = 2,
++  HN_STATE_FULLSCREEN = 3,
++};
++
++/* Values match ui/base/hit_test.h only after HaikuWindow translates them.
++ * The shim never includes that header. */
++enum hn_drag_hit {
++  HN_DRAG_MOVE = 1,
++  HN_DRAG_LEFT = 2,
++  HN_DRAG_RIGHT = 3,
++  HN_DRAG_TOP = 4,
++  HN_DRAG_BOTTOM = 5,
++  HN_DRAG_TOP_LEFT = 6,
++  HN_DRAG_TOP_RIGHT = 7,
++  HN_DRAG_BOTTOM_LEFT = 8,
++  HN_DRAG_BOTTOM_RIGHT = 9,
++};
++
++/* Numeric values are BCursorID in os/app/Cursor.h. The shim static_asserts
++ * each one. 0 in window_set_cursor means the system arrow. */
++enum hn_cursor_id {
++  HN_CURSOR_SYSTEM_DEFAULT = 1,
++  HN_CURSOR_I_BEAM = 2,
++  HN_CURSOR_CONTEXT_MENU = 3,
++  HN_CURSOR_COPY = 4,
++  HN_CURSOR_CROSS_HAIR = 5,
++  HN_CURSOR_FOLLOW_LINK = 6,
++  HN_CURSOR_GRAB = 7,
++  HN_CURSOR_GRABBING = 8,
++  HN_CURSOR_HELP = 9,
++  HN_CURSOR_I_BEAM_HORIZONTAL = 10,
++  HN_CURSOR_MOVE = 11,
++  HN_CURSOR_NO_CURSOR = 12,
++  HN_CURSOR_NOT_ALLOWED = 13,
++  HN_CURSOR_PROGRESS = 14,
++  HN_CURSOR_RESIZE_NORTH = 15,
++  HN_CURSOR_RESIZE_EAST = 16,
++  HN_CURSOR_RESIZE_SOUTH = 17,
++  HN_CURSOR_RESIZE_WEST = 18,
++  HN_CURSOR_RESIZE_NORTH_EAST = 19,
++  HN_CURSOR_RESIZE_NORTH_WEST = 20,
++  HN_CURSOR_RESIZE_SOUTH_EAST = 21,
++  HN_CURSOR_RESIZE_SOUTH_WEST = 22,
++  HN_CURSOR_RESIZE_NORTH_SOUTH = 23,
++  HN_CURSOR_RESIZE_EAST_WEST = 24,
++  HN_CURSOR_RESIZE_NORTH_EAST_SOUTH_WEST = 25,
++  HN_CURSOR_RESIZE_NORTH_WEST_SOUTH_EAST = 26,
++  HN_CURSOR_ZOOM_IN = 27,
++  HN_CURSOR_ZOOM_OUT = 28,
++  HN_CURSOR_CREATE_LINK = 29,
+ };
+ 
+ /* Client origin is in screen pixels (BWindow::Frame left/top). Width and
+- * height are the client pixel size (IntegerWidth()+1), not the decorator. */
++ * height are the client pixel size (IntegerWidth()+1), not the decorator.
++ * Version 2 appends input fields. A reader checks struct_size before them.
++ * For KEY, |x| is unused, |key_code| is the Haiku scancode, and |active| is 1
++ * on press and 0 on release (ACTIVATION still uses |active| as focus). For
++ * POINTER and WHEEL, |x| and |y| are client pixels (be:view_where), which may
++ * be negative while the pointer is captured outside the window. A POINTER
++ * press has the changed bit set in |buttons|; a release has it only in
++ * |changed_buttons|. */
+ typedef struct hn_window_event {
+   uint32_t struct_size;
+   uint32_t window_id;
+@@ -178,6 +248,21 @@ typedef struct hn_window_event {
+   int32_t width;
+   int32_t height;
+   int active; /* 1 focused, 0 not; meaningful for ACTIVATION */
++  /* ---- version 2 ---- */
++  int32_t key_code;
++  int32_t modifiers; /* Haiku modifiers() bitfield */
++  int32_t raw_char;
++  int32_t buttons;         /* Haiku button mask after the change */
++  int32_t changed_buttons; /* one Haiku bit, or 0 for a move */
++  int32_t clicks;
++  int32_t repeat; /* 1 when be:key_repeat > 0 */
++  int32_t transit; /* B_ENTERED_VIEW .. B_OUTSIDE_VIEW */
++  float wheel_x;
++  float wheel_y;
++  int32_t state; /* hn_platform_state */
++  int32_t utf8_len;
++  int64_t when_us; /* system_time() microseconds, 0 if the message had none */
++  char utf8[16];   /* not necessarily NUL-terminated; use utf8_len */
+ } hn_window_event;
+ 
+ typedef void (*hn_window_event_fn)(void* ctx, const hn_window_event* event);
+@@ -221,6 +306,45 @@ typedef struct hn_window_api {
+                         int32_t height, int32_t stride_bytes, int32_t damage_x,
+                         int32_t damage_y, int32_t damage_width,
+                         int32_t damage_height);
++
++  /* ---- version 2 (stage 11.2). Appended; v1 callers stop at window_present.
++   * ---- */
++  /* 1: BView::SetMouseEventMask while a mouse-down is current, otherwise
++   * SetEventMask until the next call with capture 0. 0 clears that mask. */
++  void (*window_set_capture)(uint32_t id, int capture);
++  /* |cursor_id| is hn_cursor_id, or 0 for the system arrow. */
++  void (*window_set_cursor)(uint32_t id, int cursor_id);
++  /* BGRA rows, not premultiplied (B_RGBA32). Returns 0 if the cursor was set,
++   * 1 if refused (the previous cursor stays). The shim copies the pixels. */
++  int (*window_set_cursor_bitmap)(uint32_t id, int32_t width, int32_t height,
++                                  int32_t hotspot_x, int32_t hotspot_y,
++                                  const uint8_t* bgra, int32_t stride_bytes);
++  void (*window_minimize)(uint32_t id, int minimize);
++  void (*window_maximize)(uint32_t id);
++  /* Leaves fullscreen and zoom, unminimizes, reports HN_STATE_NORMAL. */
++  void (*window_restore)(uint32_t id);
++  void (*window_set_fullscreen)(uint32_t id, int fullscreen);
++  /* Widths are BWindow coordinate widths (pixel count minus 1), the same unit
++   * as ResizeTo. A max of 32767 means "no maximum". */
++  void (*window_set_size_limits)(uint32_t id, int32_t min_w, int32_t max_w,
++                                 int32_t min_h, int32_t max_h);
++  /* 1: B_FLOATING_ALL_WINDOW_FEEL (always on top, PiP). 0: B_NORMAL. */
++  void (*window_set_floating)(uint32_t id, int floating);
++  /* Borderless windows only do something visible; a titled window still
++   * accepts the call. |hit| is hn_drag_hit. Motion until mouse-up is handled
++   * inside the shim and not forwarded as pointer moves. */
++  void (*window_begin_drag)(uint32_t id, int hit);
++  /* Warp the pointer. |x| and |y| are screen pixels (Haiku coordinates). */
++  void (*window_move_cursor)(int32_t x, int32_t y);
++  /* Screen pixels, Haiku coordinates. Writes the last known point on failure. */
++  void (*screen_cursor_position)(int32_t* x, int32_t* y);
++  /* get_key_repeat_delay, microseconds. 0 if the input server does not answer.
++   * Repeats themselves arrive as key events with repeat=1; this is the setting
++   * those events already follow. */
++  int64_t (*key_repeat_delay_us)(void);
++  /* get_key_repeat_rate's int32 (microseconds between repeats; the kit's own
++   * fallback is 250000). 0 if the input server does not answer. */
++  int32_t (*key_repeat_rate)(void);
+ } hn_window_api;
+ 
+ typedef struct hn_api {
+@@ -376,22 +500,31 @@ static inline int hn_has_window(const hn_api* api) {
+          api->window_api != NULL;
+ }
+ 
+-/* The window group, or NULL if the hook is missing or the group is older or
+- * incomplete. */
++/* The window group, or NULL if the hook is missing or the group is older than
++ * version 2. The native platform requires the input and state calls; a v1 shim
++ * makes --ozone-platform=haiku fail in InitializeUI instead of running a
++ * window that cannot take keys. Wayland does not call this. */
+ static inline const hn_window_api* hn_window_api_get(const hn_api* api) {
+   if (!hn_has_window(api))
+     return NULL;
+   const hn_window_api* w = api->window_api();
+-  if (w == NULL || w->version < 1 ||
+-      w->struct_size < offsetof(hn_window_api, window_present) +
+-                           sizeof(w->window_present) ||
++  if (w == NULL || w->version < 2 ||
++      w->struct_size < offsetof(hn_window_api, key_repeat_rate) +
++                           sizeof(w->key_repeat_rate) ||
+       w->app_start == NULL || w->app_stop == NULL ||
+       w->screen_refresh_interval_us == NULL || w->screen_frame == NULL ||
+       w->window_create == NULL || w->window_destroy == NULL ||
+       w->window_show == NULL || w->window_hide == NULL ||
+       w->window_set_title == NULL || w->window_set_bounds == NULL ||
+       w->window_set_native_frame == NULL || w->window_activate == NULL ||
+-      w->window_present == NULL)
++      w->window_present == NULL || w->window_set_capture == NULL ||
++      w->window_set_cursor == NULL || w->window_set_cursor_bitmap == NULL ||
++      w->window_minimize == NULL || w->window_maximize == NULL ||
++      w->window_restore == NULL || w->window_set_fullscreen == NULL ||
++      w->window_set_size_limits == NULL || w->window_set_floating == NULL ||
++      w->window_begin_drag == NULL || w->window_move_cursor == NULL ||
++      w->screen_cursor_position == NULL || w->key_repeat_delay_us == NULL ||
++      w->key_repeat_rate == NULL)
+     return NULL;
+   return w;
+ }
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+index d521d168796..267d37a1077 100644
+--- a/ui/ozone/platform/haiku/BUILD.gn
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -16,6 +16,8 @@ source_set("haiku") {
+     "haiku_frame_gpu.h",
+     "haiku_frame_host.cc",
+     "haiku_frame_host.h",
++    "haiku_input.cc",
++    "haiku_input.h",
+     "haiku_screen.cc",
+     "haiku_screen.h",
+     "haiku_surface_factory.cc",
+@@ -42,6 +44,7 @@ source_set("haiku") {
+     "//ui/base/ime",
+     "//ui/display",
+     "//ui/events",
++    "//ui/events:dom_keycode_converter",
+     "//ui/events:events_base",
+     "//ui/events/devices",
+     "//ui/events/ozone/layout",
+@@ -52,6 +55,7 @@ source_set("haiku") {
+     "//ui/ozone:ozone_base",
+     "//ui/ozone/common",
+     "//ui/platform_window",
++    "//ui/platform_window/wm",
+   ]
+ }
+ 
+diff --git a/ui/ozone/platform/haiku/haiku_input.cc b/ui/ozone/platform/haiku/haiku_input.cc
+new file mode 100644
+index 00000000000..4b34283df6b
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_input.cc
+@@ -0,0 +1,335 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_input.h"
++
++#include <cmath>
++#include <optional>
++
++#include "base/containers/span.h"
++#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
++#include "ui/events/keycodes/dom/keycode_converter.h"
++#include "ui/events/keycodes/keyboard_code_conversion.h"
++
++namespace ui {
++namespace {
++
++// Linux evdev code for each Haiku scancode, from HaikuSeat::FromHaikuKeyCode
++// (refs/wayland-server-x547/HaikuSeat.cpp) and WaylandKeycodes.h. 0 is absent.
++// Index is the Haiku "key" field. 0x6a is B_NUMPAD_EQUAL_KEY in InterfaceDefs.h
++// and KEY_YEN in that table; both names stay so the Wayland and native builds
++// name the same physical key.
++constexpr int kEvdevByHaikuScancode[] = {
++    /* 0x00 */ 0,   1,   59,  60,  61,  62,  63,  64,  65,  66,  67,  68,
++    /* 0x0c */ 87,  88,  99,  70,  119, 41,  2,   3,   4,   5,   6,   7,
++    /* 0x18 */ 8,   9,   10,  11,  12,  13,  14,  110, 102, 104, 69,  98,
++    /* 0x24 */ 55,  74,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,
++    /* 0x30 */ 25,  26,  27,  43,  111, 107, 109, 71,  72,  73,  78,  58,
++    /* 0x3c */ 30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,  28,
++    /* 0x48 */ 75,  76,  77,  42,  44,  45,  46,  47,  48,  49,  50,  51,
++    /* 0x54 */ 52,  53,  54,  103, 79,  80,  81,  96,  29,  56,  57,  100,
++    /* 0x60 */ 97,  105, 108, 106, 82,  83,  125, 126, 127, 86,  124, 89,
++};
++
++static_assert(sizeof(kEvdevByHaikuScancode) / sizeof(int) == 0x6c,
++              "Haiku scancode table must cover 0x00..0x6b");
++
++bool DecodeUtf8(base::span<const uint8_t> bytes, uint32_t* codepoint) {
++  if (bytes.empty())
++    return false;
++  uint8_t lead = bytes[0];
++  size_t need = 0;
++  uint32_t cp = 0;
++  if (lead < 0x80) {
++    need = 1;
++    cp = lead;
++  } else if ((lead & 0xe0) == 0xc0) {
++    need = 2;
++    cp = lead & 0x1f;
++  } else if ((lead & 0xf0) == 0xe0) {
++    need = 3;
++    cp = lead & 0x0f;
++  } else if ((lead & 0xf8) == 0xf0) {
++    need = 4;
++    cp = lead & 0x07;
++  } else {
++    return false;
++  }
++  if (bytes.size() < need)
++    return false;
++  for (size_t i = 1; i < need; i++) {
++    uint8_t cont = bytes[i];
++    if ((cont & 0xc0) != 0x80)
++      return false;
++    cp = (cp << 6) | (cont & 0x3f);
++  }
++  if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
++    return false;
++  // Overlong encodings and the UTF-8 "bytes are a C0 control" trap.
++  if (need == 2 && cp < 0x80)
++    return false;
++  if (need == 3 && cp < 0x800)
++    return false;
++  if (need == 4 && cp < 0x10000)
++    return false;
++  *codepoint = cp;
++  return true;
++}
++
++bool IsCombiningMark(uint32_t cp) {
++  return (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x1ab0 && cp <= 0x1aff) ||
++         (cp >= 0x1dc0 && cp <= 0x1dff) || (cp >= 0x20d0 && cp <= 0x20ff) ||
++         (cp >= 0xfe20 && cp <= 0xfe2f);
++}
++
++bool IsPrintable(uint32_t cp) {
++  return cp >= 0x20 && cp != 0x7f && cp < 0x10ffff;
++}
++
++// Keys whose DOM key is fixed by the physical key, not by the layout bytes.
++std::optional<DomKey> IntrinsicDomKey(DomCode code) {
++  switch (code) {
++    case DomCode::ESCAPE:
++      return DomKey::ESCAPE;
++    case DomCode::TAB:
++      return DomKey::TAB;
++    case DomCode::ENTER:
++    case DomCode::NUMPAD_ENTER:
++      return DomKey::ENTER;
++    case DomCode::BACKSPACE:
++      return DomKey::BACKSPACE;
++    case DomCode::DEL:
++      return DomKey::DEL;
++    case DomCode::INSERT:
++      return DomKey::INSERT;
++    case DomCode::HOME:
++      return DomKey::HOME;
++    case DomCode::END:
++      return DomKey::END;
++    case DomCode::PAGE_UP:
++      return DomKey::PAGE_UP;
++    case DomCode::PAGE_DOWN:
++      return DomKey::PAGE_DOWN;
++    case DomCode::ARROW_LEFT:
++      return DomKey::ARROW_LEFT;
++    case DomCode::ARROW_RIGHT:
++      return DomKey::ARROW_RIGHT;
++    case DomCode::ARROW_UP:
++      return DomKey::ARROW_UP;
++    case DomCode::ARROW_DOWN:
++      return DomKey::ARROW_DOWN;
++    case DomCode::F1:
++      return DomKey::F1;
++    case DomCode::F2:
++      return DomKey::F2;
++    case DomCode::F3:
++      return DomKey::F3;
++    case DomCode::F4:
++      return DomKey::F4;
++    case DomCode::F5:
++      return DomKey::F5;
++    case DomCode::F6:
++      return DomKey::F6;
++    case DomCode::F7:
++      return DomKey::F7;
++    case DomCode::F8:
++      return DomKey::F8;
++    case DomCode::F9:
++      return DomKey::F9;
++    case DomCode::F10:
++      return DomKey::F10;
++    case DomCode::F11:
++      return DomKey::F11;
++    case DomCode::F12:
++      return DomKey::F12;
++    case DomCode::CAPS_LOCK:
++      return DomKey::CAPS_LOCK;
++    case DomCode::NUM_LOCK:
++      return DomKey::NUM_LOCK;
++    case DomCode::SCROLL_LOCK:
++      return DomKey::SCROLL_LOCK;
++    case DomCode::PAUSE:
++      return DomKey::PAUSE;
++    case DomCode::PRINT_SCREEN:
++      return DomKey::PRINT_SCREEN;
++    case DomCode::SHIFT_LEFT:
++    case DomCode::SHIFT_RIGHT:
++      return DomKey::SHIFT;
++    case DomCode::CONTROL_LEFT:
++    case DomCode::CONTROL_RIGHT:
++      return DomKey::CONTROL;
++    case DomCode::ALT_LEFT:
++    case DomCode::ALT_RIGHT:
++      return DomKey::ALT;
++    case DomCode::META_LEFT:
++    case DomCode::META_RIGHT:
++      return DomKey::META;
++    case DomCode::CONTEXT_MENU:
++      return DomKey::CONTEXT_MENU;
++    default:
++      return std::nullopt;
++  }
++}
++
++bool IsNumpad(DomCode code) {
++  switch (code) {
++    case DomCode::NUMPAD0:
++    case DomCode::NUMPAD1:
++    case DomCode::NUMPAD2:
++    case DomCode::NUMPAD3:
++    case DomCode::NUMPAD4:
++    case DomCode::NUMPAD5:
++    case DomCode::NUMPAD6:
++    case DomCode::NUMPAD7:
++    case DomCode::NUMPAD8:
++    case DomCode::NUMPAD9:
++    case DomCode::NUMPAD_DIVIDE:
++    case DomCode::NUMPAD_MULTIPLY:
++    case DomCode::NUMPAD_SUBTRACT:
++    case DomCode::NUMPAD_ADD:
++    case DomCode::NUMPAD_DECIMAL:
++    case DomCode::NUMPAD_EQUAL:
++    case DomCode::NUMPAD_COMMA:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// Haiku function bytes from InterfaceDefs.h. Used when Num Lock is off and the
++// numpad key's "bytes" is Home/End/arrow rather than a digit. Not used for
++// letter keys: Ctrl+A also arrives as 0x01.
++std::optional<DomKey> FunctionByteDomKey(unsigned char byte) {
++  switch (byte) {
++    case 0x01:
++      return DomKey::HOME;
++    case 0x04:
++      return DomKey::END;
++    case 0x05:
++      return DomKey::INSERT;
++    case 0x08:
++      return DomKey::BACKSPACE;
++    case 0x09:
++      return DomKey::TAB;
++    case 0x0a:
++      return DomKey::ENTER;
++    case 0x0b:
++      return DomKey::PAGE_UP;
++    case 0x0c:
++      return DomKey::PAGE_DOWN;
++    case 0x1b:
++      return DomKey::ESCAPE;
++    case 0x1c:
++      return DomKey::ARROW_LEFT;
++    case 0x1d:
++      return DomKey::ARROW_RIGHT;
++    case 0x1e:
++      return DomKey::ARROW_UP;
++    case 0x1f:
++      return DomKey::ARROW_DOWN;
++    case 0x7f:
++      return DomKey::DEL;
++    default:
++      return std::nullopt;
++  }
++}
++
++}  // namespace
++
++DomCode HaikuScancodeToDomCode(int32_t scancode) {
++  base::span<const int> table(kEvdevByHaikuScancode);
++  if (scancode < 0 || static_cast<size_t>(scancode) >= table.size())
++    return DomCode::NONE;
++  int evdev = table[static_cast<size_t>(scancode)];
++  if (evdev <= 0)
++    return DomCode::NONE;
++  return KeycodeConverter::EvdevCodeToDomCode(evdev);
++}
++
++KeyboardCode HaikuDomCodeToKeyboardCode(DomCode code) {
++  if (code == DomCode::NONE)
++    return VKEY_UNKNOWN;
++  return DomCodeToUsLayoutKeyboardCode(code);
++}
++
++DomKey HaikuDomKey(DomCode code, base::span<const uint8_t> bytes) {
++  uint32_t cp = 0;
++  if (DecodeUtf8(bytes, &cp)) {
++    if (IsCombiningMark(cp))
++      return DomKey::DeadKeyFromCombiningCharacter(cp);
++    if (IsPrintable(cp))
++      return DomKey::FromCharacter(cp);
++  }
++  if (std::optional<DomKey> intrinsic = IntrinsicDomKey(code))
++    return *intrinsic;
++  if ((IsNumpad(code) || code == DomCode::NONE) && !bytes.empty()) {
++    if (std::optional<DomKey> from_byte = FunctionByteDomKey(bytes[0]))
++      return *from_byte;
++  }
++  return DomKey::NONE;
++}
++
++int HaikuModifiersToEventFlags(int32_t haiku_modifiers) {
++  // Bits from InterfaceDefs.h. Same assignment as ADR-0016 D9 and
++  // HaikuSeat::FromHaikuModifiers: Command is the primary shortcut (Alt on a
++  // PC keyboard in Haiku) and lands on Control so menu labels from patch 0099
++  // match the key the user holds. Option is xkb bit 7, which this tree's
++  // Wayland path stores as EF_ALTGR_DOWN.
++  constexpr int32_t kShift = 0x00000001;
++  constexpr int32_t kCommand = 0x00000002;
++  constexpr int32_t kControl = 0x00000004;
++  constexpr int32_t kCapsLock = 0x00000008;
++  constexpr int32_t kNumLock = 0x00000020;
++  constexpr int32_t kOption = 0x00000040;
++  int flags = 0;
++  if (haiku_modifiers & kShift)
++    flags |= EF_SHIFT_DOWN;
++  if (haiku_modifiers & kCommand)
++    flags |= EF_CONTROL_DOWN;
++  if (haiku_modifiers & kControl)
++    flags |= EF_ALT_DOWN;
++  if (haiku_modifiers & kOption)
++    flags |= EF_ALTGR_DOWN;
++  if (haiku_modifiers & kCapsLock)
++    flags |= EF_CAPS_LOCK_ON;
++  if (haiku_modifiers & kNumLock)
++    flags |= EF_NUM_LOCK_ON;
++  return flags;
++}
++
++int HaikuButtonBitToEventFlag(int bit_index) {
++  switch (bit_index) {
++    case 0:
++      return EF_LEFT_MOUSE_BUTTON;
++    case 1:
++      return EF_RIGHT_MOUSE_BUTTON;
++    case 2:
++      return EF_MIDDLE_MOUSE_BUTTON;
++    case 3:
++      return EF_FORWARD_MOUSE_BUTTON;
++    case 4:
++      return EF_BACK_MOUSE_BUTTON;
++    default:
++      return 0;
++  }
++}
++
++int HaikuButtonsToEventFlags(uint32_t haiku_buttons) {
++  int flags = 0;
++  for (int bit = 0; bit < 5; bit++) {
++    if (haiku_buttons & (1u << bit))
++      flags |= HaikuButtonBitToEventFlag(bit);
++  }
++  return flags;
++}
++
++int HaikuWheelDeltaToOffset(float delta) {
++  if (delta == 0.f)
++    return 0;
++  return static_cast<int>(
++      std::lround(-static_cast<double>(delta) * MouseWheelEvent::kWheelDelta));
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_input.h b/ui/ozone/platform/haiku/haiku_input.h
+new file mode 100644
+index 00000000000..e13716bed00
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_input.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_INPUT_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_INPUT_H_
++
++#include <stdint.h>
++
++#include "base/containers/span.h"
++#include "ui/events/keycodes/dom/dom_code.h"
++#include "ui/events/keycodes/dom/dom_key.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++
++namespace ui {
++
++// Haiku scancode ("key" int32, the same numbers HaikuSeat::FromHaikuKeyCode
++// maps) to a physical DomCode. Unknown scancodes are DomCode::NONE.
++DomCode HaikuScancodeToDomCode(int32_t scancode);
++
++// US-layout KeyboardCode for a physical DomCode (VKEY_A for the A key even
++// when the Haiku layout produces Cyrillic). VKEY_UNKNOWN when |code| is NONE.
++KeyboardCode HaikuDomCodeToKeyboardCode(DomCode code);
++
++// DomKey for one key event. Printable UTF-8 in |bytes| (including Cyrillic and
++// a dead-key composition) wins. Non-character keys use the DomCode. A control
++// byte produced by Haiku's control map on a character key is not turned into
++// a letter. A lone combining mark becomes a dead key.
++DomKey HaikuDomKey(DomCode code, base::span<const uint8_t> bytes);
++
++// B_COMMAND_KEY -> EF_CONTROL_DOWN, B_CONTROL_KEY -> EF_ALT_DOWN,
++// B_OPTION_KEY -> EF_ALTGR_DOWN (x512 bit 7), plus shift and the locks.
++int HaikuModifiersToEventFlags(int32_t haiku_modifiers);
++
++// One Haiku button bit index (0 = B_PRIMARY_MOUSE_BUTTON). 0 if unknown.
++// Bit 3 (B_MOUSE_BUTTON(4)) is forward and bit 4 (B_MOUSE_BUTTON(5)) is back,
++// matching HaikuSeat::FromHaikuMouseBtnCode.
++int HaikuButtonBitToEventFlag(int bit_index);
++
++// Every bit in |haiku_buttons| as Chromium mouse-button flags.
++int HaikuButtonsToEventFlags(uint32_t haiku_buttons);
++
++// One wheel notch (Haiku delta 1, the value x512 forwards as a Wayland axis of
++// 10) becomes -kWheelDelta. Positive Haiku dy scrolls content down; Chromium's
++// positive y offset scrolls up, and the Wayland client already negates.
++int HaikuWheelDeltaToOffset(float delta);
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_INPUT_H_
+diff --git a/ui/ozone/platform/haiku/haiku_screen.cc b/ui/ozone/platform/haiku/haiku_screen.cc
+index 4b3f86f5027..5f6e4a76427 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.cc
++++ b/ui/ozone/platform/haiku/haiku_screen.cc
+@@ -7,6 +7,8 @@
+ #include "ui/display/display_observer.h"
+ #include "ui/gfx/display_color_spaces.h"
+ #include "ui/gfx/native_ui_types.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
+ 
+ namespace ui {
+ 
+@@ -24,11 +26,13 @@ float RefreshHz(int64_t interval_us) {
+ }  // namespace
+ 
+ HaikuScreen::HaikuScreen(const gfx::Rect& bounds_px,
+-                         int64_t refresh_interval_us) {
++                         int64_t refresh_interval_us,
++                         gfx::Point screen_origin,
++                         bool query_cursor)
++    : screen_origin_(screen_origin), query_cursor_(query_cursor) {
+   display_ = display::Display(kHaikuDisplayId);
+   display_.set_bounds(bounds_px);
+-  // The Deskbar inset is phase 11.6. Until then a maximized window can cover
+-  // it; 11.1 does not implement maximize itself.
++  // The Deskbar inset is phase 11.6. A maximized window can cover it until then.
+   display_.set_work_area(bounds_px);
+   display_.set_device_scale_factor(1.0f);
+   display_.set_display_frequency(RefreshHz(refresh_interval_us));
+@@ -51,8 +55,15 @@ display::Display HaikuScreen::GetDisplayForAcceleratedWidget(
+ }
+ 
+ gfx::Point HaikuScreen::GetCursorScreenPoint() const {
+-  // No mouse in 11.1. A real cursor position would hide that.
+-  return gfx::Point();
++  if (!query_cursor_)
++    return gfx::Point();
++  const hn_window_api* api = hn_window_api_get(haiku_native::GetApi());
++  if (!api || !api->screen_cursor_position)
++    return gfx::Point();
++  int32_t x = 0;
++  int32_t y = 0;
++  api->screen_cursor_position(&x, &y);
++  return gfx::Point(x - screen_origin_.x(), y - screen_origin_.y());
+ }
+ 
+ gfx::AcceleratedWidget HaikuScreen::GetAcceleratedWidgetAtScreenPoint(
+diff --git a/ui/ozone/platform/haiku/haiku_screen.h b/ui/ozone/platform/haiku/haiku_screen.h
+index cc95cdcd082..5c87d0579ab 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.h
++++ b/ui/ozone/platform/haiku/haiku_screen.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/observer_list.h"
+ #include "ui/display/display.h"
++#include "ui/gfx/geometry/point.h"
+ #include "ui/ozone/public/platform_screen.h"
+ 
+ namespace ui {
+@@ -19,7 +20,11 @@ namespace ui {
+ // is not subtracted (phase 11.6).
+ class HaikuScreen : public PlatformScreen {
+  public:
+-  HaikuScreen(const gfx::Rect& bounds_px, int64_t refresh_interval_us);
++  // |query_cursor| is false in the GPU process, which must not dlopen the shim.
++  HaikuScreen(const gfx::Rect& bounds_px,
++              int64_t refresh_interval_us,
++              gfx::Point screen_origin,
++              bool query_cursor);
+ 
+   HaikuScreen(const HaikuScreen&) = delete;
+   HaikuScreen& operator=(const HaikuScreen&) = delete;
+@@ -42,6 +47,8 @@ class HaikuScreen : public PlatformScreen {
+  private:
+   display::Display display_;
+   std::vector<display::Display> displays_;
++  gfx::Point screen_origin_;
++  bool query_cursor_ = false;
+   base::ObserverList<display::DisplayObserver, /*check_empty=*/false>
+       observers_;
+ };
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 3de0a6dd2a2..4bb66f2bb91 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -4,12 +4,27 @@
+ 
+ #include "ui/ozone/platform/haiku/haiku_window.h"
+ 
++#include <algorithm>
++#include <optional>
++#include <vector>
++
++#include "base/containers/span.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
+ #include "ui/base/cursor/platform_cursor.h"
++#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
+ #include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/vector2d.h"
+ #include "ui/haiku_native/haiku_native.h"
++#include "ui/ozone/common/bitmap_cursor.h"
++#include "ui/ozone/platform/haiku/haiku_input.h"
++#include "ui/platform_window/wm/wm_move_resize_handler.h"
+ 
+ namespace ui {
+ 
+@@ -72,6 +87,20 @@ HaikuWindow* HaikuWindowManager::Find(gfx::AcceleratedWidget id) const {
+   return it == windows_.end() ? nullptr : it->second.get();
+ }
+ 
++void HaikuWindowManager::SetCaptureWindow(HaikuWindow* window) {
++  if (capture_ == window)
++    return;
++  HaikuWindow* previous = capture_;
++  capture_ = window;
++  if (previous)
++    previous->ForceReleaseCapture(false);
++}
++
++void HaikuWindowManager::NoteCaptureLost(HaikuWindow* window) {
++  if (capture_ == window)
++    capture_ = nullptr;
++}
++
+ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+   // Window thread, BWindow lock held. Copy and post; do not call the shim.
+   if (!ctx || !event || event->struct_size < sizeof(hn_window_event))
+@@ -87,6 +116,17 @@ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+ 
+ void HaikuWindowManager::Dispatch(hn_window_event event) {
+   DCHECK(event_target_.runner->BelongsToCurrentThread());
++  if (event.kind == HN_WINDOW_EVENT_APP_QUIT) {
++    std::vector<HaikuWindow*> windows;
++    windows.reserve(windows_.size());
++    for (const auto& entry : windows_)
++      windows.push_back(entry.second);
++    for (HaikuWindow* window : windows) {
++      if (Find(window->widget()) == window)
++        window->OnShimEvent(event);
++    }
++    return;
++  }
+   HaikuWindow* window = Find(event.window_id);
+   if (!window)
+     return;
+@@ -136,11 +176,18 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+   delegate_->OnAcceleratedWidgetAvailable(widget_);
+   if (picked_default)
+     delegate_->OnBoundsChanged({false});
++  z_order_ = properties.z_order;
++  if (api && z_order_ != ZOrderLevel::kNormal)
++    api->window_set_floating(widget_, 1);
++  SetWmMoveResizeHandler(this, this);
+ }
+ 
+ HaikuWindow::~HaikuWindow() {
+-  if (HaikuWindowManager* manager = manager_.get())
++  SetWmMoveResizeHandler(this, nullptr);
++  if (HaikuWindowManager* manager = manager_.get()) {
++    manager->NoteCaptureLost(this);
+     manager->Unregister(widget_);
++  }
+   // OnAcceleratedWidgetDestroyed must not run while the window is going away.
+   delegate_->OnWillDestroyAcceleratedWidget();
+   if (shim_created_) {
+@@ -169,9 +216,11 @@ int HaikuWindow::PresentPixels(const uint8_t* pixels,
+ }
+ 
+ void HaikuWindow::OnShimEvent(const hn_window_event& event) {
+-  if (event.kind == HN_WINDOW_EVENT_CLOSE_REQUEST) {
++  if (event.kind == HN_WINDOW_EVENT_CLOSE_REQUEST ||
++      event.kind == HN_WINDOW_EVENT_APP_QUIT) {
+     // Chrome closes the window; the destructor calls window_destroy.
+-    // OnCloseRequest may delete |this|.
++    // OnCloseRequest may delete |this|. APP_QUIT is the system-shutdown path:
++    // the shim has already agreed to quit the BWindows.
+     delegate_->OnCloseRequest();
+     return;
+   }
+@@ -179,6 +228,26 @@ void HaikuWindow::OnShimEvent(const hn_window_event& event) {
+     delegate_->OnActivationChanged(event.active != 0);
+     return;
+   }
++  if (event.kind == HN_WINDOW_EVENT_KEY) {
++    DispatchKey(event);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_POINTER) {
++    DispatchPointer(event);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_WHEEL) {
++    DispatchWheel(event);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_STATE) {
++    DispatchState(event);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_CAPTURE_LOST) {
++    ForceReleaseCapture(true);
++    return;
++  }
+   if (event.kind != HN_WINDOW_EVENT_BOUNDS)
+     return;
+   gfx::Rect reported(event.x - screen_origin_.x(),
+@@ -248,26 +317,65 @@ void HaikuWindow::SetTitle(const std::u16string& title) {
+   PushTitleToShim();
+ }
+ 
+-void HaikuWindow::SetCapture() {}
++void HaikuWindow::SetCapture() {
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->SetCaptureWindow(this);
++  if (capture_)
++    return;
++  capture_ = true;
++  if (const hn_window_api* api = WindowApi())
++    api->window_set_capture(widget_, 1);
++}
+ 
+-void HaikuWindow::ReleaseCapture() {}
++void HaikuWindow::ReleaseCapture() {
++  if (!capture_)
++    return;
++  capture_ = false;
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->NoteCaptureLost(this);
++  if (const hn_window_api* api = WindowApi())
++    api->window_set_capture(widget_, 0);
++}
+ 
+ bool HaikuWindow::HasCapture() const {
+-  return false;
++  return capture_;
+ }
+ 
+-void HaikuWindow::SetFullscreen(bool, int64_t) {}
++void HaikuWindow::ForceReleaseCapture(bool from_shim) {
++  if (!capture_)
++    return;
++  capture_ = false;
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->NoteCaptureLost(this);
++  if (!from_shim) {
++    if (const hn_window_api* api = WindowApi())
++      api->window_set_capture(widget_, 0);
++  }
++  delegate_->OnLostCapture();
++}
+ 
+-void HaikuWindow::Maximize() {}
++void HaikuWindow::SetFullscreen(bool fullscreen, int64_t) {
++  if (const hn_window_api* api = WindowApi())
++    api->window_set_fullscreen(widget_, fullscreen ? 1 : 0);
++}
+ 
+-void HaikuWindow::Minimize() {}
++void HaikuWindow::Maximize() {
++  if (const hn_window_api* api = WindowApi())
++    api->window_maximize(widget_);
++}
+ 
+-void HaikuWindow::Restore() {}
++void HaikuWindow::Minimize() {
++  if (const hn_window_api* api = WindowApi())
++    api->window_minimize(widget_, 1);
++}
++
++void HaikuWindow::Restore() {
++  if (const hn_window_api* api = WindowApi())
++    api->window_restore(widget_);
++}
+ 
+ PlatformWindowState HaikuWindow::GetPlatformWindowState() const {
+-  // The yellow and green title-bar buttons still change the BWindow. 11.1
+-  // does not report minimized or maximized; FrameResized reports the pixels.
+-  return PlatformWindowState::kNormal;
++  return state_;
+ }
+ 
+ void HaikuWindow::Activate() {
+@@ -292,14 +400,23 @@ bool HaikuWindow::ShouldUseNativeFrame() const {
+   return use_native_frame_;
+ }
+ 
+-void HaikuWindow::SetCursor(scoped_refptr<PlatformCursor>) {
+-  // Cursors are phase 11.2. The Haiku arrow stays; pretending otherwise would
+-  // hide the missing behaviour.
++void HaikuWindow::SetCursor(scoped_refptr<PlatformCursor> cursor) {
++  ApplyCursor(std::move(cursor));
+ }
+ 
+-void HaikuWindow::MoveCursorTo(const gfx::Point&) {}
++void HaikuWindow::MoveCursorTo(const gfx::Point& location) {
++  const hn_window_api* api = WindowApi();
++  if (!api)
++    return;
++  gfx::Point screen(bounds_px_.x() + location.x(), bounds_px_.y() + location.y());
++  screen.Offset(screen_origin_.x(), screen_origin_.y());
++  api->window_move_cursor(screen.x(), screen.y());
++}
+ 
+-void HaikuWindow::ConfineCursorToBounds(const gfx::Rect&) {}
++void HaikuWindow::ConfineCursorToBounds(const gfx::Rect&) {
++  // Haiku has no public call that confines the pointer to a rectangle.
++  // Deferred; the pointer is not warped into |bounds|.
++}
+ 
+ void HaikuWindow::SetRestoredBoundsInDIP(const gfx::Rect& bounds) {
+   restored_bounds_dip_ = bounds;
+@@ -309,9 +426,84 @@ gfx::Rect HaikuWindow::GetRestoredBoundsInDIP() const {
+   return restored_bounds_dip_;
+ }
+ 
+-void HaikuWindow::SetWindowIcons(const gfx::ImageSkia&, const gfx::ImageSkia&) {}
++void HaikuWindow::SetWindowIcons(const gfx::ImageSkia&, const gfx::ImageSkia&) {
++  // The window icon on Haiku comes from the application resources. This
++  // Window.h has no SetIcon, so Chrome's bitmaps are not applied.
++}
++
++void HaikuWindow::SizeConstraintsChanged() {
++  const hn_window_api* api = WindowApi();
++  if (!api || !delegate_)
++    return;
++  int32_t min_w = 0;
++  int32_t min_h = 0;
++  int32_t max_w = 32767;
++  int32_t max_h = 32767;
++  if (std::optional<gfx::Size> min = delegate_->GetMinimumSizeForWindow()) {
++    gfx::Size px = delegate_->ConvertRectToPixels(gfx::Rect(*min)).size();
++    min_w = std::max(0, px.width() - 1);
++    min_h = std::max(0, px.height() - 1);
++  }
++  if (std::optional<gfx::Size> max = delegate_->GetMaximumSizeForWindow()) {
++    if (!max->IsEmpty()) {
++      gfx::Size px = delegate_->ConvertRectToPixels(gfx::Rect(*max)).size();
++      max_w = std::max(min_w, px.width() - 1);
++      max_h = std::max(min_h, px.height() - 1);
++    }
++  }
++  api->window_set_size_limits(widget_, min_w, max_w, min_h, max_h);
++}
+ 
+-void HaikuWindow::SizeConstraintsChanged() {}
++void HaikuWindow::SetZOrderLevel(ZOrderLevel order) {
++  z_order_ = order;
++  if (const hn_window_api* api = WindowApi())
++    api->window_set_floating(widget_, order == ZOrderLevel::kNormal ? 0 : 1);
++}
++
++ZOrderLevel HaikuWindow::GetZOrderLevel() const {
++  return z_order_;
++}
++
++void HaikuWindow::DispatchHostWindowDragMovement(
++    int hittest,
++    const gfx::Point&) {
++  // HT* from ui/base/hit_test.h. HTCAPTION is 2, HTLEFT is 10, through
++  // HTBOTTOMRIGHT 17.
++  int hit = 0;
++  switch (hittest) {
++    case 2:
++      hit = HN_DRAG_MOVE;
++      break;
++    case 10:
++      hit = HN_DRAG_LEFT;
++      break;
++    case 11:
++      hit = HN_DRAG_RIGHT;
++      break;
++    case 12:
++      hit = HN_DRAG_TOP;
++      break;
++    case 15:
++      hit = HN_DRAG_BOTTOM;
++      break;
++    case 13:
++      hit = HN_DRAG_TOP_LEFT;
++      break;
++    case 14:
++      hit = HN_DRAG_TOP_RIGHT;
++      break;
++    case 16:
++      hit = HN_DRAG_BOTTOM_LEFT;
++      break;
++    case 17:
++      hit = HN_DRAG_BOTTOM_RIGHT;
++      break;
++    default:
++      return;
++  }
++  if (const hn_window_api* api = WindowApi())
++    api->window_begin_drag(widget_, hit);
++}
+ 
+ void HaikuWindow::PushTitleToShim() {
+   const hn_window_api* api = WindowApi();
+@@ -321,4 +513,264 @@ void HaikuWindow::PushTitleToShim() {
+   api->window_set_title(widget_, title.c_str());
+ }
+ 
++base::TimeTicks HaikuWindow::EventTime(const hn_window_event& event) const {
++  // base::TimeTicks on Haiku is CLOCK_MONOTONIC, which is system_time().
++  if (event.when_us <= 0)
++    return base::TimeTicks::Now();
++  return base::TimeTicks() + base::Microseconds(event.when_us);
++}
++
++void HaikuWindow::DispatchKey(const hn_window_event& event) {
++  DomCode code = HaikuScancodeToDomCode(event.key_code);
++  KeyboardCode key_code = HaikuDomCodeToKeyboardCode(code);
++  size_t utf8_n = 0;
++  if (event.utf8_len > 0) {
++    utf8_n = std::min(sizeof(event.utf8), static_cast<size_t>(event.utf8_len));
++  }
++  DomKey key = HaikuDomKey(
++      code, base::as_bytes(base::span(event.utf8)).first(utf8_n));
++  int flags = HaikuModifiersToEventFlags(event.modifiers);
++  if (event.repeat)
++    flags |= EF_IS_REPEAT;
++  EventType type =
++      event.active ? EventType::kKeyPressed : EventType::kKeyReleased;
++  KeyEvent key_event(type, key_code, code, flags, key, EventTime(event),
++                     /*is_char=*/false);
++  delegate_->DispatchEvent(&key_event);
++}
++
++void HaikuWindow::DispatchPointer(const hn_window_event& event) {
++  int buttons = HaikuButtonsToEventFlags(static_cast<uint32_t>(event.buttons));
++  int changed = 0;
++  uint32_t bits = static_cast<uint32_t>(event.changed_buttons);
++  for (int bit = 0; bit < 5; bit++) {
++    if (bits & (1u << bit))
++      changed |= HaikuButtonBitToEventFlag(bit);
++  }
++  EventType type = EventType::kMouseMoved;
++  if (changed) {
++    bool pressed = (event.buttons & event.changed_buttons) != 0;
++    type = pressed ? EventType::kMousePressed : EventType::kMouseReleased;
++    // Flags include the button that was released, as Wayland does.
++    buttons |= changed;
++  } else if (event.transit == 0) {
++    type = EventType::kMouseEntered;
++  } else if (event.transit == 2) {
++    type = EventType::kMouseExited;
++  } else if (buttons) {
++    type = EventType::kMouseDragged;
++  }
++  int flags = buttons | HaikuModifiersToEventFlags(event.modifiers);
++  gfx::PointF location(event.x, event.y);
++  gfx::PointF root(bounds_px_.x() + event.x, bounds_px_.y() + event.y);
++  MouseEvent mouse(type, location, root, EventTime(event), flags, changed);
++  if (event.clicks > 0)
++    mouse.SetClickCount(event.clicks);
++  delegate_->DispatchEvent(&mouse);
++  if (type == EventType::kMouseEntered)
++    delegate_->OnCursorUpdate();
++}
++
++void HaikuWindow::DispatchWheel(const hn_window_event& event) {
++  int flags = HaikuButtonsToEventFlags(static_cast<uint32_t>(event.buttons)) |
++              HaikuModifiersToEventFlags(event.modifiers);
++  gfx::Vector2d offset(HaikuWheelDeltaToOffset(event.wheel_x),
++                       HaikuWheelDeltaToOffset(event.wheel_y));
++  gfx::PointF location(event.x, event.y);
++  gfx::PointF root(bounds_px_.x() + event.x, bounds_px_.y() + event.y);
++  MouseWheelEvent wheel(offset, location, root, EventTime(event), flags, 0,
++                        offset);
++  delegate_->DispatchEvent(&wheel);
++}
++
++void HaikuWindow::DispatchState(const hn_window_event& event) {
++  PlatformWindowState next = PlatformWindowState::kNormal;
++  switch (event.state) {
++    case HN_STATE_MAXIMIZED:
++      next = PlatformWindowState::kMaximized;
++      break;
++    case HN_STATE_MINIMIZED:
++      next = PlatformWindowState::kMinimized;
++      break;
++    case HN_STATE_FULLSCREEN:
++      next = PlatformWindowState::kFullScreen;
++      break;
++    default:
++      next = PlatformWindowState::kNormal;
++      break;
++  }
++  if (next == state_)
++    return;
++  PlatformWindowState old = state_;
++  state_ = next;
++  delegate_->OnWindowStateChanged(old, next);
++  // Minimized windows must stop producing frames. The host hides the
++  // compositor on kMinimized; occlusion makes the page visibility hidden too.
++  if (next == PlatformWindowState::kMinimized) {
++    delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kOccluded);
++  } else if (old == PlatformWindowState::kMinimized) {
++    delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kVisible);
++  }
++}
++
++void HaikuWindow::ApplyCursor(scoped_refptr<PlatformCursor> platform_cursor) {
++  const hn_window_api* api = WindowApi();
++  if (!api)
++    return;
++  scoped_refptr<BitmapCursor> cursor =
++      BitmapCursor::FromPlatformCursor(platform_cursor);
++  if (!cursor) {
++    api->window_set_cursor(widget_, HN_CURSOR_SYSTEM_DEFAULT);
++    return;
++  }
++  if (cursor->type() == mojom::CursorType::kCustom) {
++    if (cursor->bitmaps().empty()) {
++      api->window_set_cursor(widget_, HN_CURSOR_SYSTEM_DEFAULT);
++      return;
++    }
++    const SkBitmap& bitmap = cursor->bitmap();
++    if (bitmap.isNull() || bitmap.width() < 1 || bitmap.height() < 1) {
++      api->window_set_cursor(widget_, HN_CURSOR_SYSTEM_DEFAULT);
++      return;
++    }
++    SkImageInfo info =
++        SkImageInfo::Make(bitmap.width(), bitmap.height(),
++                          kBGRA_8888_SkColorType, kUnpremul_SkAlphaType);
++    std::vector<uint8_t> pixels(
++        static_cast<size_t>(info.minRowBytes()) * info.height());
++    if (pixels.empty() ||
++        !bitmap.readPixels(info, pixels.data(), info.minRowBytes(), 0, 0)) {
++      api->window_set_cursor(widget_, HN_CURSOR_SYSTEM_DEFAULT);
++      return;
++    }
++    const gfx::Point& hotspot = cursor->hotspot();
++    if (api->window_set_cursor_bitmap(
++            widget_, bitmap.width(), bitmap.height(), hotspot.x(), hotspot.y(),
++            pixels.data(), static_cast<int32_t>(info.minRowBytes())) == 0) {
++      return;
++    }
++    api->window_set_cursor(widget_, HN_CURSOR_SYSTEM_DEFAULT);
++    return;
++  }
++  int id = HN_CURSOR_SYSTEM_DEFAULT;
++  switch (cursor->type()) {
++    case mojom::CursorType::kNull:
++    case mojom::CursorType::kPointer:
++      id = HN_CURSOR_SYSTEM_DEFAULT;
++      break;
++    case mojom::CursorType::kCross:
++    case mojom::CursorType::kCell:
++      id = HN_CURSOR_CROSS_HAIR;
++      break;
++    case mojom::CursorType::kHand:
++      id = HN_CURSOR_FOLLOW_LINK;
++      break;
++    case mojom::CursorType::kIBeam:
++      id = HN_CURSOR_I_BEAM;
++      break;
++    case mojom::CursorType::kVerticalText:
++      id = HN_CURSOR_I_BEAM_HORIZONTAL;
++      break;
++    case mojom::CursorType::kWait:
++    case mojom::CursorType::kProgress:
++      id = HN_CURSOR_PROGRESS;
++      break;
++    case mojom::CursorType::kHelp:
++      id = HN_CURSOR_HELP;
++      break;
++    case mojom::CursorType::kEastResize:
++    case mojom::CursorType::kColumnResize:
++      id = HN_CURSOR_RESIZE_EAST;
++      break;
++    case mojom::CursorType::kNorthResize:
++      id = HN_CURSOR_RESIZE_NORTH;
++      break;
++    case mojom::CursorType::kNorthEastResize:
++      id = HN_CURSOR_RESIZE_NORTH_EAST;
++      break;
++    case mojom::CursorType::kNorthWestResize:
++      id = HN_CURSOR_RESIZE_NORTH_WEST;
++      break;
++    case mojom::CursorType::kSouthResize:
++      id = HN_CURSOR_RESIZE_SOUTH;
++      break;
++    case mojom::CursorType::kSouthEastResize:
++      id = HN_CURSOR_RESIZE_SOUTH_EAST;
++      break;
++    case mojom::CursorType::kSouthWestResize:
++      id = HN_CURSOR_RESIZE_SOUTH_WEST;
++      break;
++    case mojom::CursorType::kWestResize:
++      id = HN_CURSOR_RESIZE_WEST;
++      break;
++    case mojom::CursorType::kNorthSouthResize:
++    case mojom::CursorType::kRowResize:
++      id = HN_CURSOR_RESIZE_NORTH_SOUTH;
++      break;
++    case mojom::CursorType::kEastWestResize:
++      id = HN_CURSOR_RESIZE_EAST_WEST;
++      break;
++    case mojom::CursorType::kNorthEastSouthWestResize:
++      id = HN_CURSOR_RESIZE_NORTH_EAST_SOUTH_WEST;
++      break;
++    case mojom::CursorType::kNorthWestSouthEastResize:
++      id = HN_CURSOR_RESIZE_NORTH_WEST_SOUTH_EAST;
++      break;
++    case mojom::CursorType::kMove:
++    case mojom::CursorType::kDndMove:
++      id = HN_CURSOR_MOVE;
++      break;
++    case mojom::CursorType::kGrab:
++      id = HN_CURSOR_GRAB;
++      break;
++    case mojom::CursorType::kGrabbing:
++    case mojom::CursorType::kMiddlePanning:
++    case mojom::CursorType::kMiddlePanningVertical:
++    case mojom::CursorType::kMiddlePanningHorizontal:
++    case mojom::CursorType::kEastPanning:
++    case mojom::CursorType::kNorthPanning:
++    case mojom::CursorType::kNorthEastPanning:
++    case mojom::CursorType::kNorthWestPanning:
++    case mojom::CursorType::kSouthPanning:
++    case mojom::CursorType::kSouthEastPanning:
++    case mojom::CursorType::kSouthWestPanning:
++    case mojom::CursorType::kWestPanning:
++      id = HN_CURSOR_GRABBING;
++      break;
++    case mojom::CursorType::kContextMenu:
++      id = HN_CURSOR_CONTEXT_MENU;
++      break;
++    case mojom::CursorType::kCopy:
++    case mojom::CursorType::kDndCopy:
++      id = HN_CURSOR_COPY;
++      break;
++    case mojom::CursorType::kAlias:
++    case mojom::CursorType::kDndLink:
++      id = HN_CURSOR_CREATE_LINK;
++      break;
++    case mojom::CursorType::kNone:
++    case mojom::CursorType::kDndNone:
++      id = HN_CURSOR_NO_CURSOR;
++      break;
++    case mojom::CursorType::kNotAllowed:
++    case mojom::CursorType::kNoDrop:
++    case mojom::CursorType::kEastWestNoResize:
++    case mojom::CursorType::kNorthSouthNoResize:
++    case mojom::CursorType::kNorthEastSouthWestNoResize:
++    case mojom::CursorType::kNorthWestSouthEastNoResize:
++      id = HN_CURSOR_NOT_ALLOWED;
++      break;
++    case mojom::CursorType::kZoomIn:
++      id = HN_CURSOR_ZOOM_IN;
++      break;
++    case mojom::CursorType::kZoomOut:
++      id = HN_CURSOR_ZOOM_OUT;
++      break;
++    case mojom::CursorType::kCustom:
++      id = HN_CURSOR_SYSTEM_DEFAULT;
++      break;
++  }
++  api->window_set_cursor(widget_, id);
++}
++
+ }  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index fac0105c77c..676ca4fb46b 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -21,6 +22,7 @@
+ #include "ui/platform_window/platform_window.h"
+ #include "ui/platform_window/platform_window_delegate.h"
+ #include "ui/platform_window/platform_window_init_properties.h"
++#include "ui/platform_window/wm/wm_move_resize_handler.h"
+ 
+ namespace ui {
+ 
+@@ -45,6 +47,10 @@ class HaikuWindowManager {
+   void Unregister(gfx::AcceleratedWidget id);
+   HaikuWindow* Find(gfx::AcceleratedWidget id) const;
+ 
++  // Moves capture to |window|. The previous owner gets OnLostCapture.
++  void SetCaptureWindow(HaikuWindow* window);
++  void NoteCaptureLost(HaikuWindow* window);
++
+   // Passed to the shim as the callback context. Stable for the manager life.
+   void* event_context() { return &event_target_; }
+   base::WeakPtr<HaikuWindowManager> GetWeakPtr() {
+@@ -64,14 +70,16 @@ class HaikuWindowManager {
+   gfx::Size screen_size_;
+   uint32_t next_widget_ = 1;
+   std::map<gfx::AcceleratedWidget, raw_ptr<HaikuWindow>> windows_;
++  raw_ptr<HaikuWindow> capture_ = nullptr;
+   EventTarget event_target_;
+   base::WeakPtrFactory<HaikuWindowManager> weak_factory_{this};
+ };
+ 
+ // One top-level BWindow, created through the shim. Popups are top-level too
+-// in 11.1 (phase 11.3). Input methods on PlatformWindow are intentionally
+-// empty: a window that ignores keyboard and mouse is the 11.1 behaviour.
+-class HaikuWindow : public PlatformWindow {
++// (phase 11.3). Keyboard, mouse, cursors and window state go through the
++// version-2 window API. WmMoveResizeHandler drives borderless move/resize;
++// the default frame is still Haiku's titled window.
++class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+  public:
+   HaikuWindow(PlatformWindowDelegate* delegate,
+               PlatformWindowInitProperties properties,
+@@ -124,10 +132,27 @@ class HaikuWindow : public PlatformWindow {
+   void SetWindowIcons(const gfx::ImageSkia& window_icon,
+                       const gfx::ImageSkia& app_icon) override;
+   void SizeConstraintsChanged() override;
++  void SetZOrderLevel(ZOrderLevel order) override;
++  ZOrderLevel GetZOrderLevel() const override;
++
++  // WmMoveResizeHandler. Hit-test values are the HT* numbers in
++  // ui/base/hit_test.h (that header is not on this target's include allowlist).
++  void DispatchHostWindowDragMovement(
++      int hittest,
++      const gfx::Point& pointer_location_in_px) override;
++
++  // Another window took capture, or the shim reported it lost.
++  void ForceReleaseCapture(bool from_shim);
+ 
+  private:
+   const hn_window_api* WindowApi() const;
+   void PushTitleToShim();
++  void DispatchKey(const hn_window_event& event);
++  void DispatchPointer(const hn_window_event& event);
++  void DispatchWheel(const hn_window_event& event);
++  void DispatchState(const hn_window_event& event);
++  base::TimeTicks EventTime(const hn_window_event& event) const;
++  void ApplyCursor(scoped_refptr<PlatformCursor> cursor);
+ 
+   raw_ptr<PlatformWindowDelegate> delegate_;
+   base::WeakPtr<HaikuWindowManager> manager_;
+@@ -139,6 +164,9 @@ class HaikuWindow : public PlatformWindow {
+   bool visible_ = false;
+   bool use_native_frame_ = true;
+   bool shim_created_ = false;
++  bool capture_ = false;
++  PlatformWindowState state_ = PlatformWindowState::kNormal;
++  ZOrderLevel z_order_ = ZOrderLevel::kNormal;
+ };
+ 
+ }  // namespace ui
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.cc b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+index 831f525236a..17abe41ab1a 100644
+--- a/ui/ozone/platform/haiku/ozone_platform_haiku.cc
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+@@ -44,8 +44,8 @@ namespace ui {
+ 
+ namespace {
+ 
+-// Required: content checks PlatformEventSource::GetInstance(). This source
+-// does not deliver input. Keyboard and mouse are phase 11.2.
++// Required: content checks PlatformEventSource::GetInstance(). Key and mouse
++// events are delivered on PlatformWindowDelegate, not through this object.
+ class HaikuPlatformEventSource : public PlatformEventSource {
+  public:
+   HaikuPlatformEventSource() = default;
+@@ -86,8 +86,8 @@ class OzonePlatformHaiku : public OzonePlatform {
+  public:
+   OzonePlatformHaiku()
+       : old_synthesize_key_repeat_(KeyEvent::IsSynthesizeKeyRepeatEnabled()) {
+-    // No Haiku key-repeat stream in 11.1. Leave the flag off so a later phase
+-    // does not also synthesize repeats on top of real ones.
++    // Haiku repeats keys itself (be:key_repeat). A second synthesized stream
++    // would double every held key.
+     KeyEvent::SetSynthesizeKeyRepeatEnabled(false);
+     gpu_platform_support_host_.reset(CreateStubGpuPlatformSupportHost());
+     overlay_manager_ = std::make_unique<StubOverlayManager>();
+@@ -149,7 +149,10 @@ class OzonePlatformHaiku : public OzonePlatform {
+   }
+ 
+   std::unique_ptr<PlatformScreen> CreateScreen() override {
+-    return std::make_unique<HaikuScreen>(screen_bounds_, refresh_interval_us_);
++    // app_started_ is true only after the browser's InitializeUI. The GPU
++    // process constructs a screen too and must not call the shim.
++    return std::make_unique<HaikuScreen>(screen_bounds_, refresh_interval_us_,
++                                         screen_origin_, app_started_);
+   }
+ 
+   void InitScreen(PlatformScreen* screen) override { (void)screen; }
+@@ -157,8 +160,8 @@ class OzonePlatformHaiku : public OzonePlatform {
+   std::unique_ptr<InputMethod> CreateInputMethod(
+       ImeKeyEventDispatcher* dispatcher,
+       gfx::AcceleratedWidget) override {
+-    // IME is phase 11.5. Same minimal input method the Haiku Wayland build uses
+-    // until then, and 11.1 does not deliver key events at all.
++    // IME is phase 11.5. Printable text, including Cyrillic, is already on the
++    // key event as a DomKey so the minimal input method can insert it.
+     return std::make_unique<InputMethodMinimal>(dispatcher);
+   }
+ 
+@@ -254,7 +257,9 @@ class OzonePlatformHaiku : public OzonePlatform {
+ 
+     LOG(INFO) << "Haiku native window API started, screen " << width << "x"
+               << height << " origin " << x << "," << y << " refresh "
+-              << refresh_interval_us_ << " us";
++              << refresh_interval_us_ << " us, key repeat delay "
++              << api->key_repeat_delay_us() << " us, rate "
++              << api->key_repeat_rate();
+     return true;
+   }
+ 
+-- 
+2.53.0
+

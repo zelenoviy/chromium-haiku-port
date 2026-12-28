@@ -1,0 +1,363 @@
+From 9169146ac1b834bcf7734db231ed12896e006b37 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:45:48 +0700
+Subject: [PATCH 006/129] tools: add //tools/haiku_smoke toolchain test
+
+An executable plus a component library that exercise iostream, std::format, threads/mutex/condition_variable, exception_ptr across threads, exceptions thrown in the library and caught by type, thread_local destructors and std::filesystem. Builds for any OS; on Haiku it checks BUILDFLAG(IS_HAIKU) / IS_POSIX / !IS_LINUX.
+
+(cherry picked from commit ea2a4a902c6a4a1d1dfa372b11b878fba6aebc0d)
+---
+ tools/haiku_smoke/BUILD.gn            |  35 +++++
+ tools/haiku_smoke/haiku_smoke_lib.cc  |  57 +++++++++
+ tools/haiku_smoke/haiku_smoke_lib.h   |  48 +++++++
+ tools/haiku_smoke/haiku_smoke_main.cc | 177 ++++++++++++++++++++++++++
+ 4 files changed, 317 insertions(+)
+ create mode 100644 tools/haiku_smoke/BUILD.gn
+ create mode 100644 tools/haiku_smoke/haiku_smoke_lib.cc
+ create mode 100644 tools/haiku_smoke/haiku_smoke_lib.h
+ create mode 100644 tools/haiku_smoke/haiku_smoke_main.cc
+
+diff --git a/tools/haiku_smoke/BUILD.gn b/tools/haiku_smoke/BUILD.gn
+new file mode 100644
+index 00000000000..a42b8a67289
+--- /dev/null
++++ b/tools/haiku_smoke/BUILD.gn
+@@ -0,0 +1,35 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Smoke test for a new target OS: checks that the toolchain, the in-tree
++# libc++/libc++abi/libunwind and the link setup produce a working program.
++# The library is a shared library in the component build, so exceptions,
++# RTTI and thread_local are also exercised across a DSO boundary there.
++
++_runtime_configs = [
++  "//build/config/compiler:exceptions",
++  "//build/config/compiler:rtti",
++  "//build/config/compiler:no_exit_time_destructors",
++]
++_default_runtime_configs = [
++  "//build/config/compiler:no_exceptions",
++  "//build/config/compiler:no_rtti",
++]
++
++component("haiku_smoke_lib") {
++  sources = [
++    "haiku_smoke_lib.cc",
++    "haiku_smoke_lib.h",
++  ]
++  defines = [ "HAIKU_SMOKE_IMPLEMENTATION" ]
++  configs -= _default_runtime_configs
++  configs += _runtime_configs
++}
++
++executable("haiku_smoke") {
++  sources = [ "haiku_smoke_main.cc" ]
++  deps = [ ":haiku_smoke_lib" ]
++  configs -= _default_runtime_configs
++  configs += _runtime_configs
++}
+diff --git a/tools/haiku_smoke/haiku_smoke_lib.cc b/tools/haiku_smoke/haiku_smoke_lib.cc
+new file mode 100644
+index 00000000000..61b8cd3e77c
+--- /dev/null
++++ b/tools/haiku_smoke/haiku_smoke_lib.cc
+@@ -0,0 +1,57 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "tools/haiku_smoke/haiku_smoke_lib.h"
++
++#include <atomic>
++#include <string>
++
++#include "build/build_config.h"
++
++namespace haiku_smoke {
++
++namespace {
++
++constinit std::atomic<int> g_destroyed{0};
++
++struct ThreadLocalProbe {
++  ~ThreadLocalProbe() { g_destroyed.fetch_add(1); }
++  int touches = 0;
++};
++
++}  // namespace
++
++SmokeError::SmokeError(const std::string& what, int code)
++    : std::runtime_error(what), code_(code) {}
++
++SmokeError::~SmokeError() = default;
++
++std::string Greeting() {
++#if BUILDFLAG(IS_HAIKU)
++  return "hello from haiku_smoke_lib (BUILDFLAG(IS_HAIKU))";
++#else
++  return "hello from haiku_smoke_lib (not Haiku)";
++#endif
++}
++
++void ThrowSmokeError(int code) {
++  throw SmokeError("smoke error " + std::to_string(code), code);
++}
++
++char ThrowStdError() {
++  std::string s = "abc";
++  volatile size_t index = 10;
++  return s.at(index);
++}
++
++int TouchThreadLocal() {
++  thread_local ThreadLocalProbe probe;
++  return ++probe.touches;
++}
++
++int ThreadLocalsDestroyed() {
++  return g_destroyed.load();
++}
++
++}  // namespace haiku_smoke
+diff --git a/tools/haiku_smoke/haiku_smoke_lib.h b/tools/haiku_smoke/haiku_smoke_lib.h
+new file mode 100644
+index 00000000000..2a1143f0944
+--- /dev/null
++++ b/tools/haiku_smoke/haiku_smoke_lib.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef TOOLS_HAIKU_SMOKE_HAIKU_SMOKE_LIB_H_
++#define TOOLS_HAIKU_SMOKE_HAIKU_SMOKE_LIB_H_
++
++#include <stdexcept>
++#include <string>
++
++#if defined(COMPONENT_BUILD)
++#define HAIKU_SMOKE_EXPORT __attribute__((visibility("default")))
++#else
++#define HAIKU_SMOKE_EXPORT
++#endif
++
++namespace haiku_smoke {
++
++// An exception type defined (and its typeinfo emitted) in the library.
++class HAIKU_SMOKE_EXPORT SmokeError : public std::runtime_error {
++ public:
++  SmokeError(const std::string& what, int code);
++  ~SmokeError() override;
++  int code() const { return code_; }
++
++ private:
++  int code_;
++};
++
++HAIKU_SMOKE_EXPORT std::string Greeting();
++
++// Throws SmokeError(code).
++[[noreturn]] HAIKU_SMOKE_EXPORT void ThrowSmokeError(int code);
++
++// Throws std::out_of_range from std::string::at().
++HAIKU_SMOKE_EXPORT char ThrowStdError();
++
++// Returns how many times the calling thread's thread_local object was
++// touched, and creates it on first use.
++HAIKU_SMOKE_EXPORT int TouchThreadLocal();
++
++// Number of thread_local objects created in the library that have been
++// destroyed.
++HAIKU_SMOKE_EXPORT int ThreadLocalsDestroyed();
++
++}  // namespace haiku_smoke
++
++#endif  // TOOLS_HAIKU_SMOKE_HAIKU_SMOKE_LIB_H_
+diff --git a/tools/haiku_smoke/haiku_smoke_main.cc b/tools/haiku_smoke/haiku_smoke_main.cc
+new file mode 100644
+index 00000000000..553778f5556
+--- /dev/null
++++ b/tools/haiku_smoke/haiku_smoke_main.cc
+@@ -0,0 +1,177 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <unistd.h>
++
++#include <condition_variable>
++#include <exception>
++#include <filesystem>
++#include <format>
++#include <fstream>
++#include <iostream>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "build/build_config.h"
++#include "tools/haiku_smoke/haiku_smoke_lib.h"
++
++#if BUILDFLAG(IS_HAIKU) && (!BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_LINUX))
++#error "Haiku must be IS_POSIX and not IS_LINUX"
++#endif
++
++namespace {
++
++int g_failures = 0;
++
++void Check(bool ok, const std::string& what) {
++  std::cout << (ok ? "PASS " : "FAIL ") << what << std::endl;
++  if (!ok) {
++    ++g_failures;
++  }
++}
++
++void TestThreads() {
++  constexpr int kThreads = 8;
++  constexpr int kIterations = 10000;
++  std::mutex mutex;
++  std::condition_variable cv;
++  int counter = 0;
++  int finished = 0;
++  std::vector<std::thread> threads;
++  for (int i = 0; i < kThreads; ++i) {
++    threads.emplace_back([&] {
++      for (int j = 0; j < kIterations; ++j) {
++        std::lock_guard<std::mutex> lock(mutex);
++        ++counter;
++      }
++      std::lock_guard<std::mutex> lock(mutex);
++      ++finished;
++      cv.notify_one();
++    });
++  }
++  {
++    std::unique_lock<std::mutex> lock(mutex);
++    cv.wait(lock, [&] { return finished == kThreads; });
++  }
++  for (auto& t : threads) {
++    t.join();
++  }
++  Check(counter == kThreads * kIterations,
++        std::format("threads: {} threads x {} increments = {}", kThreads,
++                    kIterations, counter));
++}
++
++void TestExceptions() {
++  std::exception_ptr from_thread;
++  std::thread t([&] {
++    try {
++      throw std::runtime_error("thrown in a thread");
++    } catch (...) {
++      from_thread = std::current_exception();
++    }
++  });
++  t.join();
++  try {
++    std::rethrow_exception(from_thread);
++  } catch (const std::runtime_error& e) {
++    Check(std::string(e.what()) == "thrown in a thread",
++          std::string("exception_ptr across threads: ") + e.what());
++  }
++
++  try {
++    haiku_smoke::ThrowSmokeError(42);
++  } catch (const haiku_smoke::SmokeError& e) {
++    Check(e.code() == 42,
++          std::string("library exception caught by type: ") + e.what());
++  } catch (...) {
++    Check(false, "library exception caught by type");
++  }
++
++  try {
++    haiku_smoke::ThrowStdError();
++    Check(false, "std::out_of_range from library");
++  } catch (const std::out_of_range& e) {
++    Check(true, "std::out_of_range from library caught by type");
++  } catch (const std::exception& e) {
++    // Expected only when libc++ is linked statically into more than one
++    // DSO, which this target never does.
++    Check(false, std::string("std::out_of_range caught only as "
++                             "std::exception: ") +
++                     e.what());
++  }
++}
++
++void TestThreadLocal() {
++  constexpr int kThreads = 4;
++  int before = haiku_smoke::ThreadLocalsDestroyed();
++  std::vector<std::thread> threads;
++  for (int i = 0; i < kThreads; ++i) {
++    threads.emplace_back([] {
++      haiku_smoke::TouchThreadLocal();
++      haiku_smoke::TouchThreadLocal();
++    });
++  }
++  for (auto& t : threads) {
++    t.join();
++  }
++  int destroyed = haiku_smoke::ThreadLocalsDestroyed() - before;
++  Check(
++      destroyed == kThreads,
++      std::format("thread_local destructors ran: {}/{}", destroyed, kThreads));
++}
++
++void TestFilesystem() {
++  namespace fs = std::filesystem;
++  std::error_code ec;
++  fs::path dir =
++      fs::temp_directory_path(ec) / ("haiku_smoke_" + std::to_string(getpid()));
++  fs::remove_all(dir, ec);
++  fs::create_directories(dir / "sub");
++  for (int i = 0; i < 3; ++i) {
++    std::ofstream(dir / std::format("file{}.txt", i))
++        << std::string(i + 1, 'x');
++  }
++  int files = 0;
++  uintmax_t bytes = 0;
++  for (const fs::directory_entry& entry : fs::directory_iterator(dir)) {
++    if (entry.is_regular_file()) {
++      ++files;
++      bytes += entry.file_size();
++    }
++  }
++  int recursive = 0;
++  for (const auto& entry : fs::recursive_directory_iterator(dir)) {
++    (void)entry;
++    ++recursive;
++  }
++  auto removed = fs::remove_all(dir);
++  Check(files == 3 && bytes == 6 && recursive == 4 && removed == 5 &&
++            !fs::exists(dir),
++        std::format("filesystem in {}: {} files, {} bytes, {} entries, {} "
++                    "removed",
++                    dir.string(), files, bytes, recursive, removed));
++}
++
++}  // namespace
++
++int main() {
++  std::cout << haiku_smoke::Greeting() << std::endl;
++  std::cout << std::format("hardware_concurrency={} pi={:.5f} [{:>6}]",
++                           std::thread::hardware_concurrency(), 3.14159265,
++                           "ok")
++            << std::endl;
++  TestThreads();
++  TestExceptions();
++  TestThreadLocal();
++  TestFilesystem();
++  std::cout << (g_failures == 0 ? "ALL PASS" : "FAILURES: ") << std::flush;
++  if (g_failures != 0) {
++    std::cout << g_failures;
++  }
++  std::cout << std::endl;
++  return g_failures == 0 ? 0 : 1;
++}
+-- 
+2.53.0
+

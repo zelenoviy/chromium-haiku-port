@@ -1,0 +1,400 @@
+From 2bd88db526de46b83f4ee3e71aa342cccfbfcca8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 03:25:30 +0700
+Subject: [PATCH 090/129] Haiku: notification clicks through a helper app and
+ shim API v4 (stage 6.2b-2)
+
+hn_api v4 adds notify_set_click_handler. The shim sets OnClickApp to the
+helper application/x-vnd.Chromium-NotificationClick when a handler is
+registered; the helper forwards BMessage 'HNcl' to the browser team and
+NotificationPlatformBridgeHaiku::OnClick runs the click and close through
+the normal Chromium path. Message ids carry the process id; never_timeout
+maps to a 1 h timeout.
+
+Informed by the Firefox Haiku port (Gerasim Troeglazov), HaikuAlerts.cpp.
+---
+ .../notifications/haiku_notification_data.cc  | 13 ++-
+ .../notifications/haiku_notification_data.h   | 15 +++-
+ .../haiku_notification_data_unittest.cc       | 21 ++++-
+ .../notification_platform_bridge_haiku.cc     | 80 ++++++++++++++++++-
+ .../notification_platform_bridge_haiku.h      | 14 +++-
+ ui/haiku_native/haiku_native_api.h            | 26 +++++-
+ .../select_file_dialog_haiku_unittest.cc      |  3 +-
+ 7 files changed, 154 insertions(+), 18 deletions(-)
+
+diff --git a/chrome/browser/notifications/haiku_notification_data.cc b/chrome/browser/notifications/haiku_notification_data.cc
+index b44d3d9abd2..1013a87ed67 100644
+--- a/chrome/browser/notifications/haiku_notification_data.cc
++++ b/chrome/browser/notifications/haiku_notification_data.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/i18n/number_formatting.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "components/url_formatter/elide_url.h"
+@@ -113,6 +114,7 @@ hn_notification HaikuNotificationData::ToC() const {
+   n.content = content.c_str();
+   n.type = type;
+   n.progress = progress;
++  n.timeout_us = timeout_us;
+   if (!icon_bgra.empty()) {
+     n.icon_bgra = icon_bgra.data();
+     n.icon_width = icon_width;
+@@ -121,11 +123,13 @@ hn_notification HaikuNotificationData::ToC() const {
+   return n;
+ }
+ 
+-std::string MakeHaikuMessageId(const std::string& profile_id,
++std::string MakeHaikuMessageId(int process_id,
++                               const std::string& profile_id,
+                                bool incognito,
+                                const std::string& notification_id) {
+-  return base::StrCat(
+-      {"chromium:", profile_id, incognito ? ":i:" : ":n:", notification_id});
++  return base::StrCat({"chromium:", base::NumberToString(process_id), ":",
++                       profile_id, incognito ? ":i:" : ":n:",
++                       notification_id});
+ }
+ 
+ bool HaikuNeedsMessageCenter(
+@@ -153,6 +157,9 @@ HaikuNotificationData MakeHaikuNotificationData(
+     data.type = HN_NOTIFY_IMPORTANT;
+   }
+   data.title = base::UTF16ToUTF8(Cut(title, kHaikuMaxTitleLength));
++  if (notification.never_timeout()) {
++    data.timeout_us = kHaikuNeverTimeoutUs;
++  }
+ 
+   std::u16string content = notification.message();
+   const std::u16string context = OneLine(ContextLine(notification));
+diff --git a/chrome/browser/notifications/haiku_notification_data.h b/chrome/browser/notifications/haiku_notification_data.h
+index 98e88e8c86a..3253c3b307a 100644
+--- a/chrome/browser/notifications/haiku_notification_data.h
++++ b/chrome/browser/notifications/haiku_notification_data.h
+@@ -35,6 +35,8 @@ struct HaikuNotificationData {
+   std::vector<uint8_t> icon_bgra;  // B, G, R, A, not premultiplied
+   int icon_width = 0;
+   int icon_height = 0;
++  // 0: notification_server's own display time.
++  int64_t timeout_us = 0;
+ };
+ 
+ // Limits of notification_server's view (the numbers Firefox's Haiku alerts
+@@ -43,10 +45,17 @@ inline constexpr size_t kHaikuMaxTitleLength = 100;
+ inline constexpr size_t kHaikuMaxContentLength = 280;
+ inline constexpr size_t kHaikuMaxContentLines = 4;
+ inline constexpr int kHaikuMaxIconSize = 64;
++// "requireInteraction" notifications stay until the user closes them; the
++// server has no "never", so an hour.
++inline constexpr int64_t kHaikuNeverTimeoutUs = 3600LL * 1000 * 1000;
+ 
+-// notification_server keys notifications by one string: profile, incognito
+-// and Chrome's notification id, so two profiles never replace each other's.
+-std::string MakeHaikuMessageId(const std::string& profile_id,
++// notification_server keys notifications by one string: browser process,
++// profile, incognito and Chrome's notification id, so neither two profiles nor
++// two browser processes (same profile name in different --user-data-dir)
++// replace each other's. The process id also tells a click of a previous
++// session from a current one.
++std::string MakeHaikuMessageId(int process_id,
++                               const std::string& profile_id,
+                                bool incognito,
+                                const std::string& notification_id);
+ 
+diff --git a/chrome/browser/notifications/haiku_notification_data_unittest.cc b/chrome/browser/notifications/haiku_notification_data_unittest.cc
+index 06229b14571..74839892f6a 100644
+--- a/chrome/browser/notifications/haiku_notification_data_unittest.cc
++++ b/chrome/browser/notifications/haiku_notification_data_unittest.cc
+@@ -71,6 +71,15 @@ TEST(HaikuNotificationDataTest, ProgressAndPriority) {
+   auto h = Make(message_center::NOTIFICATION_TYPE_SIMPLE, u"t", u"b", GURL(),
+                 high);
+   EXPECT_EQ(HN_NOTIFY_IMPORTANT, MakeHaikuNotificationData(h, "m", "g").type);
++
++  EXPECT_EQ(0, MakeHaikuNotificationData(h, "m", "g").timeout_us);
++  message_center::RichNotificationData sticky;
++  sticky.never_timeout = true;
++  auto s = Make(message_center::NOTIFICATION_TYPE_SIMPLE, u"t", u"b", GURL(),
++                sticky);
++  EXPECT_EQ(kHaikuNeverTimeoutUs,
++            MakeHaikuNotificationData(s, "m", "g").timeout_us);
++  EXPECT_EQ(kHaikuNeverTimeoutUs, MakeHaikuNotificationData(s, "m", "g").ToC().timeout_us);
+ }
+ 
+ TEST(HaikuNotificationDataTest, IconIsScaledToBgraUnpremultiplied) {
+@@ -100,10 +109,14 @@ TEST(HaikuNotificationDataTest, ButtonsGoToMessageCenterAndIdsDiffer) {
+                       GURL(), rich);
+   EXPECT_TRUE(HaikuNeedsMessageCenter(buttons));
+ 
+-  EXPECT_NE(MakeHaikuMessageId("Default", false, "x"),
+-            MakeHaikuMessageId("Default", true, "x"));
+-  EXPECT_NE(MakeHaikuMessageId("Default", false, "x"),
+-            MakeHaikuMessageId("Profile 1", false, "x"));
++  EXPECT_NE(MakeHaikuMessageId(1, "Default", false, "x"),
++            MakeHaikuMessageId(1, "Default", true, "x"));
++  EXPECT_NE(MakeHaikuMessageId(1, "Default", false, "x"),
++            MakeHaikuMessageId(1, "Profile 1", false, "x"));
++  EXPECT_NE(MakeHaikuMessageId(1, "Default", false, "x"),
++            MakeHaikuMessageId(2, "Default", false, "x"));
++  EXPECT_EQ("chromium:7:Default:n:x",
++            MakeHaikuMessageId(7, "Default", false, "x"));
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/notifications/notification_platform_bridge_haiku.cc b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+index bad56ec3113..15ffd804280 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_haiku.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+@@ -4,15 +4,24 @@
+ 
+ #include "chrome/browser/notifications/notification_platform_bridge_haiku.h"
+ 
++#include <optional>
+ #include <set>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
++#include "base/process/process_handle.h"
++#include "base/task/bind_post_task.h"
+ #include "base/task/thread_pool.h"
+ #include "base/threading/platform_thread.h"
+ #include "base/time/time.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/notifications/haiku_notification_data.h"
++#include "chrome/browser/notifications/notification_display_service_impl.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/common/notifications/notification_operation.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/common/buildflags.h"
+ #include "chrome/grit/branded_strings.h"
+@@ -67,6 +76,33 @@ void MergeDisplayed(std::set<std::string> native,
+                           /*supports_synchronization=*/false);
+ }
+ 
++// Click callback of the shim. It runs on be_app's looper thread; |ctx| is a
++// callback that hops to the UI thread and checks the bridge's WeakPtr there.
++// The object lives for the whole process (the shim may call it until exit).
++using ClickCallback = base::RepeatingCallback<void(const std::string&)>;
++
++void OnShimClick(void* ctx, const char* message_id) {
++  static_cast<ClickCallback*>(ctx)->Run(message_id);
++}
++
++// The same path as the Linux bridge: load the profile if needed, then let the
++// display service run the handler of the notification type.
++void ForwardOperation(NotificationOperation operation,
++                      NotificationHandler::Type type,
++                      const GURL& origin,
++                      const std::string& notification_id,
++                      std::optional<bool> by_user,
++                      const std::string& profile_id,
++                      bool incognito) {
++  g_browser_process->profile_manager()->LoadProfile(
++      NotificationPlatformBridge::GetProfileBaseNameFromProfileId(profile_id),
++      incognito,
++      base::BindOnce(&NotificationDisplayServiceImpl::ProfileLoadedCallback,
++                     operation, type, origin, notification_id,
++                     /*action_index=*/std::nullopt, /*reply=*/std::nullopt,
++                     by_user, /*is_suspicious=*/false, base::DoNothing()));
++}
++
+ }  // namespace
+ 
+ // static
+@@ -96,11 +132,46 @@ NotificationPlatformBridgeHaiku::NotificationPlatformBridgeHaiku(
+     : api_(api),
+       message_center_(message_center),
+       group_(l10n_util::GetStringUTF8(IDS_PRODUCT_NAME)),
++      process_id_(base::GetCurrentProcId()),
+       task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+-           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})) {}
++           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})) {
++  if (hn_has_notify_click(api_)) {
++    // Intentionally leaked: the shim can deliver a click until process exit.
++    auto* on_click = new ClickCallback(base::BindPostTask(
++        content::GetUIThreadTaskRunner({}),
++        base::BindRepeating(&NotificationPlatformBridgeHaiku::OnClick,
++                            weak_factory_.GetWeakPtr())));
++    api_->notify_set_click_handler(&OnShimClick, on_click);
++  }
++}
++
++NotificationPlatformBridgeHaiku::~NotificationPlatformBridgeHaiku() {
++  if (hn_has_notify_click(api_)) {
++    api_->notify_set_click_handler(nullptr, nullptr);
++  }
++}
+ 
+-NotificationPlatformBridgeHaiku::~NotificationPlatformBridgeHaiku() = default;
++void NotificationPlatformBridgeHaiku::OnClick(const std::string& message_id) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  auto it = entries_.find(message_id);
++  if (it == entries_.end() || it->second.in_message_center) {
++    // From a previous session (the table is in memory, deferred row
++    // "Notification click after browser restart"), or already closed.
++    VLOG(1) << "Haiku notification click on unknown " << message_id;
++    return;
++  }
++  const Entry entry = std::move(it->second);
++  entries_.erase(it);
++  // As the Linux bridge: the click, then the close that the server's
++  // removal of the clicked notification amounts to.
++  ForwardOperation(NotificationOperation::kClick, entry.type, entry.origin,
++                   entry.notification_id, std::nullopt, entry.profile_id,
++                   entry.incognito);
++  ForwardOperation(NotificationOperation::kClose, entry.type, entry.origin,
++                   entry.notification_id, /*by_user=*/true, entry.profile_id,
++                   entry.incognito);
++}
+ 
+ void NotificationPlatformBridgeHaiku::Display(
+     NotificationHandler::Type notification_type,
+@@ -115,7 +186,7 @@ void NotificationPlatformBridgeHaiku::Display(
+   entry.origin = notification.origin_url();
+   entry.type = notification_type;
+   const std::string message_id = MakeHaikuMessageId(
+-      entry.profile_id, entry.incognito, entry.notification_id);
++      process_id_, entry.profile_id, entry.incognito, entry.notification_id);
+ 
+   auto it = entries_.find(message_id);
+   const bool was_native = it != entries_.end() && !it->second.in_message_center;
+@@ -147,7 +218,8 @@ void NotificationPlatformBridgeHaiku::Close(
+     const std::string& notification_id) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   const std::string message_id = MakeHaikuMessageId(
+-      GetProfileId(profile), profile->IsOffTheRecord(), notification_id);
++      process_id_, GetProfileId(profile), profile->IsOffTheRecord(),
++      notification_id);
+   auto it = entries_.find(message_id);
+   if (it == entries_.end()) {
+     return;
+diff --git a/chrome/browser/notifications/notification_platform_bridge_haiku.h b/chrome/browser/notifications/notification_platform_bridge_haiku.h
+index e92b968800f..c97c42ca25c 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_haiku.h
++++ b/chrome/browser/notifications/notification_platform_bridge_haiku.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/notifications/notification_platform_bridge.h"
+ #include "url/gurl.h"
+@@ -22,8 +23,11 @@ struct hn_api;
+ // Create() returns nullptr without a shim that has notifications, and the
+ // display service keeps Chrome's message center (the stage-6.1 behaviour).
+ // Notifications with buttons or inline reply also go to the message center.
+-// notification_server reports neither clicks nor dismissals to the sender;
+-// clicks: decision pending (notes/stage6-2-design.md, section 14).
++// Clicks (hn_api v4): notification_server launches a helper application that
++// sends the click to this process (notes/stage6-2-design.md, section 14); the
++// bridge then runs Chromium's normal click handling for the notification and
++// closes it as the server does. notification_server tells nobody when the
++// user dismisses a notification with the x button, so that stays unreported.
+ class NotificationPlatformBridgeHaiku : public NotificationPlatformBridge {
+  public:
+   // |message_center| may be null (then everything is shown natively).
+@@ -60,6 +64,9 @@ class NotificationPlatformBridgeHaiku : public NotificationPlatformBridge {
+     bool in_message_center = false;
+   };
+ 
++  // The user clicked the native notification |message_id| (UI thread).
++  void OnClick(const std::string& message_id);
++
+   void Displayed(Profile* profile,
+                  const GURL& origin,
+                  GetDisplayedNotificationsCallback callback) const;
+@@ -68,10 +75,13 @@ class NotificationPlatformBridgeHaiku : public NotificationPlatformBridge {
+   const raw_ptr<NotificationPlatformBridge> message_center_;
+   // Header line and notification_server's group ("Chromium").
+   const std::string group_;
++  // Part of every message id (two browser processes can run on Haiku).
++  const int process_id_;
+   // notify_show talks to the registrar: one pool sequence keeps the order.
+   scoped_refptr<base::SequencedTaskRunner> task_runner_;
+   // Keyed by MakeHaikuMessageId(). UI thread only.
+   std::map<std::string, Entry> entries_;
++  base::WeakPtrFactory<NotificationPlatformBridgeHaiku> weak_factory_{this};
+ };
+ 
+ #endif  // CHROME_BROWSER_NOTIFICATIONS_NOTIFICATION_PLATFORM_BRIDGE_HAIKU_H_
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 15695c2818e..037b546bab3 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -32,7 +32,7 @@ extern "C" {
+  * are only appended; a caller asks for the oldest version it can use
+  * (HN_API_MIN_VERSION) and checks |version| and |struct_size| before touching
+  * newer members, so an older library keeps the older services working. */
+-#define HN_API_VERSION 3
++#define HN_API_VERSION 4
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -121,6 +121,9 @@ typedef struct hn_file_result {
+ /* Called exactly once per accepted request, on a shim thread. */
+ typedef void (*hn_file_done_fn)(void* ctx, const hn_file_result* result);
+ 
++/* Called on a shim thread when the user clicks a notification. */
++typedef void (*hn_notify_click_fn)(void* ctx, const char* message_id);
++
+ typedef struct hn_api {
+   uint32_t struct_size;
+   uint32_t version;
+@@ -167,6 +170,19 @@ typedef struct hn_api {
+    * the id up only inside one group, so |group| must be the one the
+    * notification was shown with. Returns an hn_notify_status. */
+   int (*notify_close)(const char* group, const char* message_id);
++
++  /* ---- version 4 (stage 6.2b, clicks) ---- */
++  /* Registers |fn| to be called when the user clicks a notification that
++   * notify_show sent. notification_server cannot call back into this process,
++   * so the click goes through a helper application of the shim
++   * (application/x-vnd.Chromium-NotificationClick, installed next to the
++   * browser): the server launches it with this team id and the message id,
++   * and it sends a BMessage to the team's be_app, where a filter installed by
++   * the shim turns it into this call. |fn| runs on a shim thread (be_app's
++   * looper), with the |message_id| given to notify_show. Without the helper
++   * installed nothing is called and a click only closes the notification.
++   * |fn| NULL unregisters. Safe on any thread. */
++  void (*notify_set_click_handler)(hn_notify_click_fn fn, void* ctx);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -186,6 +202,14 @@ static inline int hn_has_notify(const hn_api* api) {
+          api->notify_show != NULL && api->notify_close != NULL;
+ }
+ 
++/* 1 if |api| has the version-4 click handler, 0 for an older library. */
++static inline int hn_has_notify_click(const hn_api* api) {
++  return hn_has_notify(api) && api->version >= 4 &&
++         api->struct_size >= offsetof(hn_api, notify_set_click_handler) +
++                                 sizeof(api->notify_set_click_handler) &&
++         api->notify_set_click_handler != NULL;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+diff --git a/ui/haiku_native/select_file_dialog_haiku_unittest.cc b/ui/haiku_native/select_file_dialog_haiku_unittest.cc
+index 1aa694bc94f..f1e40c491da 100644
+--- a/ui/haiku_native/select_file_dialog_haiku_unittest.cc
++++ b/ui/haiku_native/select_file_dialog_haiku_unittest.cc
+@@ -66,7 +66,8 @@ const hn_api kFakeApi = {sizeof(hn_api), HN_API_VERSION, &FakeReady,
+                          &FakeShow,      &FakeCancel,    &FakeShutdown,
+                          /*keystore_get_or_add=*/nullptr,
+                          /*notify_show=*/nullptr,
+-                         /*notify_close=*/nullptr};
++                         /*notify_close=*/nullptr,
++                         /*notify_set_click_handler=*/nullptr};
+ 
+ // Answers the pending request from a separate thread.
+ void Answer(int status, std::vector<std::string> paths) {
+-- 
+2.53.0
+

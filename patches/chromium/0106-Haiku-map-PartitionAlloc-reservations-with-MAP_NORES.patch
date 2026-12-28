@@ -1,0 +1,55 @@
+From 35e8a16c2127e0a294dde05d0171c05956cd1653 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sat, 12 Dec 2026 00:11:28 +0700
+Subject: [PATCH 106/129] Haiku: map PartitionAlloc reservations with
+ MAP_NORESERVE
+
+Haiku charges commitment when a page of a normal (non-overcommitting) area
+becomes readable or writable, at mprotect time, and MADV_FREE keeps the
+charge (kernel vm.cpp _user_set_memory_protection, discard_area_range,
+VMAnonymousCache::Discard). PartitionAlloc reserves PROT_NONE and recommits
+with mprotect RW, so each renderer held its high-water mark of writable
+pages against the commit pool (RAM + swap). A burst of 16 tabs on a 5 GB
+guest emptied the pool to the 2 MB user reserve while only 1.8 GB was in
+use: fork() in LaunchProcess, V8 code-range reservations and shm ftruncate
+failed with B_NO_MEMORY and renderers crashed ("Aw, Snap").
+
+With MAP_NORESERVE Haiku creates a B_OVERCOMMITTING_AREA: pages are charged
+on first touch and MADV_FREE returns them, which is Linux overcommit
+behaviour. Probe on the guest: mprotect RW of 7 GB charged 7 GB without the
+flag and nothing with it.
+
+Based on: nothing (own code).
+Informed by: Haiku kernel src/system/kernel/vm/vm.cpp and
+VMAnonymousCache.cpp (MIT); V8 already passes MAP_NORESERVE for its
+reservations on POSIX (platform-posix.cc GetFlagsForMemoryPermission).
+Root-cause analysis with Grok (6.5d report).
+---
+ .../partition_alloc/page_allocator_internals_posix.h  | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+index 91c010d3397..be4dab28392 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+@@ -76,6 +76,17 @@ uintptr_t SystemAllocPagesInternal(uintptr_t hint,
+ 
+   int access_flag = GetAccessFlags(accessibility);
+   int map_flags = MAP_ANONYMOUS | MAP_PRIVATE;
++#if PA_BUILDFLAG(IS_HAIKU)
++  // Haiku charges commitment when a page of a normal area becomes readable or
++  // writable (mprotect), not when it is touched, and MADV_FREE keeps that
++  // charge. PartitionAlloc reserves PROT_NONE and recommits with mprotect RW,
++  // so every renderer would hold its high-water mark of writable pages
++  // against the commit pool and a burst of tabs exhausts it (fork, V8 and
++  // ftruncate then fail with B_NO_MEMORY while RAM is free). MAP_NORESERVE
++  // makes the area overcommitting: pages are charged on first touch and
++  // MADV_FREE gives them back, as with Linux overcommit.
++  map_flags |= MAP_NORESERVE;
++#endif
+ 
+ #if PA_BUILDFLAG(IS_APPLE)
+   // On macOS, executables that are code signed with the "runtime" option cannot
+-- 
+2.53.0
+

@@ -1,0 +1,105 @@
+From 98b9cfcaaa8a86a89d06d550a8621800e5e756cf Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:14:33 +0700
+Subject: [PATCH 025/129] Haiku: shared memory on the /var/shared_memory ramfs
+ (ADR-0012, step 3.4)
+
+GetShmemTempDir() returns /var/shared_memory (the ramfs libroot's shm_open
+uses) when it is writable, else falls back to GetTempDir() (/tmp is BFS, on
+disk). New test PlatformSharedMemoryRegionTest.HaikuRegionIsOnRamfs checks
+the region's file system via fs_stat_dev().
+
+mojo: kMaxSendmsgHandles = 32 on Haiku (SCM_RIGHTS limit there; 33+ fds
+fail with ENOBUFS). Compile-only until mojo is in the stage 3 graph (3.5).
+
+(cherry picked from commit 203e78d08294c2b3605545d60e7d520e3652492a)
+---
+ base/files/file_util_posix.cc                   | 11 +++++++++++
+ .../platform_shared_memory_region_unittest.cc   | 17 +++++++++++++++++
+ mojo/public/cpp/platform/socket_utils_posix.h   |  7 +++++++
+ 3 files changed, 35 insertions(+)
+
+diff --git a/base/files/file_util_posix.cc b/base/files/file_util_posix.cc
+index 538fdbc6043..9eaeea26715 100644
+--- a/base/files/file_util_posix.cc
++++ b/base/files/file_util_posix.cc
+@@ -1701,6 +1701,17 @@ bool GetShmemTempDir(bool executable, FilePath* path) {
+     return true;
+   }
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_AIX)
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku has no /dev/shm or memfd; /var/shared_memory is the ramfs that
++  // libroot's shm_open() uses. /tmp is on BFS, i.e. on disk. Haiku has no
++  // noexec mounts, so this also serves |executable| regions.
++  static const bool s_use_ramfs =
++      access("/var/shared_memory", W_OK | X_OK) == 0;
++  if (s_use_ramfs) {
++    *path = FilePath("/var/shared_memory");
++    return true;
++  }
++#endif  // BUILDFLAG(IS_HAIKU)
+   return GetTempDir(path);
+ }
+ #endif  // !BUILDFLAG(IS_ANDROID)
+diff --git a/base/memory/platform_shared_memory_region_unittest.cc b/base/memory/platform_shared_memory_region_unittest.cc
+index 9587975dae9..93a58128820 100644
+--- a/base/memory/platform_shared_memory_region_unittest.cc
++++ b/base/memory/platform_shared_memory_region_unittest.cc
+@@ -26,6 +26,9 @@
+ #include <unistd.h>
+ #if BUILDFLAG(IS_HAIKU)
+ #include <OS.h>
++#include <fs_info.h>
++#include <string.h>
++#include <sys/stat.h>
+ #endif
+ 
+ #include "base/debug/proc_maps_linux.h"
+@@ -803,4 +806,18 @@ TEST_F(PlatformSharedMemoryRegionTest, NoRetryWhenFeatureDisabled) {
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_HAIKU)
++// Regions live on the ramfs at /var/shared_memory (ADR-0012), not on BFS.
++TEST_F(PlatformSharedMemoryRegionTest, HaikuRegionIsOnRamfs) {
++  PlatformSharedMemoryRegion region =
++      PlatformSharedMemoryRegion::CreateWritable(kRegionSize);
++  ASSERT_TRUE(region.IsValid());
++  struct stat st;
++  ASSERT_EQ(fstat(region.GetPlatformHandle().fd, &st), 0);
++  fs_info info;
++  ASSERT_EQ(fs_stat_dev(st.st_dev, &info), 0);
++  EXPECT_STREQ(info.fsh_name, "ramfs");
++}
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ }  // namespace base::subtle
+diff --git a/mojo/public/cpp/platform/socket_utils_posix.h b/mojo/public/cpp/platform/socket_utils_posix.h
+index f992ae93fd2..11a71cb6434 100644
+--- a/mojo/public/cpp/platform/socket_utils_posix.h
++++ b/mojo/public/cpp/platform/socket_utils_posix.h
+@@ -13,6 +13,7 @@
+ #include "base/component_export.h"
+ #include "base/files/platform_file.h"
+ #include "base/files/scoped_file.h"
++#include "build/build_config.h"
+ 
+ struct iovec;  // Declared in <sys/uio.h>
+ 
+@@ -21,7 +22,13 @@ namespace mojo {
+ // There is an upper bound of number of handles on what is supported across
+ // various OS implementations of sendmsg(). This value was chosen because it
+ // should be safe across all supported platforms.
++#if BUILDFLAG(IS_HAIKU)
++// Haiku's unix sockets accept at most 32 descriptors per SCM_RIGHTS message
++// (sendmsg fails with ENOBUFS above that).
++constexpr size_t kMaxSendmsgHandles = 32;
++#else
+ constexpr size_t kMaxSendmsgHandles = 128;
++#endif
+ 
+ // NOTE: Functions declared here really don't belong in Mojo, but they exist to
+ // support code which used to rely on internal parts of the Mojo implementation
+-- 
+2.53.0
+

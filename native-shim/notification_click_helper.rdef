@@ -1,0 +1,12 @@
+/* Click helper of libchromium_haiku_native.so (stage 6.2b-2). notification_server launches the application named
+ * by BNotification::SetOnClickApp() and passes the click arguments as a B_ARGV_RECEIVED message; this tiny
+ * application forwards the click to the browser team. Applied by native-shim/build-shim.sh (rc + xres + mimeset
+ * in the guest, gn-work/deploy-chrome.sh). Background app: no Deskbar entry; one process per click. */
+resource app_signature "application/x-vnd.Chromium-NotificationClick";
+resource app_flags B_MULTIPLE_LAUNCH | B_BACKGROUND_APP;
+resource app_version {
+  major = 158, middle = 0, minor = 8127,
+  variety = B_APPV_DEVELOPMENT, internal = 107,
+  short_info = "Chromium notification click",
+  long_info = "Forwards a notification click to the running Chromium (port in development)"
+};

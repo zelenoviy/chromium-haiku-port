@@ -1,0 +1,90 @@
+From 209f181faa7e7e91a930a5cf24b8fca973b7563b Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 21 Dec 2026 10:19:11 +0700
+Subject: [PATCH 114/129] Haiku: proxy settings button no longer crashes (reap
+ "open" in the background)
+
+chrome://settings > System > "Open your computer's proxy settings" runs
+"open /boot/system/preferences/Network" on a thread pool task and waited
+for it with Process::WaitForExit(). Waiting is a base sync primitive,
+which thread pool tasks without WithBaseSyncPrimitives() may not use, so
+the DCHECK aborted the browser process.
+
+EnsureProcessGetsReaped() is now available on Haiku (it was Linux and
+ChromeOS only) and settings_utils_haiku.cc uses it to reap "open" in the
+background, as Linux does.
+---
+ base/process/kill.h                                      | 4 ++--
+ base/process/kill_posix.cc                               | 4 ++--
+ chrome/browser/ui/webui/settings/settings_utils_haiku.cc | 7 +++++--
+ 3 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/base/process/kill.h b/base/process/kill.h
+index 112d6c4b67f..ec055190156 100644
+--- a/base/process/kill.h
++++ b/base/process/kill.h
+@@ -125,11 +125,11 @@ BASE_EXPORT TerminationStatus GetTerminationStatus(ProcessHandle handle,
+ BASE_EXPORT TerminationStatus
+ GetKnownDeadTerminationStatus(ProcessHandle handle, int* exit_code);
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ // Spawns a thread to wait asynchronously for the child |process| to exit
+ // and then reaps it.
+ BASE_EXPORT void EnsureProcessGetsReaped(Process process);
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ #endif  // BUILDFLAG(IS_POSIX)
+ 
+ // Registers |process| to be asynchronously monitored for termination, forcibly
+diff --git a/base/process/kill_posix.cc b/base/process/kill_posix.cc
+index e042a404958..9a94c787ced 100644
+--- a/base/process/kill_posix.cc
++++ b/base/process/kill_posix.cc
+@@ -179,7 +179,7 @@ void EnsureProcessTerminated(Process process) {
+       0, MakeSelfDeleting<BackgroundReaper>(std::move(process), Seconds(2)));
+ }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ void EnsureProcessGetsReaped(Process process) {
+   DCHECK(!process.is_current());
+ 
+@@ -191,7 +191,7 @@ void EnsureProcessGetsReaped(Process process) {
+   PlatformThread::CreateNonJoinable(
+       0, MakeSelfDeleting<BackgroundReaper>(std::move(process), TimeDelta()));
+ }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ 
+ #endif  // !BUILDFLAG(IS_APPLE)
+ 
+diff --git a/chrome/browser/ui/webui/settings/settings_utils_haiku.cc b/chrome/browser/ui/webui/settings/settings_utils_haiku.cc
+index ce9e39b3f0a..9f80329ac9b 100644
+--- a/chrome/browser/ui/webui/settings/settings_utils_haiku.cc
++++ b/chrome/browser/ui/webui/settings/settings_utils_haiku.cc
+@@ -7,6 +7,7 @@
+ 
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "base/process/kill.h"
+ #include "base/process/launch.h"
+ #include "base/process/process.h"
+ #include "base/task/thread_pool.h"
+@@ -23,9 +24,11 @@ void ShowNetworkProxySettings(content::WebContents* web_contents) {
+         base::Process process = base::LaunchProcess(
+             std::vector<std::string>{"open", "/boot/system/preferences/Network"},
+             options);
+-        int exit_code;
+         if (process.IsValid()) {
+-          process.WaitForExit(&exit_code);
++          // Waiting here is a base sync primitive, which thread pool tasks
++          // without WithBaseSyncPrimitives() may not use (DCHECK abort).
++          // Reap |open| in the background instead, as Linux does.
++          base::EnsureProcessGetsReaped(std::move(process));
+         }
+       }));
+ }
+-- 
+2.53.0
+

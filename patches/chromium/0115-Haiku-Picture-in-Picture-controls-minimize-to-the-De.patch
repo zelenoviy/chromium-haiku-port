@@ -1,0 +1,210 @@
+From 51642959858a7fd48e1505fd1546cb67c523cf37 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 21 Dec 2026 10:19:12 +0700
+Subject: [PATCH 115/129] Haiku: Picture-in-Picture controls, minimize to the
+ Deskbar, restore from minimized
+
+Controls (6.8p1):
+- The controls are shown and hidden without the fade on Haiku. The fade
+  reports AreControlsVisible() as soon as it starts, before the opacity
+  changes, so hit-testing and pixels disagreed.
+- OnNativeBlur no longer hides the controls: on Wayland activation follows
+  keyboard focus, so clicking the main browser window blurs the PiP window
+  without a mouse exit. Mouse exit still hides them.
+- The control buttons stay hittable while faded out, and a press shows the
+  controls before the event is dispatched. Before, the first press on a
+  button was HTCAPTION and started a window drag.
+
+Minimize (6.8p2):
+- The PiP minimize button calls Widget::Minimize() instead of closing the
+  window with kCloseWindowOnly. BWindow::Minimize(true) keeps the
+  "Picture in picture" entry in the Deskbar, so the window can be restored.
+
+Restore and visibility:
+- xdg-shell has no minimized state; the Wayland server reports a minimized
+  window as suspended (wayland-server patch 0011). A configure that drops
+  suspended clears the client minimized state before the window state is
+  chosen, so a Deskbar restore no longer reapplies kMinimized with a null
+  buffer and stays blank.
+- A suspended change reports occlusion (kOccluded / kVisible), so the page
+  gets visibilitychange when its window is minimized or restored.
+- VideoOverlayWindowViews::IsVisible() is true for a minimized PiP window,
+  so closing PiP still hides it and ends the session.
+---
+ .../overlay/video_overlay_window_views.cc     | 51 +++++++++++++++++++
+ .../wayland/host/wayland_toplevel_window.cc   | 26 ++++++++++
+ 2 files changed, 77 insertions(+)
+
+diff --git a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+index a20b96209b1..2695b8e7565 100644
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -533,7 +533,13 @@ gfx::Rect VideoOverlayWindowViews::CalculateAndUpdateWindowBounds() {
+ }
+ 
+ void VideoOverlayWindowViews::OnNativeFocus() {
++#if BUILDFLAG(IS_HAIKU)
++  // Show immediately. The fade reports AreControlsVisible() as soon as it
++  // starts, before SetOpacity(1), so hit-testing and pixels disagree.
++  UpdateControlsVisibility(true, /*should_animate=*/false);
++#else
+   UpdateControlsVisibility(true);
++#endif
+   views::Widget::OnNativeFocus();
+ }
+ 
+@@ -542,7 +548,15 @@ void VideoOverlayWindowViews::OnNativeBlur() {
+   // is used for tabbing and touch interactions. For mouse interactions, the
+   // window cannot be blurred before the ui::EventType::kMouseExited event is
+   // handled.
++#if BUILDFLAG(IS_HAIKU)
++  // That assumption is false on Wayland. Widget activation follows keyboard
++  // focus (WaylandToplevelWindow::UpdateActivationState), so clicking the
++  // main browser window blurs this widget with no kMouseExited. Hiding here
++  // is why the controls vanish after the main window is activated. Mouse
++  // exit still hides them.
++#else
+   UpdateControlsVisibility(false);
++#endif
+ 
+   views::Widget::OnNativeBlur();
+ }
+@@ -655,7 +669,11 @@ void VideoOverlayWindowViews::OnMouseEvent(ui::MouseEvent* event) {
+       // window.
+     case ui::EventType::kMouseMoved:
+     case ui::EventType::kMouseEntered:
++#if BUILDFLAG(IS_HAIKU)
++      UpdateControlsVisibility(true, /*should_animate=*/false);
++#else
+       UpdateControlsVisibility(true);
++#endif
+       break;
+ 
+     case ui::EventType::kMouseExited: {
+@@ -670,12 +688,22 @@ void VideoOverlayWindowViews::OnMouseEvent(ui::MouseEvent* event) {
+           progress_view_drag_state_ ==
+               global_media_controls::DragState::kDragEnded;
+       if (should_update_control_visibility) {
++#if BUILDFLAG(IS_HAIKU)
++        UpdateControlsVisibility(false, /*should_animate=*/false);
++#else
+         UpdateControlsVisibility(false);
++#endif
+       }
+       break;
+     }
+ 
+     case ui::EventType::kMousePressed:
++#if BUILDFLAG(IS_HAIKU)
++      // Hit-testing already ran. Showing before Widget::OnMouseEvent makes
++      // the button visible for this click. While the controls were hidden,
++      // the first press was HTCAPTION and never reached the button.
++      UpdateControlsVisibility(true, /*should_animate=*/false);
++#endif
+       // Hide the live caption dialog if it's visible and the user clicks
+       // outside of it.
+       if (live_caption_dialog_ && live_caption_dialog_->GetVisible() &&
+@@ -1010,9 +1038,14 @@ bool VideoOverlayWindowViews::ControlsHitTestContainsPoint(
+     return overlay_view_->WantsEvent(point_in_screen);
+   }
+ 
++  // On Haiku the button bounds stay hittable while faded out. Otherwise the
++  // first click on minimize is HTCAPTION (WindowEventFilterLinux latches a
++  // drag and the button does not see it). The press handler shows them.
++#if !BUILDFLAG(IS_HAIKU)
+   if (!AreControlsVisible()) {
+     return false;
+   }
++#endif
+   if (GetBackToTabControlsBounds().Contains(point) ||
+       GetSkipAdControlsBounds().Contains(point) ||
+       GetCloseControlsBounds().Contains(point) ||
+@@ -1116,9 +1149,18 @@ void VideoOverlayWindowViews::SetUpViews() {
+   auto minimize_button = std::make_unique<
+       OverlayWindowMinimizeButton>(base::BindRepeating(
+       [](VideoOverlayWindowViews* overlay) {
++#if BUILDFLAG(IS_HAIKU)
++        // Upstream closes the PiP window and leaves the video playing
++        // (kCloseWindowOnly). That destroys the BWindow, so the Deskbar
++        // loses the "Picture in picture" entry and there is nothing to
++        // restore. Minimize the widget: set_minimized becomes
++        // BWindow::Minimize(true), which the Deskbar keeps listing.
++        overlay->Minimize();
++#else
+         PictureInPictureWindowManager::GetInstance()
+             ->ExitPictureInPictureViaWindowUi(
+                 PictureInPictureWindowManager::UiBehavior::kCloseWindowOnly);
++#endif
+       },
+       base::Unretained(this)));
+ 
+@@ -1813,6 +1855,15 @@ void VideoOverlayWindowViews::Hide() {
+ }
+ 
+ bool VideoOverlayWindowViews::IsVisible() const {
++#if BUILDFLAG(IS_HAIKU)
++  // Minimizing hides the widget's content window, so a minimized PiP window
++  // reports not visible although it still exists (it stays in the Deskbar).
++  // Report it as open so that closing PiP still hides it and ends the
++  // session.
++  if (views::Widget::IsMinimized()) {
++    return true;
++  }
++#endif
+   return views::Widget::IsVisible();
+ }
+ 
+diff --git a/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc b/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
+index 6354bde05a5..998febe9ad8 100644
+--- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
++++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/build_config.h"
+ #include "ui/ozone/platform/wayland/host/wayland_toplevel_window.h"
+ 
+ #include <algorithm>
+@@ -612,6 +613,18 @@ void WaylandToplevelWindow::HandleToplevelConfigureWithOrigin(
+   // sent before the compositor processed set_fullscreen does not mean
+   // fullscreen was exited.
+   const bool is_pending_fullscreen = !!fullscreen_sync_callback_;
++#if BUILDFLAG(IS_HAIKU)
++  // xdg-shell has no minimized state. The Wayland server reports a minimized
++  // BWindow as suspended and clears it on restore. A configure that drops
++  // suspended is that restore (Deskbar or title bar), including when the
++  // configure is not activated. Clear the client minimize before window_state
++  // is chosen: otherwise ProcessPendingConfigureState reapplies kMinimized
++  // and attaches a null buffer, and the Deskbar restore stays blank.
++  // is_suspended_ here is still the previous configure.
++  if (is_suspended_ && !window_states.is_suspended) {
++    is_minimized = false;
++  }
++#endif
+ 
+   if (is_minimized || window_states.is_minimized) {
+     window_state = PlatformWindowState::kMinimized;
+@@ -783,6 +796,19 @@ void WaylandToplevelWindow::HandleToplevelConfigureWithOrigin(
+   }
+   if (prev_suspended != is_suspended_) {
+     frame_manager()->OnWindowSuspensionChanged();
++#if BUILDFLAG(IS_HAIKU)
++    // Suspended only stops begin frames. document.visibilityState follows
++    // aura occlusion. kOccluded marks descendants on every platform;
++    // kHidden does that only on ChromeOS. The opener of a PiP video stays
++    // kHiddenButPainting because has_picture_in_picture_video_ is set.
++    VLOG(1) << "haiku-pip suspended=" << is_suspended_;
++    delegate()->OnOcclusionStateChanged(
++        is_suspended_ ? PlatformWindowOcclusionState::kOccluded
++                      : PlatformWindowOcclusionState::kVisible);
++    if (!alive) {
++      return;
++    }
++#endif
+   }
+ }
+ 
+-- 
+2.53.0
+

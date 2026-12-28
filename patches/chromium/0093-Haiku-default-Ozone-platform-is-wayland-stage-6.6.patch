@@ -1,0 +1,32 @@
+From 023ca3b6f3927f392c8ca7ba91f633b414bee6b0 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 06:00:42 +0700
+Subject: [PATCH 093/129] Haiku: default Ozone platform is wayland (stage 6.6)
+
+Without --ozone-platform the browser used headless and never opened a window. Same approach as the BSD ports: pick the platform in ozone.gni.
+---
+ build/config/ozone.gni | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/build/config/ozone.gni b/build/config/ozone.gni
+index b70a0dd4b07..9ba3cee75c7 100644
+--- a/build/config/ozone.gni
++++ b/build/config/ozone.gni
+@@ -85,6 +85,14 @@ declare_args() {
+     } else if (is_fuchsia) {
+       ozone_platform = "flatland"
+       ozone_platform_flatland = true
++    } else if (is_haiku) {
++      # Haiku runs Ozone-Wayland on the x512 in-process Wayland server (stage 6);
++      # without this the default is "headless" and a flagless launch has no
++      # window. The native BeAPI Ozone backend (stage 11) replaces it later.
++      # BSD ports pick their default platform here too (FreeBSD:
++      # patch-build_config_ozone.gni).
++      ozone_platform = "wayland"
++      ozone_platform_wayland = true
+     }
+   }
+ 
+-- 
+2.53.0
+

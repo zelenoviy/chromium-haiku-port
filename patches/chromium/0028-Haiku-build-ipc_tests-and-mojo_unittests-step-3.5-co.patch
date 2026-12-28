@@ -1,0 +1,176 @@
+From 810015fb466fbbbe6c6309607ba7f912755a1136 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 21:37:24 +0700
+Subject: [PATCH 028/129] Haiku: build ipc_tests and mojo_unittests (step 3.5,
+ compile and link)
+
+- ipc: ParamTraits<long>/<unsigned long> on Haiku (int64_t is long there).
+- variations: client_filterable_state defaults Haiku to PLATFORM_LINUX like the BSDs.
+- ipcz reference driver: RandomBytes() through getentropy() in 256-byte chunks.
+- base: ProcessMetrics::GetOpenFdCount/GetOpenFdSoftLimit for the current
+  process (probe fds with fcntl below RLIMIT_NOFILE; Haiku has no /proc).
+- mojo bindings tests: skip the Blink variants on Haiku (they pull viz, gpu, Dawn).
+- //tools/haiku_stage3: ipc_tests and mojo_unittests.
+
+(cherry picked from commit af776f013237607426385e73f30d07f7e011d19f)
+
+Informed by the OpenBSD branches of upstream Chromium: getentropy() takes at
+  most 256 bytes per call.
+---
+ base/process/process_metrics_haiku.cc         | 30 +++++++++++++++++++
+ .../variations/client_filterable_state.cc     |  5 ++--
+ ipc/param_traits_utils.h                      |  4 +--
+ mojo/public/cpp/bindings/tests/BUILD.gn       |  4 ++-
+ .../ipcz/src/reference_drivers/random.cc      | 13 +++++++-
+ tools/haiku_stage3/BUILD.gn                   |  2 ++
+ 6 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/base/process/process_metrics_haiku.cc b/base/process/process_metrics_haiku.cc
+index 4864a2c0ca4..f23eccee056 100644
+--- a/base/process/process_metrics_haiku.cc
++++ b/base/process/process_metrics_haiku.cc
+@@ -5,6 +5,9 @@
+ #include "base/process/process_metrics.h"
+ 
+ #include <OS.h>
++#include <fcntl.h>
++#include <sys/resource.h>
++#include <unistd.h>
+ 
+ #include <memory>
+ 
+@@ -88,4 +91,31 @@ ByteSize SystemMemoryInfo::GetAvailablePhysicalMemory() const {
+   return free;
+ }
+ 
++// Haiku has no /proc and no API listing another team's file descriptors, so only the current process can be
++// answered, by probing every descriptor below the soft limit.
++int ProcessMetrics::GetOpenFdCount() const {
++  if (process_ != kNullProcessHandle && process_ != GetCurrentProcId()) {
++    return -1;
++  }
++  const int limit = GetOpenFdSoftLimit();
++  if (limit < 0) {
++    return -1;
++  }
++  int count = 0;
++  for (int fd = 0; fd < limit; ++fd) {
++    if (fcntl(fd, F_GETFD) != -1) {
++      ++count;
++    }
++  }
++  return count;
++}
++
++int ProcessMetrics::GetOpenFdSoftLimit() const {
++  struct rlimit limit;
++  if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
++    return -1;
++  }
++  return static_cast<int>(limit.rlim_cur);
++}
++
+ }  // namespace base
+diff --git a/components/variations/client_filterable_state.cc b/components/variations/client_filterable_state.cc
+index 9fb1df2292d..3dfe98457ff 100644
+--- a/components/variations/client_filterable_state.cc
++++ b/components/variations/client_filterable_state.cc
+@@ -140,8 +140,9 @@ Study::Platform ClientFilterableState::GetCurrentPlatform() {
+              : Study::PLATFORM_ANDROID;
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return Study::PLATFORM_FUCHSIA;
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_BSD) || BUILDFLAG(IS_SOLARIS)
+-  // Default BSD and SOLARIS to Linux to not break those builds, although these
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_BSD) || BUILDFLAG(IS_SOLARIS) || \
++    BUILDFLAG(IS_HAIKU)
++  // Default BSD, SOLARIS and HAIKU to Linux to not break those builds, although these
+   // platforms are not officially supported by Chrome.
+   return Study::PLATFORM_LINUX;
+ #else
+diff --git a/ipc/param_traits_utils.h b/ipc/param_traits_utils.h
+index 6824969ae3b..9b314e8d3f3 100644
+--- a/ipc/param_traits_utils.h
++++ b/ipc/param_traits_utils.h
+@@ -170,11 +170,11 @@ struct ParamTraits<unsigned int> {
+ //      very few IPCs that cross this boundary.
+ //   2) We also need to keep it for Linux for two reasons: int64_t is typedef'd
+ //      to long, and gfx::PluginWindow is long and is used in one GPU IPC.
+-//   3) Android 64 bit and Fuchsia also have int64_t typedef'd to long.
++//   3) Android 64 bit, Fuchsia and Haiku (x86_64) also have int64_t typedef'd to long.
+ // Since we want to support Android 32<>64 bit IPC, as long as we don't have
+ // these traits for 32 bit ARM then that'll catch any errors.
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) ||                                              \
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU) ||                       \
+     (BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_64_BITS))
+ template <>
+ struct ParamTraits<long> {
+diff --git a/mojo/public/cpp/bindings/tests/BUILD.gn b/mojo/public/cpp/bindings/tests/BUILD.gn
+index 94dcb63dbef..e37d87accfe 100644
+--- a/mojo/public/cpp/bindings/tests/BUILD.gn
++++ b/mojo/public/cpp/bindings/tests/BUILD.gn
+@@ -118,7 +118,9 @@ source_set("tests") {
+     ]
+   }
+ 
+-  if (!use_blink) {
++  # Haiku: Blink isn't part of the port yet (it would pull in viz, gpu and Dawn), so the Blink-specific
++  # variants are left out like in a non-Blink build.
++  if (!use_blink || is_haiku) {
+     assert_no_deps = [ "//third_party/blink/*" ]
+   } else {
+     sources += [
+diff --git a/third_party/ipcz/src/reference_drivers/random.cc b/third_party/ipcz/src/reference_drivers/random.cc
+index 29f8862b1a8..805b443a163 100644
+--- a/third_party/ipcz/src/reference_drivers/random.cc
++++ b/third_party/ipcz/src/reference_drivers/random.cc
+@@ -21,6 +21,9 @@
+ #elif BUILDFLAG(IS_MAC)
+ #include <sys/random.h>
+ #include <unistd.h>
++#elif BUILDFLAG(IS_HAIKU)
++#include <algorithm>
++#include <unistd.h>
+ #endif
+ 
+ #if BUILDFLAG(IS_POSIX)
+@@ -53,7 +56,7 @@ decltype(&ProcessPrng) GetProcessPrng() {
+ }
+ #endif
+ 
+-#if defined(OS_POSIX) && !BUILDFLAG(IS_MAC)
++#if defined(OS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
+ void RandomBytesFromDevUrandom(absl::Span<uint8_t> destination) {
+   static int urandom_fd = [] {
+     for (;;) {
+@@ -100,6 +103,14 @@ void RandomBytes(absl::Span<uint8_t> destination) {
+ #elif BUILDFLAG(IS_MAC)
+   const bool ok = getentropy(destination.data(), destination.size()) == 0;
+   ABSL_ASSERT(ok);
++#elif BUILDFLAG(IS_HAIKU)
++  // getentropy() fails with EIO above 256 bytes per call, as on OpenBSD.
++  while (!destination.empty()) {
++    const size_t chunk = std::min<size_t>(destination.size(), 256);
++    const bool ok = getentropy(destination.data(), chunk) == 0;
++    ABSL_ASSERT(ok);
++    destination.remove_prefix(chunk);
++  }
+ #elif BUILDFLAG(IS_IOS)
+   RandomBytesFromDevUrandom(destination);
+ #else
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+index 7ddcc360564..7b95ea4a7c1 100644
+--- a/tools/haiku_stage3/BUILD.gn
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -13,6 +13,8 @@ group("haiku_stage3") {
+     "//skia:skia_unittests",
+     "//sql:sql_unittests",
+     "//third_party/boringssl:boringssl_ssl_tests",
++    "//ipc:ipc_tests",
++    "//mojo:mojo_unittests",
+     "//v8:d8",
+     "//v8/test/unittests:v8_unittests",
+   ]
+-- 
+2.53.0
+

@@ -1,0 +1,144 @@
+From b556a70db3a43f48803843340d3449eb3ee7f94d Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 28 Dec 2026 15:37:23 +0700
+Subject: [PATCH 138/140] haiku: add empty HidService stub to fix crash on
+ Google sign-in
+
+Google sign-in queries the browser HID service for hardware security
+keys. On Haiku HidService::Create() returned nullptr, triggering
+DCHECK(hid_service_) in HidManagerImpl and crashing the browser process.
+
+Provide a minimal HidServiceHaiku stub that returns an empty device
+list so WebAuthn/WebHID queries succeed cleanly without crashing.
+---
+ services/device/hid/BUILD.gn             |  7 +++++
+ services/device/hid/hid_service.cc       |  4 +++
+ services/device/hid/hid_service_haiku.cc | 31 ++++++++++++++++++++
+ services/device/hid/hid_service_haiku.h  | 37 ++++++++++++++++++++++++
+ 4 files changed, 79 insertions(+)
+ create mode 100644 services/device/hid/hid_service_haiku.cc
+ create mode 100644 services/device/hid/hid_service_haiku.h
+
+diff --git a/services/device/hid/BUILD.gn b/services/device/hid/BUILD.gn
+index 1a016eb9a1..40e00b7b93 100644
+--- a/services/device/hid/BUILD.gn
++++ b/services/device/hid/BUILD.gn
+@@ -92,6 +92,13 @@ source_set("hid") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [
++      "hid_service_haiku.cc",
++      "hid_service_haiku.h",
++    ]
++  }
++
+   if (is_android) {
+     sources += [
+       "hid_connection_android.cc",
+diff --git a/services/device/hid/hid_service.cc b/services/device/hid/hid_service.cc
+index 7f37eeded0..2e8b8861cb 100644
+--- a/services/device/hid/hid_service.cc
++++ b/services/device/hid/hid_service.cc
+@@ -30,6 +30,8 @@
+ #include "services/device/hid/hid_service_fuchsia.h"
+ #elif BUILDFLAG(IS_ANDROID)
+ #include "services/device/hid/hid_service_android.h"
++#elif BUILDFLAG(IS_HAIKU)
++#include "services/device/hid/hid_service_haiku.h"
+ #endif
+ 
+ namespace device {
+@@ -80,6 +82,8 @@ std::unique_ptr<HidService> HidService::Create() {
+   return std::make_unique<HidServiceFuchsia>();
+ #elif BUILDFLAG(IS_ANDROID)
+   return std::make_unique<HidServiceAndroid>();
++#elif BUILDFLAG(IS_HAIKU)
++  return std::make_unique<HidServiceHaiku>();
+ #else
+   return nullptr;
+ #endif
+diff --git a/services/device/hid/hid_service_haiku.cc b/services/device/hid/hid_service_haiku.cc
+new file mode 100644
+index 0000000000..53315de06c
+--- /dev/null
++++ b/services/device/hid/hid_service_haiku.cc
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "services/device/hid/hid_service_haiku.h"
++
++#include "services/device/hid/hid_connection.h"
++
++namespace device {
++
++HidServiceHaiku::HidServiceHaiku() {
++  // HidService::GetDevices() queues callbacks until enumeration completes.
++  // Finish immediately with an empty device list so WebHID / WebAuthn callers
++  // are not left waiting.
++  FirstEnumerationComplete();
++}
++
++HidServiceHaiku::~HidServiceHaiku() = default;
++
++void HidServiceHaiku::Connect(const std::string& device_guid,
++                              bool allow_protected_reports,
++                              bool allow_fido_reports,
++                              ConnectCallback callback) {
++  std::move(callback).Run(nullptr);
++}
++
++base::WeakPtr<HidService> HidServiceHaiku::GetWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
++}  // namespace device
+diff --git a/services/device/hid/hid_service_haiku.h b/services/device/hid/hid_service_haiku.h
+new file mode 100644
+index 0000000000..94919f76e4
+--- /dev/null
++++ b/services/device/hid/hid_service_haiku.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef SERVICES_DEVICE_HID_HID_SERVICE_HAIKU_H_
++#define SERVICES_DEVICE_HID_HID_SERVICE_HAIKU_H_
++
++#include "services/device/hid/hid_service.h"
++
++namespace device {
++
++// Haiku has no HID backend in this port yet. Google sign-in and WebAuthn still
++// bind HidManager in the browser process, and HidManagerImpl requires a live
++// HidService. This stub enumerates no devices so those pages can load instead
++// of crashing on a null hid_service_.
++class HidServiceHaiku : public HidService {
++ public:
++  HidServiceHaiku();
++  ~HidServiceHaiku() override;
++
++  HidServiceHaiku(const HidServiceHaiku&) = delete;
++  HidServiceHaiku& operator=(const HidServiceHaiku&) = delete;
++
++ private:
++  // HidService implementation.
++  void Connect(const std::string& device_guid,
++               bool allow_protected_reports,
++               bool allow_fido_reports,
++               ConnectCallback callback) override;
++  base::WeakPtr<HidService> GetWeakPtr() override;
++
++  base::WeakPtrFactory<HidServiceHaiku> weak_factory_{this};
++};
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_HID_HID_SERVICE_HAIKU_H_
+-- 
+2.98.0
+

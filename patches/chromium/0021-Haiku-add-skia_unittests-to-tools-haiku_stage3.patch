@@ -1,0 +1,25 @@
+From b3a7268f897fa1a0ed0d58ed33ccdef3153871e6 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:52:40 +0700
+Subject: [PATCH 021/129] Haiku: add skia_unittests to //tools/haiku_stage3
+
+(cherry picked from commit 6ffc1044b6137e044c040275dad17f85d7af4694)
+---
+ tools/haiku_stage3/BUILD.gn | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+index a35618a6cf9..0bc7641fe66 100644
+--- a/tools/haiku_stage3/BUILD.gn
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -10,6 +10,7 @@ group("haiku_stage3") {
+     "//base:base_unittests",
+     "//crypto:crypto_unittests",
+     "//third_party/boringssl:boringssl_crypto_tests",
++    "//skia:skia_unittests",
+     "//sql:sql_unittests",
+     "//third_party/boringssl:boringssl_ssl_tests",
+   ]
+-- 
+2.53.0
+

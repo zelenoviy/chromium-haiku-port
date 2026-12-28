@@ -1,0 +1,2487 @@
+From 78d1316fa7fa258eb25519ee46028dba281d87d4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 01:23:51 +0700
+Subject: [PATCH 118/129] Haiku: native BeAPI Ozone platform 'haiku' beside
+ Wayland (stage 11.1), ported to 159
+
+Ported from the uncommitted stage 11 work in chromium158-native (Dec 16-17):
+- build/config/ozone.gni: ozone_platform_haiku, on for is_haiku; the default
+  platform stays wayland, 'haiku' is selected only with --ozone-platform=haiku.
+- ui/ozone/BUILD.gn: add platform/haiku to the Ozone platform lists.
+- ui/ozone/platform/haiku/: new platform (window, screen, software canvas
+  surface, mojo frame channel between the GPU process and the browser).
+- ui/haiku_native: hn_api version 6 with the window_api() hook and the
+  hn_window_api group; Load() keeps asking for HN_API_MIN_VERSION.
+
+159 fixup: platform/haiku depends on //ui/ozone:platform_headers and its
+ui_test_support on //ui/ozone:ui_test_support_headers (159 moved these
+headers out of :platform / :ui_test_support).
+
+Not taken from chromium158-native: its copy of haiku_native.cc/.h still
+loaded the shim from next to chrome (older than the lib/ move of Dec 17),
+and its uncommitted Stage 6 leftovers (settings, PiP) that were committed
+later or dropped (the haiku-pip VLOG diagnostics).
+---
+ build/config/ozone.gni                        |  20 +-
+ ui/haiku_native/haiku_native.cc               |   4 +
+ ui/haiku_native/haiku_native.h                |   7 +-
+ ui/haiku_native/haiku_native_api.h            | 126 ++++++-
+ ui/ozone/BUILD.gn                             |   6 +
+ ui/ozone/platform/haiku/BUILD.gn              |  66 ++++
+ ui/ozone/platform/haiku/DEPS                  |   5 +
+ .../client_native_pixmap_factory_haiku.cc     |  15 +
+ .../client_native_pixmap_factory_haiku.h      |  21 ++
+ .../platform/haiku/haiku_canvas_surface.cc    | 296 ++++++++++++++++
+ .../platform/haiku/haiku_canvas_surface.h     |  73 ++++
+ ui/ozone/platform/haiku/haiku_frame_gpu.cc    | 191 +++++++++++
+ ui/ozone/platform/haiku/haiku_frame_gpu.h     | 126 +++++++
+ ui/ozone/platform/haiku/haiku_frame_host.cc   |  79 +++++
+ ui/ozone/platform/haiku/haiku_frame_host.h    |  62 ++++
+ ui/ozone/platform/haiku/haiku_screen.cc       |  79 +++++
+ ui/ozone/platform/haiku/haiku_screen.h        |  51 +++
+ .../platform/haiku/haiku_surface_factory.cc   |  52 +++
+ .../platform/haiku/haiku_surface_factory.h    |  39 +++
+ .../haiku/haiku_ui_controls_test_helper.cc    |  17 +
+ ui/ozone/platform/haiku/haiku_window.cc       | 324 ++++++++++++++++++
+ ui/ozone/platform/haiku/haiku_window.h        | 146 ++++++++
+ ui/ozone/platform/haiku/mojom/BUILD.gn        |  16 +
+ .../platform/haiku/mojom/haiku_frame.mojom    |  36 ++
+ .../platform/haiku/ozone_platform_haiku.cc    | 315 +++++++++++++++++
+ .../platform/haiku/ozone_platform_haiku.h     |  18 +
+ 26 files changed, 2173 insertions(+), 17 deletions(-)
+ create mode 100644 ui/ozone/platform/haiku/BUILD.gn
+ create mode 100644 ui/ozone/platform/haiku/DEPS
+ create mode 100644 ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.cc
+ create mode 100644 ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_canvas_surface.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_canvas_surface.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_frame_gpu.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_frame_gpu.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_frame_host.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_frame_host.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_screen.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_screen.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_surface_factory.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_surface_factory.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_window.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_window.h
+ create mode 100644 ui/ozone/platform/haiku/mojom/BUILD.gn
+ create mode 100644 ui/ozone/platform/haiku/mojom/haiku_frame.mojom
+ create mode 100644 ui/ozone/platform/haiku/ozone_platform_haiku.cc
+ create mode 100644 ui/ozone/platform/haiku/ozone_platform_haiku.h
+
+diff --git a/build/config/ozone.gni b/build/config/ozone.gni
+index 9ba3cee75c7..ec9ac9510d5 100644
+--- a/build/config/ozone.gni
++++ b/build/config/ozone.gni
+@@ -56,6 +56,11 @@ declare_args() {
+   # Compile the 'wayland' platform.
+   ozone_platform_wayland = false
+ 
++  # Compile the 'haiku' platform (native BeAPI Ozone backend, stage 11).
++  # Off unless the is_haiku branch below turns it on. The launch default stays
++  # whatever ozone_platform is; this flag only adds the platform to the binary.
++  ozone_platform_haiku = false
++
+   if (ozone_auto_platforms) {
+     # Use headless as the default platform unless modified below.
+     ozone_platform = "headless"
+@@ -86,13 +91,13 @@ declare_args() {
+       ozone_platform = "flatland"
+       ozone_platform_flatland = true
+     } else if (is_haiku) {
+-      # Haiku runs Ozone-Wayland on the x512 in-process Wayland server (stage 6);
+-      # without this the default is "headless" and a flagless launch has no
+-      # window. The native BeAPI Ozone backend (stage 11) replaces it later.
+-      # BSD ports pick their default platform here too (FreeBSD:
+-      # patch-build_config_ozone.gni).
++      # Wayland stays the default launch (stage 6, x512 Wayland server). The
++      # native BeAPI platform is compiled beside it and selected only with
++      # --ozone-platform=haiku (stage 11). Switching the default is a later
++      # decision (design 11.8), not this flag.
+       ozone_platform = "wayland"
+       ozone_platform_wayland = true
++      ozone_platform_haiku = true
+     }
+   }
+ 
+@@ -113,8 +118,9 @@ ozone_external_platform_visibility = [ "$_ozone_extra_directory/*" ]
+ if (is_a_target_toolchain) {
+   assert(
+       use_ozone || !(ozone_platform_cast || ozone_platform_drm ||
+-                         ozone_platform_flatland || ozone_platform_headless ||
+-                         ozone_platform_x11 || ozone_platform_wayland),
++                         ozone_platform_flatland || ozone_platform_haiku ||
++                         ozone_platform_headless || ozone_platform_x11 ||
++                         ozone_platform_wayland),
+       "Must set use_ozone to select ozone platforms")
+ }
+ 
+diff --git a/ui/haiku_native/haiku_native.cc b/ui/haiku_native/haiku_native.cc
+index fc13b5e5012..94215d068bf 100644
+--- a/ui/haiku_native/haiku_native.cc
++++ b/ui/haiku_native/haiku_native.cc
+@@ -48,6 +48,10 @@ const hn_api* Load() {
+   }
+   auto get_api =
+       reinterpret_cast<hn_get_api_fn>(dlsym(lib, HN_ENTRY_POINT));
++  // MIN_VERSION, not HN_API_VERSION. A guest whose shim is older than this
++  // chrome (no window group yet) must still return the v1 table: Wayland
++  // launch uses file panels from that table. The native Ozone platform checks
++  // hn_has_window() itself and refuses --ozone-platform=haiku with a log line.
+   const hn_api* api = get_api ? get_api(HN_API_MIN_VERSION) : nullptr;
+   if (!api || api->version < 1 ||
+       api->struct_size < offsetof(hn_api, shutdown) + sizeof(api->shutdown) ||
+diff --git a/ui/haiku_native/haiku_native.h b/ui/haiku_native/haiku_native.h
+index 3997f4ba9ca..b01015f2283 100644
+--- a/ui/haiku_native/haiku_native.h
++++ b/ui/haiku_native/haiku_native.h
+@@ -14,8 +14,11 @@ namespace haiku_native {
+ // in $CHROMIUM_HAIKU_NATIVE) on first use and returns its interface, or nullptr
+ // when the library is absent or incompatible. In that case every Haiku-native
+ // service falls back to its stage-6.1 behaviour. Thread-safe. Only the browser
+-// process should call this: it is the only one where the x512 Wayland server
+-// creates be_app.
++// process should call this. The GPU process must not: the library is linked
++// against libbe, and dlopen would pull libbe into the GPU process. Load()
++// asks for HN_API_MIN_VERSION on purpose, so an older shim still serves file
++// panels and the Wayland launch. Callers that need the window group check
++// hn_has_window() / hn_window_api_get() and fail with a message.
+ COMPONENT_EXPORT(HAIKU_NATIVE) const hn_api* GetApi();
+ 
+ // Tests: make GetApi() return |api| (nullptr restores the real library).
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 66e0fff2f28..b47fd20daaa 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -29,11 +29,14 @@ extern "C" {
+ 
+ /* Version 1: file panels (stage 6.2a). Version 2: keystore (6.2c). Version 3:
+  * notifications (6.2b). Version 4: notification clicks (6.2b). Version 5:
+- * audio output (6.3). Members
+- * are only appended; a caller asks for the oldest version it can use
+- * (HN_API_MIN_VERSION) and checks |version| and |struct_size| before touching
+- * newer members, so an older library keeps the older services working. */
+-#define HN_API_VERSION 5
++ * audio output (6.3). Version 6: one new function, window_api(), which returns
++ * the separate hn_window_api group (stage 11.1). Members are only appended; a
++ * caller asks for the oldest version it can use (HN_API_MIN_VERSION) and
++ * checks |version| and |struct_size| before touching newer members, so an
++ * older library keeps the older services working. Do not ask get_api() for
++ * HN_API_VERSION from Chromium's Load(): an older shim would return NULL and
++ * Wayland file panels would break. The native platform checks hn_has_window(). */
++#define HN_API_VERSION 6
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -149,12 +152,83 @@ typedef void (*hn_file_done_fn)(void* ctx, const hn_file_result* result);
+ /* Called on a shim thread when the user clicks a notification. */
+ typedef void (*hn_notify_click_fn)(void* ctx, const char* message_id);
+ 
++/* ---- window group (stage 11.1), reached only through hn_api::window_api ----
++ * Every function below is called on the browser UI thread. The shim takes
++ * BWindow's lock itself. Callbacks run on the window thread with that lock
++ * held: the only legal work is to copy |event| and post a task. Do not call
++ * back into this API from the callback. The GPU process must not call any of
++ * these (they live in the browser, next to BApplication). */
++
++#define HN_WINDOW_API_VERSION 1
++
++enum hn_window_event_kind {
++  HN_WINDOW_EVENT_BOUNDS = 1,
++  HN_WINDOW_EVENT_CLOSE_REQUEST = 2,
++  HN_WINDOW_EVENT_ACTIVATION = 3,
++};
++
++/* Client origin is in screen pixels (BWindow::Frame left/top). Width and
++ * height are the client pixel size (IntegerWidth()+1), not the decorator. */
++typedef struct hn_window_event {
++  uint32_t struct_size;
++  uint32_t window_id;
++  int kind; /* hn_window_event_kind */
++  int32_t x;
++  int32_t y;
++  int32_t width;
++  int32_t height;
++  int active; /* 1 focused, 0 not; meaningful for ACTIVATION */
++} hn_window_event;
++
++typedef void (*hn_window_event_fn)(void* ctx, const hn_window_event* event);
++
++typedef struct hn_window_api {
++  uint32_t struct_size;
++  uint32_t version;
++  /* Creates BApplication and runs its looper thread, only if be_app is NULL.
++   * 0 ok, 1 be_app already exists (not ours; refuse a second one), 2 failed.
++   * Safe to call again after success (returns 0). */
++  int (*app_start)(void);
++  /* Quits the BApplication this shim created, and any of its windows. No-op
++   * if app_start did not create one. Does not touch a be_app we do not own
++   * (the Wayland server's). */
++  void (*app_stop)(void);
++  /* Screen refresh period in microseconds, from the current display mode.
++   * 0 if unknown or outside a 10..300 Hz band (caller uses 60 Hz). */
++  int64_t (*screen_refresh_interval_us)(void);
++  /* BScreen::Frame of the main screen. Width/height are pixel counts.
++   * On failure writes a 1920x1080 fallback at (0,0). */
++  void (*screen_frame)(int32_t* x, int32_t* y, int32_t* width, int32_t* height);
++  /* 0 ok, non-zero refused. |id| is chosen by the caller and must be non-zero
++   * and unique until window_destroy. |native_frame| 1: titled Haiku window,
++   * 0: no border. |width| and |height| are pixel counts (at least 1). */
++  int (*window_create)(uint32_t id, int32_t x, int32_t y, int32_t width,
++                       int32_t height, const char* title_utf8, int native_frame,
++                       hn_window_event_fn cb, void* ctx);
++  void (*window_destroy)(uint32_t id);
++  void (*window_show)(uint32_t id);
++  void (*window_hide)(uint32_t id);
++  void (*window_set_title)(uint32_t id, const char* title_utf8);
++  void (*window_set_bounds)(uint32_t id, int32_t x, int32_t y, int32_t width,
++                            int32_t height);
++  void (*window_set_native_frame)(uint32_t id, int native_frame);
++  void (*window_activate)(uint32_t id, int active);
++  /* Copy |damage| from |pixels| (BGRA, |stride_bytes| per row) into the window
++   * bitmap and draw it. The shim locks the window. Returns 0 if the pixels
++   * were copied, 1 if dropped (unknown window, size mismatch, bad args).
++   * A drop is not an error the caller retries; the next frame replaces it. */
++  int (*window_present)(uint32_t id, const uint8_t* pixels, int32_t width,
++                        int32_t height, int32_t stride_bytes, int32_t damage_x,
++                        int32_t damage_y, int32_t damage_width,
++                        int32_t damage_height);
++} hn_window_api;
++
+ typedef struct hn_api {
+   uint32_t struct_size;
+   uint32_t version;
+-  /* 1 when be_app exists (created by the x512 Wayland server on the first
+-   * wl_display_connect) and the registrar knows this team. The shim never
+-   * creates a BApplication itself. */
++  /* 1 when be_app exists and the registrar knows this team. The Wayland
++   * server creates be_app on the first wl_display_connect. The native Ozone
++   * platform creates it only through hn_window_api::app_start. */
+   int (*app_ready)(void);
+   /* Shows a file panel. Returns a non-zero id if accepted (|done| will be
+    * called exactly once, possibly before this returns), 0 if not (|done| is
+@@ -247,6 +321,13 @@ typedef struct hn_api {
+    * heard, so the caller compares this id with the one it saw at open time.
+    * Cheap (registrar lookup); audio thread, not the RT callback. */
+   int64_t (*audio_server_id)(void);
++
++  /* ---- version 6 (stage 11.1, native window group) ----
++   * Returns the window API, or NULL if this build of the shim has none.
++   * The struct it returns is versioned on its own (HN_WINDOW_API_VERSION);
++   * this field is only the hook, so hn_api does not grow a function per
++   * window call. Check hn_has_window() before calling it. */
++  const struct hn_window_api* (*window_api)(void);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -286,6 +367,35 @@ static inline int hn_has_audio(const hn_api* api) {
+          api->audio_server_id != NULL;
+ }
+ 
++/* 1 if |api| has the version-6 window_api hook. Does not call it and does not
++ * read past |struct_size|, so an older shim is safe. */
++static inline int hn_has_window(const hn_api* api) {
++  return api != NULL && api->version >= 6 &&
++         api->struct_size >= offsetof(hn_api, window_api) +
++                                 sizeof(api->window_api) &&
++         api->window_api != NULL;
++}
++
++/* The window group, or NULL if the hook is missing or the group is older or
++ * incomplete. */
++static inline const hn_window_api* hn_window_api_get(const hn_api* api) {
++  if (!hn_has_window(api))
++    return NULL;
++  const hn_window_api* w = api->window_api();
++  if (w == NULL || w->version < 1 ||
++      w->struct_size < offsetof(hn_window_api, window_present) +
++                           sizeof(w->window_present) ||
++      w->app_start == NULL || w->app_stop == NULL ||
++      w->screen_refresh_interval_us == NULL || w->screen_frame == NULL ||
++      w->window_create == NULL || w->window_destroy == NULL ||
++      w->window_show == NULL || w->window_hide == NULL ||
++      w->window_set_title == NULL || w->window_set_bounds == NULL ||
++      w->window_set_native_frame == NULL || w->window_activate == NULL ||
++      w->window_present == NULL)
++    return NULL;
++  return w;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+diff --git a/ui/ozone/BUILD.gn b/ui/ozone/BUILD.gn
+index 44442dbdb5c..943ef242655 100644
+--- a/ui/ozone/BUILD.gn
++++ b/ui/ozone/BUILD.gn
+@@ -60,6 +60,12 @@ if (ozone_platform_wayland) {
+   ozone_platform_ui_test_support_deps += [ "platform/wayland:ui_test_support" ]
+ }
+ 
++if (ozone_platform_haiku) {
++  ozone_platforms += [ "haiku" ]
++  ozone_platform_deps += [ "platform/haiku" ]
++  ozone_platform_ui_test_support_deps += [ "platform/haiku:ui_test_support" ]
++}
++
+ if (ozone_platform_x11) {
+   ozone_platforms += [ "x11" ]
+   ozone_platform_deps += [ "platform/x11" ]
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+new file mode 100644
+index 00000000000..c13fa867db0
+--- /dev/null
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -0,0 +1,66 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++assert(is_haiku)
++
++visibility = [ "//ui/ozone/*" ]
++
++source_set("haiku") {
++  sources = [
++    "client_native_pixmap_factory_haiku.cc",
++    "client_native_pixmap_factory_haiku.h",
++    "haiku_canvas_surface.cc",
++    "haiku_canvas_surface.h",
++    "haiku_frame_gpu.cc",
++    "haiku_frame_gpu.h",
++    "haiku_frame_host.cc",
++    "haiku_frame_host.h",
++    "haiku_screen.cc",
++    "haiku_screen.h",
++    "haiku_surface_factory.cc",
++    "haiku_surface_factory.h",
++    "haiku_window.cc",
++    "haiku_window.h",
++    "ozone_platform_haiku.cc",
++    "ozone_platform_haiku.h",
++  ]
++
++  defines = [ "OZONE_IMPLEMENTATION" ]
++
++  public_deps = [
++    ":mojom",
++    # 159: Ozone platform headers moved out of :platform into :platform_headers.
++    "//ui/ozone:platform_headers",
++  ]
++
++  deps = [
++    "//base",
++    "//mojo/public/cpp/bindings",
++    "//skia",
++    "//ui/base",
++    "//ui/base/ime",
++    "//ui/display",
++    "//ui/events",
++    "//ui/events:events_base",
++    "//ui/events/devices",
++    "//ui/events/ozone/layout",
++    "//ui/events/platform",
++    "//ui/gfx",
++    "//ui/gfx/geometry",
++    "//ui/haiku_native",
++    "//ui/ozone:ozone_base",
++    "//ui/ozone/common",
++    "//ui/platform_window",
++  ]
++}
++
++# Linked only into //ui/ozone:ui_test_support, so chrome does not carry it.
++# Provides CreateOzoneUIControlsTestHelperHaiku, which the generated test
++# constructor list references. Input injection is phase 11.2.
++source_set("ui_test_support") {
++  testonly = true
++  sources = [ "haiku_ui_controls_test_helper.cc" ]
++  public_deps = [ "//ui/ozone:ui_test_support_headers" ]
++  deps = [ "//base" ]
++}
+diff --git a/ui/ozone/platform/haiku/DEPS b/ui/ozone/platform/haiku/DEPS
+new file mode 100644
+index 00000000000..691a7c7fb10
+--- /dev/null
++++ b/ui/ozone/platform/haiku/DEPS
+@@ -0,0 +1,5 @@
++include_rules = [
++  "+mojo/public",
++  "+skia/ext",
++  "+ui/haiku_native",
++]
+diff --git a/ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.cc b/ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.cc
+new file mode 100644
+index 00000000000..a779abada2f
+--- /dev/null
++++ b/ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.cc
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.h"
++
++#include "ui/ozone/common/stub_client_native_pixmap_factory.h"
++
++namespace ui {
++
++gfx::ClientNativePixmapFactory* CreateClientNativePixmapFactoryHaiku() {
++  return CreateStubClientNativePixmapFactory();
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.h b/ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.h
+new file mode 100644
+index 00000000000..9c0db36f57e
+--- /dev/null
++++ b/ui/ozone/platform/haiku/client_native_pixmap_factory_haiku.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_CLIENT_NATIVE_PIXMAP_FACTORY_HAIKU_H_
++#define UI_OZONE_PLATFORM_HAIKU_CLIENT_NATIVE_PIXMAP_FACTORY_HAIKU_H_
++
++namespace gfx {
++class ClientNativePixmapFactory;
++}
++
++namespace ui {
++
++// Constructor hook for the generated pixmap-factory list. Native pixmaps are
++// not implemented in 11.1 (supports_native_pixmaps is false); this returns
++// the shared stub so the symbol exists.
++gfx::ClientNativePixmapFactory* CreateClientNativePixmapFactoryHaiku();
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_CLIENT_NATIVE_PIXMAP_FACTORY_HAIKU_H_
+diff --git a/ui/ozone/platform/haiku/haiku_canvas_surface.cc b/ui/ozone/platform/haiku/haiku_canvas_surface.cc
+new file mode 100644
+index 00000000000..9bebdb3823f
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_canvas_surface.cc
+@@ -0,0 +1,296 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_canvas_surface.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/shared_memory_mapping.h"
++#include "base/memory/unsafe_shared_memory_region.h"
++#include "base/numerics/checked_math.h"
++#include "base/process/memory.h"
++#include "base/time/time.h"
++#include "skia/ext/legacy_display_globals.h"
++#include "third_party/skia/include/core/SkCanvas.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
++#include "ui/gfx/vsync_provider.h"
++#include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
++
++namespace ui {
++
++namespace {
++
++class HaikuVSyncProvider : public gfx::VSyncProvider {
++ public:
++  explicit HaikuVSyncProvider(HaikuFrameGpu* frame_gpu)
++      : frame_gpu_(frame_gpu), timebase_(base::TimeTicks::Now()) {}
++
++  ~HaikuVSyncProvider() override = default;
++
++  void GetVSyncParameters(UpdateVSyncCallback callback) override {
++    base::TimeTicks timebase;
++    base::TimeDelta interval;
++    GetVSyncParametersIfAvailable(&timebase, &interval);
++    std::move(callback).Run(timebase, interval);
++  }
++
++  bool GetVSyncParametersIfAvailable(base::TimeTicks* timebase,
++                                     base::TimeDelta* interval) override {
++    // The shim returns 0 when the mode is missing or absurd. 60 Hz then.
++    // This is not a hardware clock: 11.1 does not wait for retrace.
++    int64_t us = frame_gpu_->refresh_interval_us();
++    *interval = us > 0 ? base::Microseconds(us) : base::Hertz(60);
++    *timebase = timebase_;
++    return true;
++  }
++
++  bool SupportGetVSyncParametersIfAvailable() const override { return true; }
++  bool IsHWClock() const override { return false; }
++
++ private:
++  raw_ptr<HaikuFrameGpu> frame_gpu_;
++  base::TimeTicks timebase_;
++};
++
++}  // namespace
++
++struct HaikuCanvasSurface::Buffer {
++  uint32_t id = 0;
++  gfx::Size size;
++  base::WritableSharedMemoryMapping mapping;
++  sk_sp<SkSurface> surface;
++  bool busy = false;
++  bool retired = false;
++};
++
++struct HaikuCanvasSurface::Frame {
++  uint32_t frame_id = 0;
++  gfx::Size size;
++  raw_ptr<Buffer> buffer = nullptr;
++  SwapBuffersCallback callback;
++  bool presented = false;
++};
++
++HaikuCanvasSurface::HaikuCanvasSurface(HaikuFrameGpu* frame_gpu,
++                                       gfx::AcceleratedWidget widget)
++    : frame_gpu_(frame_gpu), widget_(widget) {}
++
++HaikuCanvasSurface::~HaikuCanvasSurface() {
++  for (auto& frame : frames_)
++    FireFrame(frame.get());
++  for (auto& buffer : buffers_)
++    frame_gpu_->DestroySoftwareBuffer(buffer->id);
++}
++
++void HaikuCanvasSurface::EnsureCompositorRunner() {
++  if (!compositor_runner_)
++    compositor_runner_ = base::SingleThreadTaskRunner::GetCurrentDefault();
++}
++
++HaikuCanvasSurface::Buffer* HaikuCanvasSurface::CreateBuffer(
++    const gfx::Size& size) {
++  auto buffer = std::make_unique<Buffer>();
++  buffer->id = frame_gpu_->AllocateBufferId();
++  buffer->size = size;
++  base::CheckedNumeric<int32_t> stride(size.width());
++  stride *= 4;
++  if (!stride.IsValid())
++    return nullptr;
++  // ValueOrDie() is a StrictNumeric. Assign it to the underlying type; a
++  // static_cast to size_t does not compile.
++  int32_t stride_bytes = stride.ValueOrDie();
++  base::CheckedNumeric<size_t> bytes(static_cast<size_t>(size.height()));
++  bytes *= static_cast<size_t>(stride_bytes);
++  if (!bytes.IsValid())
++    return nullptr;
++  size_t byte_count = bytes.ValueOrDie();
++
++  base::UnsafeSharedMemoryRegion region =
++      base::UnsafeSharedMemoryRegion::Create(byte_count);
++  if (!region.IsValid())
++    base::TerminateBecauseOutOfMemory(byte_count);
++  buffer->mapping = region.Map();
++  if (!buffer->mapping.IsValid())
++    base::TerminateBecauseOutOfMemory(byte_count);
++
++  // White, so a full-buffer copy of pixels viz did not redraw is not garbage.
++  // The browser BBitmap is what accumulates partial damage after that.
++  SkSurfaceProps props = skia::LegacyDisplayGlobals::GetSkSurfaceProps();
++  buffer->surface = SkSurfaces::WrapPixels(
++      SkImageInfo::MakeN32Premul(size.width(), size.height()),
++      buffer->mapping.data(), static_cast<size_t>(stride_bytes), &props);
++  if (!buffer->surface)
++    base::TerminateBecauseOutOfMemory(byte_count);
++  buffer->surface->getCanvas()->clear(SkColorSetARGB(255, 255, 255, 255));
++
++  // The mapping stays valid after the handle is moved across mojo.
++  frame_gpu_->CreateSoftwareBuffer(buffer->id, std::move(region), size.width(),
++                                   size.height(), stride_bytes);
++  Buffer* raw = buffer.get();
++  buffers_.push_back(std::move(buffer));
++  return raw;
++}
++
++void HaikuCanvasSurface::DestroyBuffer(Buffer* buffer) {
++  if (!buffer)
++    return;
++  uint32_t id = buffer->id;
++  if (current_ == buffer)
++    current_ = nullptr;
++  for (auto& frame : frames_) {
++    if (frame->buffer == buffer)
++      frame->buffer = nullptr;
++  }
++  for (auto it = buffers_.begin(); it != buffers_.end(); ++it) {
++    if (it->get() == buffer) {
++      buffers_.erase(it);
++      break;
++    }
++  }
++  frame_gpu_->DestroySoftwareBuffer(id);
++}
++
++SkCanvas* HaikuCanvasSurface::GetCanvas() {
++  EnsureCompositorRunner();
++  gfx::Size size = size_;
++  // viz calls GetCanvas even for an empty viewport. A null canvas crashes it.
++  // The 1x1 stand-in is not presented (see PresentCanvas).
++  placeholder_ = size.IsEmpty();
++  if (placeholder_)
++    size = gfx::Size(1, 1);
++
++  for (auto& buffer : buffers_) {
++    if (!buffer->busy && !buffer->retired && buffer->size == size) {
++      current_ = buffer.get();
++      return current_->surface->getCanvas();
++    }
++  }
++  current_ = CreateBuffer(size);
++  return current_ ? current_->surface->getCanvas() : nullptr;
++}
++
++void HaikuCanvasSurface::ResizeCanvas(const gfx::Size& viewport_size, float) {
++  if (size_ == viewport_size)
++    return;
++  size_ = viewport_size;
++  full_damage_ = true;
++  placeholder_ = false;
++  current_ = nullptr;
++  std::vector<Buffer*> stale;
++  for (auto& buffer : buffers_) {
++    if (buffer->size != size_)
++      buffer->retired = true;
++    if (buffer->retired && !buffer->busy)
++      stale.push_back(buffer.get());
++  }
++  for (Buffer* buffer : stale)
++    DestroyBuffer(buffer);
++}
++
++void HaikuCanvasSurface::PresentCanvas(const gfx::Rect& damage) {
++  EnsureCompositorRunner();
++  if (!current_ || placeholder_ || !current_->surface) {
++    current_ = nullptr;
++    placeholder_ = false;
++    return;
++  }
++  gfx::Rect full(current_->size);
++  gfx::Rect region = full_damage_ ? full : damage;
++  full_damage_ = false;
++  region.Intersect(full);
++  if (region.IsEmpty())
++    region = full;
++
++  current_->busy = true;
++  auto frame = std::make_unique<Frame>();
++  frame->frame_id = ++next_frame_id_;
++  frame->size = current_->size;
++  frame->buffer = current_;
++  uint32_t frame_id = frame->frame_id;
++  uint32_t buffer_id = current_->id;
++  frames_.push_back(std::move(frame));
++  current_ = nullptr;
++
++  frame_gpu_->PresentSoftwareFrame(
++      widget_, buffer_id, region, frame_id, compositor_runner_,
++      base::BindOnce(&HaikuCanvasSurface::OnPresented, weak_factory_.GetWeakPtr(),
++                     frame_id));
++}
++
++void HaikuCanvasSurface::OnPresented(uint32_t frame_id) {
++  for (auto& frame : frames_) {
++    if (frame->frame_id != frame_id)
++      continue;
++    frame->presented = true;
++    if (frame->buffer) {
++      frame->buffer->busy = false;
++      if (frame->buffer->retired) {
++        DestroyBuffer(frame->buffer);
++        frame->buffer = nullptr;
++      }
++    }
++    if (frame->callback)
++      FireFrame(frame.get());
++    break;
++  }
++  DropFinishedFrames();
++}
++
++void HaikuCanvasSurface::FireFrame(Frame* frame) {
++  if (!frame || !frame->callback || !compositor_runner_)
++    return;
++  auto callback = std::move(frame->callback);
++  gfx::Size size = frame->size;
++  compositor_runner_->PostTask(FROM_HERE,
++                               base::BindOnce(std::move(callback), size));
++}
++
++std::unique_ptr<gfx::VSyncProvider> HaikuCanvasSurface::CreateVSyncProvider() {
++  return std::make_unique<HaikuVSyncProvider>(frame_gpu_);
++}
++
++bool HaikuCanvasSurface::SupportsAsyncBufferSwap() const {
++  return true;
++}
++
++void HaikuCanvasSurface::DropFinishedFrames() {
++  std::vector<std::unique_ptr<Frame>> left;
++  for (auto& frame : frames_) {
++    if (!(frame->presented && !frame->callback))
++      left.push_back(std::move(frame));
++  }
++  frames_.swap(left);
++}
++
++void HaikuCanvasSurface::OnSwapBuffers(SwapBuffersCallback swap_ack_callback,
++                                       gfx::FrameData) {
++  EnsureCompositorRunner();
++  Frame* target = nullptr;
++  for (auto& frame : frames_) {
++    if (!frame->callback) {
++      target = frame.get();
++      break;
++    }
++  }
++  if (!target) {
++    gfx::Size size = size_.IsEmpty() ? gfx::Size(1, 1) : size_;
++    compositor_runner_->PostTask(
++        FROM_HERE, base::BindOnce(std::move(swap_ack_callback), size));
++    return;
++  }
++  target->callback = std::move(swap_ack_callback);
++  if (target->presented)
++    FireFrame(target);
++  DropFinishedFrames();
++}
++
++int HaikuCanvasSurface::MaxFramesPending() const {
++  return 2;
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_canvas_surface.h b/ui/ozone/platform/haiku/haiku_canvas_surface.h
+new file mode 100644
+index 00000000000..db4678099ca
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_canvas_surface.h
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_CANVAS_SURFACE_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_CANVAS_SURFACE_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/single_thread_task_runner.h"
++#include "third_party/skia/include/core/SkRefCnt.h"
++#include "third_party/skia/include/core/SkSurface.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/ozone/public/surface_ozone_canvas.h"
++
++namespace ui {
++
++class HaikuFrameGpu;
++
++// Software canvas in the GPU process. Two shared-memory buffers: viz draws
++// into a free one while the browser copies the other. The BBitmap that the
++// user sees lives in the browser; this class never touches libbe.
++class HaikuCanvasSurface : public SurfaceOzoneCanvas {
++ public:
++  HaikuCanvasSurface(HaikuFrameGpu* frame_gpu, gfx::AcceleratedWidget widget);
++  HaikuCanvasSurface(const HaikuCanvasSurface&) = delete;
++  HaikuCanvasSurface& operator=(const HaikuCanvasSurface&) = delete;
++  ~HaikuCanvasSurface() override;
++
++  SkCanvas* GetCanvas() override;
++  void ResizeCanvas(const gfx::Size& viewport_size, float scale) override;
++  void PresentCanvas(const gfx::Rect& damage) override;
++  std::unique_ptr<gfx::VSyncProvider> CreateVSyncProvider() override;
++  bool SupportsAsyncBufferSwap() const override;
++  void OnSwapBuffers(SwapBuffersCallback swap_ack_callback,
++                     gfx::FrameData data) override;
++  int MaxFramesPending() const override;
++
++ private:
++  struct Buffer;
++  struct Frame;
++
++  void EnsureCompositorRunner();
++  Buffer* CreateBuffer(const gfx::Size& size);
++  void OnPresented(uint32_t frame_id);
++  void DestroyBuffer(Buffer* buffer);
++  void FireFrame(Frame* frame);
++  void DropFinishedFrames();
++
++  raw_ptr<HaikuFrameGpu> frame_gpu_;
++  gfx::AcceleratedWidget widget_;
++  gfx::Size size_;
++  bool full_damage_ = true;
++  // True while |size_| was empty and GetCanvas handed out a 1x1 stand-in.
++  // That frame is not presented: viz still needs a canvas, the window does not
++  // need a 1x1 blit.
++  bool placeholder_ = false;
++  raw_ptr<Buffer> current_ = nullptr;
++  uint32_t next_frame_id_ = 0;
++  std::vector<std::unique_ptr<Buffer>> buffers_;
++  std::vector<std::unique_ptr<Frame>> frames_;
++  scoped_refptr<base::SingleThreadTaskRunner> compositor_runner_;
++  base::WeakPtrFactory<HaikuCanvasSurface> weak_factory_{this};
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_CANVAS_SURFACE_H_
+diff --git a/ui/ozone/platform/haiku/haiku_frame_gpu.cc b/ui/ozone/platform/haiku/haiku_frame_gpu.cc
+new file mode 100644
+index 00000000000..22637a4991a
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_frame_gpu.cc
+@@ -0,0 +1,191 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++
++namespace ui {
++
++HaikuFrameGpu::HaikuFrameGpu()
++    : gpu_runner_(base::SingleThreadTaskRunner::GetCurrentDefault()) {}
++
++HaikuFrameGpu::~HaikuFrameGpu() {
++  host_.reset();
++  queued_.clear();
++}
++
++void HaikuFrameGpu::BindReceiver(
++    mojo::PendingReceiver<ozone::mojom::HaikuFrameGpu> receiver) {
++  if (!gpu_runner_->BelongsToCurrentThread()) {
++    gpu_runner_->PostTask(
++        FROM_HERE, base::BindOnce(&HaikuFrameGpu::BindReceiver,
++                                  base::Unretained(this), std::move(receiver)));
++    return;
++  }
++  receiver_.reset();
++  receiver_.Bind(std::move(receiver));
++}
++
++uint32_t HaikuFrameGpu::AllocateBufferId() {
++  uint32_t id = next_buffer_id_.fetch_add(1, std::memory_order_relaxed);
++  if (id == 0)
++    id = next_buffer_id_.fetch_add(1, std::memory_order_relaxed);
++  return id;
++}
++
++void HaikuFrameGpu::CreateSoftwareBuffer(uint32_t buffer_id,
++                                         base::UnsafeSharedMemoryRegion region,
++                                         int32_t width,
++                                         int32_t height,
++                                         int32_t stride_bytes) {
++  if (!gpu_runner_->BelongsToCurrentThread()) {
++    gpu_runner_->PostTask(
++        FROM_HERE, base::BindOnce(&HaikuFrameGpu::CreateSoftwareBuffer,
++                                  base::Unretained(this), buffer_id,
++                                  std::move(region), width, height, stride_bytes));
++    return;
++  }
++  CreateSoftwareBufferOnGpuThread(buffer_id, std::move(region), width, height,
++                                  stride_bytes);
++}
++
++void HaikuFrameGpu::DestroySoftwareBuffer(uint32_t buffer_id) {
++  if (!gpu_runner_->BelongsToCurrentThread()) {
++    gpu_runner_->PostTask(
++        FROM_HERE, base::BindOnce(&HaikuFrameGpu::DestroySoftwareBuffer,
++                                  base::Unretained(this), buffer_id));
++    return;
++  }
++  DestroySoftwareBufferOnGpuThread(buffer_id);
++}
++
++void HaikuFrameGpu::PresentSoftwareFrame(
++    gfx::AcceleratedWidget widget,
++    uint32_t buffer_id,
++    const gfx::Rect& damage,
++    uint32_t frame_id,
++    scoped_refptr<base::SingleThreadTaskRunner> reply_runner,
++    base::OnceClosure done) {
++  auto ack = std::make_shared<SwapAck>();
++  ack->runner = std::move(reply_runner);
++  ack->callback = std::move(done);
++  if (!gpu_runner_->BelongsToCurrentThread()) {
++    gpu_runner_->PostTask(
++        FROM_HERE,
++        base::BindOnce(&HaikuFrameGpu::PresentOnGpuThread, base::Unretained(this),
++                       widget, buffer_id, damage, frame_id, std::move(ack)));
++    return;
++  }
++  PresentOnGpuThread(widget, buffer_id, damage, frame_id, std::move(ack));
++}
++
++void HaikuFrameGpu::Initialize(
++    mojo::PendingRemote<ozone::mojom::HaikuFrameHost> host,
++    int64_t refresh_interval_us) {
++  DCHECK(gpu_runner_->BelongsToCurrentThread());
++  host_.reset();
++  refresh_interval_us_.store(refresh_interval_us, std::memory_order_relaxed);
++  host_.Bind(std::move(host));
++  host_.set_disconnect_handler(base::BindOnce(
++      &HaikuFrameGpu::OnHostDisconnected, weak_factory_.GetWeakPtr()));
++  FlushQueued();
++}
++
++void HaikuFrameGpu::CreateSoftwareBufferOnGpuThread(
++    uint32_t buffer_id,
++    base::UnsafeSharedMemoryRegion region,
++    int32_t width,
++    int32_t height,
++    int32_t stride_bytes) {
++  DCHECK(gpu_runner_->BelongsToCurrentThread());
++  if (!host_.is_bound()) {
++    Op op;
++    op.type = Op::Type::kCreate;
++    op.buffer_id = buffer_id;
++    op.region = std::move(region);
++    op.width = width;
++    op.height = height;
++    op.stride_bytes = stride_bytes;
++    queued_.push_back(std::move(op));
++    return;
++  }
++  host_->CreateSoftwareBuffer(buffer_id, std::move(region), width, height,
++                              stride_bytes);
++}
++
++void HaikuFrameGpu::DestroySoftwareBufferOnGpuThread(uint32_t buffer_id) {
++  DCHECK(gpu_runner_->BelongsToCurrentThread());
++  if (!host_.is_bound()) {
++    Op op;
++    op.type = Op::Type::kDestroy;
++    op.buffer_id = buffer_id;
++    queued_.push_back(std::move(op));
++    return;
++  }
++  host_->DestroySoftwareBuffer(buffer_id);
++}
++
++void HaikuFrameGpu::PresentOnGpuThread(gfx::AcceleratedWidget widget,
++                                       uint32_t buffer_id,
++                                       const gfx::Rect& damage,
++                                       uint32_t frame_id,
++                                       std::shared_ptr<SwapAck> ack) {
++  DCHECK(gpu_runner_->BelongsToCurrentThread());
++  if (!host_.is_bound()) {
++    Op op;
++    op.type = Op::Type::kPresent;
++    op.buffer_id = buffer_id;
++    op.widget = widget;
++    op.damage = damage;
++    op.frame_id = frame_id;
++    op.ack = std::move(ack);
++    queued_.push_back(std::move(op));
++    return;
++  }
++  host_->PresentSoftwareFrame(
++      widget, buffer_id, damage, frame_id,
++      base::BindOnce([](std::shared_ptr<SwapAck> ack) { ack->Fire(); },
++                     std::move(ack)));
++}
++
++void HaikuFrameGpu::Dispatch(Op op) {
++  if (!host_.is_bound()) {
++    // Dropping |op| destroys a queued ack, which posts the swap callback.
++    return;
++  }
++  switch (op.type) {
++    case Op::Type::kCreate:
++      host_->CreateSoftwareBuffer(op.buffer_id, std::move(op.region), op.width,
++                                  op.height, op.stride_bytes);
++      break;
++    case Op::Type::kDestroy:
++      host_->DestroySoftwareBuffer(op.buffer_id);
++      break;
++    case Op::Type::kPresent:
++      host_->PresentSoftwareFrame(
++          op.widget, op.buffer_id, op.damage, op.frame_id,
++          base::BindOnce([](std::shared_ptr<SwapAck> ack) { ack->Fire(); },
++                         std::move(op.ack)));
++      break;
++  }
++}
++
++void HaikuFrameGpu::FlushQueued() {
++  std::vector<Op> queued;
++  queued.swap(queued_);
++  for (auto& op : queued)
++    Dispatch(std::move(op));
++}
++
++void HaikuFrameGpu::OnHostDisconnected() {
++  LOG(ERROR) << "Haiku frame host disconnected; acknowledging queued frames";
++  queued_.clear();
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_frame_gpu.h b/ui/ozone/platform/haiku/haiku_frame_gpu.h
+new file mode 100644
+index 00000000000..df321cf94ab
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_frame_gpu.h
+@@ -0,0 +1,126 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_FRAME_GPU_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_FRAME_GPU_H_
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/unsafe_shared_memory_region.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/single_thread_task_runner.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/ozone/platform/haiku/mojom/haiku_frame.mojom.h"
++
++namespace ui {
++
++// GPU process side of the software frame. No libbe and no haiku_native::GetApi:
++// the shared memory is handed to the browser, which owns the BWindow.
++// Canvas calls arrive on the viz compositor thread and are posted to the GPU
++// task runner captured when this object is constructed (InitializeGPU).
++class HaikuFrameGpu : public ozone::mojom::HaikuFrameGpu {
++ public:
++  // Fires |callback| on |runner| exactly once. The destructor fires it if the
++  // mojo reply was dropped, so viz cannot stall on a dead pipe.
++  struct SwapAck {
++    scoped_refptr<base::SingleThreadTaskRunner> runner;
++    base::OnceClosure callback;
++    bool fired = false;
++
++    void Fire() {
++      if (fired)
++        return;
++      fired = true;
++      if (callback && runner)
++        runner->PostTask(FROM_HERE, std::move(callback));
++    }
++    ~SwapAck() { Fire(); }
++  };
++
++  HaikuFrameGpu();
++  HaikuFrameGpu(const HaikuFrameGpu&) = delete;
++  HaikuFrameGpu& operator=(const HaikuFrameGpu&) = delete;
++  ~HaikuFrameGpu() override;
++
++  void BindReceiver(
++      mojo::PendingReceiver<ozone::mojom::HaikuFrameGpu> receiver);
++
++  // 0 means the mode was unknown; the canvas treats that as 60 Hz.
++  int64_t refresh_interval_us() const {
++    return refresh_interval_us_.load(std::memory_order_relaxed);
++  }
++
++  uint32_t AllocateBufferId();
++
++  void CreateSoftwareBuffer(uint32_t buffer_id,
++                            base::UnsafeSharedMemoryRegion region,
++                            int32_t width,
++                            int32_t height,
++                            int32_t stride_bytes);
++  void DestroySoftwareBuffer(uint32_t buffer_id);
++
++  // |done| runs on |reply_runner| after the browser has copied the frame,
++  // or when the pipe dies.
++  void PresentSoftwareFrame(
++      gfx::AcceleratedWidget widget,
++      uint32_t buffer_id,
++      const gfx::Rect& damage,
++      uint32_t frame_id,
++      scoped_refptr<base::SingleThreadTaskRunner> reply_runner,
++      base::OnceClosure done);
++
++  // ozone::mojom::HaikuFrameGpu:
++  void Initialize(mojo::PendingRemote<ozone::mojom::HaikuFrameHost> host,
++                  int64_t refresh_interval_us) override;
++
++ private:
++  struct Op {
++    enum class Type { kCreate, kDestroy, kPresent };
++    Type type = Type::kCreate;
++    uint32_t buffer_id = 0;
++    base::UnsafeSharedMemoryRegion region;
++    int32_t width = 0;
++    int32_t height = 0;
++    int32_t stride_bytes = 0;
++    gfx::AcceleratedWidget widget = gfx::kNullAcceleratedWidget;
++    gfx::Rect damage;
++    uint32_t frame_id = 0;
++    std::shared_ptr<SwapAck> ack;
++  };
++
++  void CreateSoftwareBufferOnGpuThread(uint32_t buffer_id,
++                                       base::UnsafeSharedMemoryRegion region,
++                                       int32_t width,
++                                       int32_t height,
++                                       int32_t stride_bytes);
++  void DestroySoftwareBufferOnGpuThread(uint32_t buffer_id);
++  void PresentOnGpuThread(gfx::AcceleratedWidget widget,
++                          uint32_t buffer_id,
++                          const gfx::Rect& damage,
++                          uint32_t frame_id,
++                          std::shared_ptr<SwapAck> ack);
++  void Dispatch(Op op);
++  void FlushQueued();
++  void OnHostDisconnected();
++
++  scoped_refptr<base::SingleThreadTaskRunner> gpu_runner_;
++  std::atomic<int64_t> refresh_interval_us_{0};
++  std::atomic<uint32_t> next_buffer_id_{1};
++  mojo::Receiver<ozone::mojom::HaikuFrameGpu> receiver_{this};
++  mojo::Remote<ozone::mojom::HaikuFrameHost> host_;
++  std::vector<Op> queued_;
++  base::WeakPtrFactory<HaikuFrameGpu> weak_factory_{this};
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_FRAME_GPU_H_
+diff --git a/ui/ozone/platform/haiku/haiku_frame_host.cc b/ui/ozone/platform/haiku/haiku_frame_host.cc
+new file mode 100644
+index 00000000000..c4f6a46dbc1
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_frame_host.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_frame_host.h"
++
++#include "base/logging.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
++
++namespace ui {
++
++HaikuFrameHost::HaikuFrameHost(HaikuWindowManager* windows) : windows_(windows) {}
++
++HaikuFrameHost::~HaikuFrameHost() = default;
++
++mojo::PendingRemote<ozone::mojom::HaikuFrameHost> HaikuFrameHost::Bind() {
++  Reset();
++  return receiver_.BindNewPipeAndPassRemote();
++}
++
++void HaikuFrameHost::Reset() {
++  receiver_.reset();
++  buffers_.clear();
++}
++
++void HaikuFrameHost::CreateSoftwareBuffer(
++    uint32_t buffer_id,
++    base::UnsafeSharedMemoryRegion pixels,
++    int32_t width,
++    int32_t height,
++    int32_t stride_bytes) {
++  SoftwareBuffer buffer;
++  buffer.width = width;
++  buffer.height = height;
++  buffer.stride_bytes = stride_bytes;
++  if (pixels.IsValid())
++    buffer.mapping = pixels.Map();
++  if (!buffer.mapping.IsValid()) {
++    LOG(ERROR) << "Haiku software buffer " << buffer_id << " failed to map";
++  }
++  buffers_[buffer_id] = std::move(buffer);
++}
++
++void HaikuFrameHost::DestroySoftwareBuffer(uint32_t buffer_id) {
++  buffers_.erase(buffer_id);
++}
++
++void HaikuFrameHost::PresentSoftwareFrame(
++    uint32_t widget,
++    uint32_t buffer_id,
++    const gfx::Rect& damage,
++    uint32_t frame_id,
++    PresentSoftwareFrameCallback callback) {
++  // Always reply. A dropped frame must not stall the GPU.
++  (void)frame_id;
++  auto it = buffers_.find(buffer_id);
++  HaikuWindow* window = windows_ ? windows_->Find(widget) : nullptr;
++  int dropped = 1;
++  if (it != buffers_.end() && window && it->second.mapping.IsValid() &&
++      it->second.width > 0 && it->second.height > 0 &&
++      static_cast<int64_t>(it->second.stride_bytes) >=
++          static_cast<int64_t>(it->second.width) * 4) {
++    const SoftwareBuffer& buffer = it->second;
++    size_t need = static_cast<size_t>(buffer.stride_bytes) *
++                  static_cast<size_t>(buffer.height);
++    if (buffer.mapping.size() >= need) {
++      dropped = window->PresentPixels(buffer.mapping.data(), buffer.width,
++                                      buffer.height, buffer.stride_bytes,
++                                      damage);
++    }
++  }
++  if (dropped)
++    VLOG(1) << "Haiku frame dropped, widget " << widget << " buffer "
++            << buffer_id;
++  std::move(callback).Run();
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_frame_host.h b/ui/ozone/platform/haiku/haiku_frame_host.h
+new file mode 100644
+index 00000000000..091f723d8ac
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_frame_host.h
+@@ -0,0 +1,62 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_FRAME_HOST_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_FRAME_HOST_H_
++
++#include <map>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/shared_memory_mapping.h"
++#include "base/memory/unsafe_shared_memory_region.h"
++#include "mojo/public/cpp/bindings/receiver.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/ozone/platform/haiku/mojom/haiku_frame.mojom.h"
++
++namespace ui {
++
++class HaikuWindowManager;
++
++// Browser side. Maps the GPU's shared memory and asks the shim to copy the
++// damaged rectangle into the window's BBitmap. Runs on the UI thread.
++// Never used from the GPU process.
++class HaikuFrameHost : public ozone::mojom::HaikuFrameHost {
++ public:
++  explicit HaikuFrameHost(HaikuWindowManager* windows);
++  HaikuFrameHost(const HaikuFrameHost&) = delete;
++  HaikuFrameHost& operator=(const HaikuFrameHost&) = delete;
++  ~HaikuFrameHost() override;
++
++  mojo::PendingRemote<ozone::mojom::HaikuFrameHost> Bind();
++  void Reset();
++
++  // ozone::mojom::HaikuFrameHost:
++  void CreateSoftwareBuffer(uint32_t buffer_id,
++                            base::UnsafeSharedMemoryRegion pixels,
++                            int32_t width,
++                            int32_t height,
++                            int32_t stride_bytes) override;
++  void DestroySoftwareBuffer(uint32_t buffer_id) override;
++  void PresentSoftwareFrame(uint32_t widget,
++                            uint32_t buffer_id,
++                            const gfx::Rect& damage,
++                            uint32_t frame_id,
++                            PresentSoftwareFrameCallback callback) override;
++
++ private:
++  struct SoftwareBuffer {
++    base::WritableSharedMemoryMapping mapping;
++    int32_t width = 0;
++    int32_t height = 0;
++    int32_t stride_bytes = 0;
++  };
++
++  raw_ptr<HaikuWindowManager> windows_;
++  mojo::Receiver<ozone::mojom::HaikuFrameHost> receiver_{this};
++  std::map<uint32_t, SoftwareBuffer> buffers_;
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_FRAME_HOST_H_
+diff --git a/ui/ozone/platform/haiku/haiku_screen.cc b/ui/ozone/platform/haiku/haiku_screen.cc
+new file mode 100644
+index 00000000000..4b3f86f5027
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_screen.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_screen.h"
++
++#include "ui/display/display_observer.h"
++#include "ui/gfx/display_color_spaces.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace ui {
++
++namespace {
++
++// Not display::kDefaultDisplayId (-2, "no display").
++constexpr int64_t kHaikuDisplayId = 1;
++
++float RefreshHz(int64_t interval_us) {
++  if (interval_us <= 0)
++    return 60.0f;
++  return 1000000.0f / static_cast<float>(interval_us);
++}
++
++}  // namespace
++
++HaikuScreen::HaikuScreen(const gfx::Rect& bounds_px,
++                         int64_t refresh_interval_us) {
++  display_ = display::Display(kHaikuDisplayId);
++  display_.set_bounds(bounds_px);
++  // The Deskbar inset is phase 11.6. Until then a maximized window can cover
++  // it; 11.1 does not implement maximize itself.
++  display_.set_work_area(bounds_px);
++  display_.set_device_scale_factor(1.0f);
++  display_.set_display_frequency(RefreshHz(refresh_interval_us));
++  displays_.push_back(display_);
++}
++
++HaikuScreen::~HaikuScreen() = default;
++
++const std::vector<display::Display>& HaikuScreen::GetAllDisplays() const {
++  return displays_;
++}
++
++display::Display HaikuScreen::GetPrimaryDisplay() const {
++  return display_;
++}
++
++display::Display HaikuScreen::GetDisplayForAcceleratedWidget(
++    gfx::AcceleratedWidget) const {
++  return display_;
++}
++
++gfx::Point HaikuScreen::GetCursorScreenPoint() const {
++  // No mouse in 11.1. A real cursor position would hide that.
++  return gfx::Point();
++}
++
++gfx::AcceleratedWidget HaikuScreen::GetAcceleratedWidgetAtScreenPoint(
++    const gfx::Point&) const {
++  return gfx::kNullAcceleratedWidget;
++}
++
++display::Display HaikuScreen::GetDisplayNearestPoint(const gfx::Point&) const {
++  return display_;
++}
++
++display::Display HaikuScreen::GetDisplayMatching(const gfx::Rect&) const {
++  return display_;
++}
++
++void HaikuScreen::AddObserver(display::DisplayObserver* observer) {
++  observers_.AddObserver(observer);
++}
++
++void HaikuScreen::RemoveObserver(display::DisplayObserver* observer) {
++  observers_.RemoveObserver(observer);
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_screen.h b/ui/ozone/platform/haiku/haiku_screen.h
+new file mode 100644
+index 00000000000..cc95cdcd082
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_screen.h
+@@ -0,0 +1,51 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_SCREEN_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_SCREEN_H_
++
++#include <vector>
++
++#include "base/observer_list.h"
++#include "ui/display/display.h"
++#include "ui/ozone/public/platform_screen.h"
++
++namespace ui {
++
++// One display, scale 1. Bounds are in Chrome screen space: the origin is
++// (0, 0), not BScreen::Frame's origin. The window manager adds that origin
++// back when it talks to the shim. Work area is the full frame; the Deskbar
++// is not subtracted (phase 11.6).
++class HaikuScreen : public PlatformScreen {
++ public:
++  HaikuScreen(const gfx::Rect& bounds_px, int64_t refresh_interval_us);
++
++  HaikuScreen(const HaikuScreen&) = delete;
++  HaikuScreen& operator=(const HaikuScreen&) = delete;
++
++  ~HaikuScreen() override;
++
++  const std::vector<display::Display>& GetAllDisplays() const override;
++  display::Display GetPrimaryDisplay() const override;
++  display::Display GetDisplayForAcceleratedWidget(
++      gfx::AcceleratedWidget widget) const override;
++  gfx::Point GetCursorScreenPoint() const override;
++  gfx::AcceleratedWidget GetAcceleratedWidgetAtScreenPoint(
++      const gfx::Point& point) const override;
++  display::Display GetDisplayNearestPoint(
++      const gfx::Point& point) const override;
++  display::Display GetDisplayMatching(const gfx::Rect& match_rect) const override;
++  void AddObserver(display::DisplayObserver* observer) override;
++  void RemoveObserver(display::DisplayObserver* observer) override;
++
++ private:
++  display::Display display_;
++  std::vector<display::Display> displays_;
++  base::ObserverList<display::DisplayObserver, /*check_empty=*/false>
++      observers_;
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_SCREEN_H_
+diff --git a/ui/ozone/platform/haiku/haiku_surface_factory.cc b/ui/ozone/platform/haiku/haiku_surface_factory.cc
+new file mode 100644
+index 00000000000..24191de4766
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_surface_factory.cc
+@@ -0,0 +1,52 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_surface_factory.h"
++
++#include "base/check.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/ozone/platform/haiku/haiku_canvas_surface.h"
++#include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
++#include "ui/ozone/public/platform_window_surface.h"
++#include "ui/ozone/public/surface_ozone_canvas.h"
++
++namespace ui {
++
++namespace {
++
++class HaikuPlatformWindowSurface : public PlatformWindowSurface {
++ public:
++  explicit HaikuPlatformWindowSurface(gfx::AcceleratedWidget widget) {
++    CHECK_NE(widget, gfx::kNullAcceleratedWidget);
++  }
++  ~HaikuPlatformWindowSurface() override = default;
++};
++
++}  // namespace
++
++HaikuSurfaceFactory::HaikuSurfaceFactory() = default;
++HaikuSurfaceFactory::~HaikuSurfaceFactory() = default;
++
++std::vector<gl::GLImplementationParts>
++HaikuSurfaceFactory::GetAllowedGLImplementations() {
++  // Stage 8 owns EGL and SwiftShader. An empty list keeps the software canvas.
++  return {};
++}
++
++GLOzone* HaikuSurfaceFactory::GetGLOzone(const gl::GLImplementationParts&) {
++  return nullptr;
++}
++
++std::unique_ptr<PlatformWindowSurface>
++HaikuSurfaceFactory::CreatePlatformWindowSurface(gfx::AcceleratedWidget window) {
++  return std::make_unique<HaikuPlatformWindowSurface>(window);
++}
++
++std::unique_ptr<SurfaceOzoneCanvas> HaikuSurfaceFactory::CreateCanvasForWidget(
++    gfx::AcceleratedWidget widget) {
++  CHECK(frame_gpu_) << "Haiku software canvas is created in the GPU process";
++  return std::make_unique<HaikuCanvasSurface>(frame_gpu_, widget);
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_surface_factory.h b/ui/ozone/platform/haiku/haiku_surface_factory.h
+new file mode 100644
+index 00000000000..73ef6c55f3b
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_surface_factory.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_SURFACE_FACTORY_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_SURFACE_FACTORY_H_
++
++#include "base/memory/raw_ptr.h"
++#include "ui/ozone/public/surface_factory_ozone.h"
++
++namespace ui {
++
++class HaikuFrameGpu;
++
++// Empty GL list on purpose: stage 8 fills it. With no GL implementation Ozone
++// stays on the software canvas (design section 14).
++class HaikuSurfaceFactory : public SurfaceFactoryOzone {
++ public:
++  HaikuSurfaceFactory();
++  HaikuSurfaceFactory(const HaikuSurfaceFactory&) = delete;
++  HaikuSurfaceFactory& operator=(const HaikuSurfaceFactory&) = delete;
++  ~HaikuSurfaceFactory() override;
++
++  void set_frame_gpu(HaikuFrameGpu* frame_gpu) { frame_gpu_ = frame_gpu; }
++
++  std::vector<gl::GLImplementationParts> GetAllowedGLImplementations() override;
++  GLOzone* GetGLOzone(const gl::GLImplementationParts& implementation) override;
++  std::unique_ptr<PlatformWindowSurface> CreatePlatformWindowSurface(
++      gfx::AcceleratedWidget window) override;
++  std::unique_ptr<SurfaceOzoneCanvas> CreateCanvasForWidget(
++      gfx::AcceleratedWidget widget) override;
++
++ private:
++  raw_ptr<HaikuFrameGpu> frame_gpu_ = nullptr;
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_SURFACE_FACTORY_H_
+diff --git a/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+new file mode 100644
+index 00000000000..1f34613705c
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+@@ -0,0 +1,17 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/notreached.h"
++
++namespace ui {
++
++class OzoneUIControlsTestHelper;
++
++// The generated test constructor list takes the address of this function.
++// Phase 11.1 has no input injection; tests that need it are not part of 11.1.
++OzoneUIControlsTestHelper* CreateOzoneUIControlsTestHelperHaiku() {
++  NOTREACHED();
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+new file mode 100644
+index 00000000000..3de0a6dd2a2
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -0,0 +1,324 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_window.h"
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/strings/utf_string_conversions.h"
++#include "ui/base/cursor/platform_cursor.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/haiku_native/haiku_native.h"
++
++namespace ui {
++
++namespace {
++
++constexpr int kDefaultWidth = 1024;
++constexpr int kDefaultHeight = 768;
++
++gfx::Rect DefaultBounds(const gfx::Size& screen) {
++  int w = kDefaultWidth;
++  int h = kDefaultHeight;
++  if (screen.width() > 0 && screen.width() < w)
++    w = screen.width();
++  if (screen.height() > 0 && screen.height() < h)
++    h = screen.height();
++  if (w < 1)
++    w = 1;
++  if (h < 1)
++    h = 1;
++  int x = 80;
++  int y = 80;
++  if (screen.width() > 0 && x >= screen.width())
++    x = 0;
++  if (screen.height() > 0 && y >= screen.height())
++    y = 0;
++  return gfx::Rect(x, y, w, h);
++}
++
++}  // namespace
++
++HaikuWindowManager::HaikuWindowManager(gfx::Point screen_origin,
++                                       gfx::Size screen_size)
++    : screen_origin_(screen_origin), screen_size_(screen_size) {
++  event_target_.runner = base::SingleThreadTaskRunner::GetCurrentDefault();
++  event_target_.weak = weak_factory_.GetWeakPtr();
++}
++
++HaikuWindowManager::~HaikuWindowManager() = default;
++
++gfx::AcceleratedWidget HaikuWindowManager::AllocateWidget() {
++  uint32_t id = next_widget_++;
++  if (id == 0)
++    id = next_widget_++;
++  return id;
++}
++
++void HaikuWindowManager::Register(gfx::AcceleratedWidget id,
++                                  HaikuWindow* window) {
++  windows_[id] = window;
++}
++
++void HaikuWindowManager::Unregister(gfx::AcceleratedWidget id) {
++  auto it = windows_.find(id);
++  if (it != windows_.end())
++    windows_.erase(it);
++}
++
++HaikuWindow* HaikuWindowManager::Find(gfx::AcceleratedWidget id) const {
++  auto it = windows_.find(id);
++  return it == windows_.end() ? nullptr : it->second.get();
++}
++
++void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
++  // Window thread, BWindow lock held. Copy and post; do not call the shim.
++  if (!ctx || !event || event->struct_size < sizeof(hn_window_event))
++    return;
++  auto* target = static_cast<EventTarget*>(ctx);
++  if (!target->runner)
++    return;
++  hn_window_event copy = *event;
++  target->runner->PostTask(
++      FROM_HERE,
++      base::BindOnce(&HaikuWindowManager::Dispatch, target->weak, copy));
++}
++
++void HaikuWindowManager::Dispatch(hn_window_event event) {
++  DCHECK(event_target_.runner->BelongsToCurrentThread());
++  HaikuWindow* window = Find(event.window_id);
++  if (!window)
++    return;
++  window->OnShimEvent(event);
++}
++
++HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
++                         PlatformWindowInitProperties properties,
++                         HaikuWindowManager* manager)
++    : delegate_(delegate),
++      manager_(manager->GetWeakPtr()),
++      screen_origin_(manager->screen_origin()),
++      widget_(manager->AllocateWidget()) {
++  // 11.1: every PlatformWindow is a titled top-level BWindow, including what
++  // Chrome asked for as a popup. Child windows and transient parents are 11.3.
++  // remove_standard_frame still selects a borderless look so a custom frame
++  // is not stacked under a second title bar.
++  use_native_frame_ = !properties.remove_standard_frame;
++  title_ = std::u16string(u"Chromium");
++
++  bool picked_default = false;
++  bounds_px_ = delegate_->ConvertRectToPixels(properties.bounds);
++  if (bounds_px_.IsEmpty()) {
++    bounds_px_ = DefaultBounds(manager->screen_size());
++    picked_default = true;
++  }
++
++  manager->Register(widget_, this);
++  const hn_window_api* api = WindowApi();
++  if (!api) {
++    LOG(ERROR) << "Haiku window API missing while creating a window";
++  } else {
++    gfx::Rect screen = bounds_px_;
++    screen.Offset(screen_origin_.x(), screen_origin_.y());
++    std::string title = base::UTF16ToUTF8(title_);
++    int rc = api->window_create(
++        widget_, screen.x(), screen.y(), screen.width(), screen.height(),
++        title.c_str(), use_native_frame_ ? 1 : 0,
++        &HaikuWindowManager::OnShimEvent, manager->event_context());
++    shim_created_ = (rc == 0);
++    if (!shim_created_)
++      LOG(ERROR) << "haiku window_create failed for widget " << widget_;
++  }
++
++  // The delegate may re-enter the window from this call. Registration and the
++  // BWindow already exist.
++  delegate_->OnAcceleratedWidgetAvailable(widget_);
++  if (picked_default)
++    delegate_->OnBoundsChanged({false});
++}
++
++HaikuWindow::~HaikuWindow() {
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->Unregister(widget_);
++  // OnAcceleratedWidgetDestroyed must not run while the window is going away.
++  delegate_->OnWillDestroyAcceleratedWidget();
++  if (shim_created_) {
++    if (const hn_window_api* api = WindowApi())
++      api->window_destroy(widget_);
++  }
++}
++
++const hn_window_api* HaikuWindow::WindowApi() const {
++  return hn_window_api_get(haiku_native::GetApi());
++}
++
++int HaikuWindow::PresentPixels(const uint8_t* pixels,
++                               int32_t width,
++                               int32_t height,
++                               int32_t stride_bytes,
++                               const gfx::Rect& damage) {
++  const hn_window_api* api = WindowApi();
++  if (!api || !shim_created_ || !pixels)
++    return 1;
++  if (gfx::Size(width, height) != bounds_px_.size())
++    return 1;
++  return api->window_present(widget_, pixels, width, height, stride_bytes,
++                             damage.x(), damage.y(), damage.width(),
++                             damage.height());
++}
++
++void HaikuWindow::OnShimEvent(const hn_window_event& event) {
++  if (event.kind == HN_WINDOW_EVENT_CLOSE_REQUEST) {
++    // Chrome closes the window; the destructor calls window_destroy.
++    // OnCloseRequest may delete |this|.
++    delegate_->OnCloseRequest();
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_ACTIVATION) {
++    delegate_->OnActivationChanged(event.active != 0);
++    return;
++  }
++  if (event.kind != HN_WINDOW_EVENT_BOUNDS)
++    return;
++  gfx::Rect reported(event.x - screen_origin_.x(),
++                     event.y - screen_origin_.y(), event.width, event.height);
++  if (reported == bounds_px_)
++    return;
++  bool origin_changed = reported.origin() != bounds_px_.origin();
++  bounds_px_ = reported;
++  delegate_->OnBoundsChanged({origin_changed});
++}
++
++void HaikuWindow::Show(bool inactive) {
++  // supports_inactive_window_show is false. BWindow::Show has no inactive
++  // argument, and B_AVOID_FOCUS would be permanent, so |inactive| is ignored.
++  (void)inactive;
++  visible_ = true;
++  if (const hn_window_api* api = WindowApi())
++    api->window_show(widget_);
++}
++
++void HaikuWindow::Hide() {
++  visible_ = false;
++  if (const hn_window_api* api = WindowApi())
++    api->window_hide(widget_);
++}
++
++void HaikuWindow::Close() {
++  delegate_->OnClosed();
++}
++
++bool HaikuWindow::IsVisible() const {
++  return visible_;
++}
++
++void HaikuWindow::PrepareForShutdown() {}
++
++void HaikuWindow::SetBoundsInPixels(const gfx::Rect& bounds) {
++  if (bounds.IsEmpty() || bounds == bounds_px_)
++    return;
++  // Leave bounds_px_ unchanged until the shim reports the size Haiku applied.
++  // WindowTreeHostPlatform updates its compositor size only from
++  // OnBoundsChanged, and that reads GetBoundsInPixels(). Writing the request
++  // into bounds_px_ first would make the echo look like a no-op.
++  const hn_window_api* api = WindowApi();
++  if (!api || !shim_created_)
++    return;
++  gfx::Rect screen = bounds;
++  screen.Offset(screen_origin_.x(), screen_origin_.y());
++  api->window_set_bounds(widget_, screen.x(), screen.y(), screen.width(),
++                         screen.height());
++}
++
++gfx::Rect HaikuWindow::GetBoundsInPixels() const {
++  return bounds_px_;
++}
++
++void HaikuWindow::SetBoundsInDIP(const gfx::Rect& bounds) {
++  SetBoundsInPixels(delegate_->ConvertRectToPixels(bounds));
++}
++
++gfx::Rect HaikuWindow::GetBoundsInDIP() const {
++  return delegate_->ConvertRectToDIP(bounds_px_);
++}
++
++void HaikuWindow::SetTitle(const std::u16string& title) {
++  title_ = title;
++  PushTitleToShim();
++}
++
++void HaikuWindow::SetCapture() {}
++
++void HaikuWindow::ReleaseCapture() {}
++
++bool HaikuWindow::HasCapture() const {
++  return false;
++}
++
++void HaikuWindow::SetFullscreen(bool, int64_t) {}
++
++void HaikuWindow::Maximize() {}
++
++void HaikuWindow::Minimize() {}
++
++void HaikuWindow::Restore() {}
++
++PlatformWindowState HaikuWindow::GetPlatformWindowState() const {
++  // The yellow and green title-bar buttons still change the BWindow. 11.1
++  // does not report minimized or maximized; FrameResized reports the pixels.
++  return PlatformWindowState::kNormal;
++}
++
++void HaikuWindow::Activate() {
++  if (const hn_window_api* api = WindowApi())
++    api->window_activate(widget_, 1);
++}
++
++void HaikuWindow::Deactivate() {
++  if (const hn_window_api* api = WindowApi())
++    api->window_activate(widget_, 0);
++}
++
++void HaikuWindow::SetUseNativeFrame(bool use_native_frame) {
++  if (use_native_frame_ == use_native_frame)
++    return;
++  use_native_frame_ = use_native_frame;
++  if (const hn_window_api* api = WindowApi())
++    api->window_set_native_frame(widget_, use_native_frame_ ? 1 : 0);
++}
++
++bool HaikuWindow::ShouldUseNativeFrame() const {
++  return use_native_frame_;
++}
++
++void HaikuWindow::SetCursor(scoped_refptr<PlatformCursor>) {
++  // Cursors are phase 11.2. The Haiku arrow stays; pretending otherwise would
++  // hide the missing behaviour.
++}
++
++void HaikuWindow::MoveCursorTo(const gfx::Point&) {}
++
++void HaikuWindow::ConfineCursorToBounds(const gfx::Rect&) {}
++
++void HaikuWindow::SetRestoredBoundsInDIP(const gfx::Rect& bounds) {
++  restored_bounds_dip_ = bounds;
++}
++
++gfx::Rect HaikuWindow::GetRestoredBoundsInDIP() const {
++  return restored_bounds_dip_;
++}
++
++void HaikuWindow::SetWindowIcons(const gfx::ImageSkia&, const gfx::ImageSkia&) {}
++
++void HaikuWindow::SizeConstraintsChanged() {}
++
++void HaikuWindow::PushTitleToShim() {
++  const hn_window_api* api = WindowApi();
++  if (!api)
++    return;
++  std::string title = base::UTF16ToUTF8(title_);
++  api->window_set_title(widget_, title.c_str());
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+new file mode 100644
+index 00000000000..fac0105c77c
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -0,0 +1,146 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
++
++#include <map>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/single_thread_task_runner.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/platform_window/platform_window.h"
++#include "ui/platform_window/platform_window_delegate.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++
++class HaikuWindow;
++
++// Browser UI thread only. The shim callback (window thread) posts here.
++// |screen_origin| is BScreen::Frame's top-left; Chrome's coordinates start
++// at (0, 0), so every call into the shim adds this and every event subtracts
++// it.
++class HaikuWindowManager {
++ public:
++  HaikuWindowManager(gfx::Point screen_origin, gfx::Size screen_size);
++  HaikuWindowManager(const HaikuWindowManager&) = delete;
++  HaikuWindowManager& operator=(const HaikuWindowManager&) = delete;
++  ~HaikuWindowManager();
++
++  const gfx::Point& screen_origin() const { return screen_origin_; }
++  const gfx::Size& screen_size() const { return screen_size_; }
++
++  gfx::AcceleratedWidget AllocateWidget();
++  void Register(gfx::AcceleratedWidget id, HaikuWindow* window);
++  void Unregister(gfx::AcceleratedWidget id);
++  HaikuWindow* Find(gfx::AcceleratedWidget id) const;
++
++  // Passed to the shim as the callback context. Stable for the manager life.
++  void* event_context() { return &event_target_; }
++  base::WeakPtr<HaikuWindowManager> GetWeakPtr() {
++    return weak_factory_.GetWeakPtr();
++  }
++  static void OnShimEvent(void* ctx, const hn_window_event* event);
++
++ private:
++  struct EventTarget {
++    base::WeakPtr<HaikuWindowManager> weak;
++    scoped_refptr<base::SingleThreadTaskRunner> runner;
++  };
++
++  void Dispatch(hn_window_event event);
++
++  gfx::Point screen_origin_;
++  gfx::Size screen_size_;
++  uint32_t next_widget_ = 1;
++  std::map<gfx::AcceleratedWidget, raw_ptr<HaikuWindow>> windows_;
++  EventTarget event_target_;
++  base::WeakPtrFactory<HaikuWindowManager> weak_factory_{this};
++};
++
++// One top-level BWindow, created through the shim. Popups are top-level too
++// in 11.1 (phase 11.3). Input methods on PlatformWindow are intentionally
++// empty: a window that ignores keyboard and mouse is the 11.1 behaviour.
++class HaikuWindow : public PlatformWindow {
++ public:
++  HaikuWindow(PlatformWindowDelegate* delegate,
++              PlatformWindowInitProperties properties,
++              HaikuWindowManager* manager);
++  HaikuWindow(const HaikuWindow&) = delete;
++  HaikuWindow& operator=(const HaikuWindow&) = delete;
++  ~HaikuWindow() override;
++
++  gfx::AcceleratedWidget widget() const { return widget_; }
++  gfx::Size pixel_size() const { return bounds_px_.size(); }
++
++  // Called on the UI thread from the frame host. Forwards to window_present.
++  // 0 copied, 1 dropped.
++  int PresentPixels(const uint8_t* pixels,
++                    int32_t width,
++                    int32_t height,
++                    int32_t stride_bytes,
++                    const gfx::Rect& damage);
++
++  void OnShimEvent(const hn_window_event& event);
++
++  // PlatformWindow:
++  void Show(bool inactive) override;
++  void Hide() override;
++  void Close() override;
++  bool IsVisible() const override;
++  void PrepareForShutdown() override;
++  void SetBoundsInPixels(const gfx::Rect& bounds) override;
++  gfx::Rect GetBoundsInPixels() const override;
++  void SetBoundsInDIP(const gfx::Rect& bounds) override;
++  gfx::Rect GetBoundsInDIP() const override;
++  void SetTitle(const std::u16string& title) override;
++  void SetCapture() override;
++  void ReleaseCapture() override;
++  bool HasCapture() const override;
++  void SetFullscreen(bool fullscreen, int64_t target_display_id) override;
++  void Maximize() override;
++  void Minimize() override;
++  void Restore() override;
++  PlatformWindowState GetPlatformWindowState() const override;
++  void Activate() override;
++  void Deactivate() override;
++  void SetUseNativeFrame(bool use_native_frame) override;
++  bool ShouldUseNativeFrame() const override;
++  void SetCursor(scoped_refptr<PlatformCursor> cursor) override;
++  void MoveCursorTo(const gfx::Point& location) override;
++  void ConfineCursorToBounds(const gfx::Rect& bounds) override;
++  void SetRestoredBoundsInDIP(const gfx::Rect& bounds) override;
++  gfx::Rect GetRestoredBoundsInDIP() const override;
++  void SetWindowIcons(const gfx::ImageSkia& window_icon,
++                      const gfx::ImageSkia& app_icon) override;
++  void SizeConstraintsChanged() override;
++
++ private:
++  const hn_window_api* WindowApi() const;
++  void PushTitleToShim();
++
++  raw_ptr<PlatformWindowDelegate> delegate_;
++  base::WeakPtr<HaikuWindowManager> manager_;
++  gfx::Point screen_origin_;
++  gfx::AcceleratedWidget widget_ = gfx::kNullAcceleratedWidget;
++  gfx::Rect bounds_px_;
++  gfx::Rect restored_bounds_dip_;
++  std::u16string title_;
++  bool visible_ = false;
++  bool use_native_frame_ = true;
++  bool shim_created_ = false;
++};
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
+diff --git a/ui/ozone/platform/haiku/mojom/BUILD.gn b/ui/ozone/platform/haiku/mojom/BUILD.gn
+new file mode 100644
+index 00000000000..ad755be2a4c
+--- /dev/null
++++ b/ui/ozone/platform/haiku/mojom/BUILD.gn
+@@ -0,0 +1,16 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//mojo/public/tools/bindings/mojom.gni")
++
++assert(is_haiku)
++
++mojom("mojom") {
++  sources = [ "haiku_frame.mojom" ]
++
++  public_deps = [
++    "//mojo/public/mojom/base",
++    "//ui/gfx/geometry/mojom",
++  ]
++}
+diff --git a/ui/ozone/platform/haiku/mojom/haiku_frame.mojom b/ui/ozone/platform/haiku/mojom/haiku_frame.mojom
+new file mode 100644
+index 00000000000..359e429cdde
+--- /dev/null
++++ b/ui/ozone/platform/haiku/mojom/haiku_frame.mojom
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++module ui.ozone.mojom;
++
++import "mojo/public/mojom/base/shared_memory.mojom";
++import "ui/gfx/geometry/mojom/geometry.mojom";
++
++// Software frames for the native Haiku Ozone platform. The GPU process draws
++// into shared memory and the browser process copies the damaged rectangle
++// into a BBitmap. The browser is the only side that talks to libbe.
++//
++// A future SubmitNativeBuffer (design section 14, the stage-8 GPU hook)
++// belongs on HaikuFrameHost beside PresentSoftwareFrame. It is intentionally
++// not declared: an unimplemented method would pretend that path exists.
++interface HaikuFrameHost {
++  CreateSoftwareBuffer(uint32 buffer_id,
++                       mojo_base.mojom.UnsafeSharedMemoryRegion pixels,
++                       int32 width,
++                       int32 height,
++                       int32 stride_bytes);
++  DestroySoftwareBuffer(uint32 buffer_id);
++  // The reply is the swap acknowledgement. The browser runs it only after
++  // window_present has returned, so the GPU may reuse the shared memory.
++  PresentSoftwareFrame(uint32 widget,
++                       uint32 buffer_id,
++                       gfx.mojom.Rect damage,
++                       uint32 frame_id) => ();
++};
++
++interface HaikuFrameGpu {
++  // One-shot. |host| is the pipe the GPU keeps; the caller's remote may die
++  // immediately after this message is queued (same shape as Wayland).
++  Initialize(pending_remote<HaikuFrameHost> host, int64 refresh_interval_us);
++};
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.cc b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+new file mode 100644
+index 00000000000..831f525236a
+--- /dev/null
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+@@ -0,0 +1,315 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/ozone_platform_haiku.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/task/single_thread_task_runner.h"
++#include "mojo/public/cpp/bindings/binder_map.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "ui/base/ime/input_method_minimal.h"
++#include "ui/display/types/native_display_delegate.h"
++#include "ui/events/devices/device_data_manager.h"
++#include "ui/events/event.h"
++#include "ui/events/ozone/layout/keyboard_layout_engine_manager.h"
++#include "ui/events/ozone/layout/stub/stub_keyboard_layout_engine.h"
++#include "ui/events/platform/platform_event_source.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/ozone/common/bitmap_cursor_factory.h"
++#include "ui/ozone/common/stub_overlay_manager.h"
++#include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
++#include "ui/ozone/platform/haiku/haiku_frame_host.h"
++#include "ui/ozone/platform/haiku/haiku_screen.h"
++#include "ui/ozone/platform/haiku/haiku_surface_factory.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
++#include "ui/ozone/platform/haiku/mojom/haiku_frame.mojom.h"
++#include "ui/ozone/public/gpu_platform_support_host.h"
++#include "ui/ozone/public/input_controller.h"
++#include "ui/ozone/public/ozone_platform.h"
++#include "ui/ozone/public/stub_input_controller.h"
++#include "ui/ozone/public/system_input_injector.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++
++namespace {
++
++// Required: content checks PlatformEventSource::GetInstance(). This source
++// does not deliver input. Keyboard and mouse are phase 11.2.
++class HaikuPlatformEventSource : public PlatformEventSource {
++ public:
++  HaikuPlatformEventSource() = default;
++  ~HaikuPlatformEventSource() override = default;
++};
++
++class HaikuFrameConnector : public GpuPlatformSupportHost {
++ public:
++  HaikuFrameConnector(HaikuFrameHost* host, int64_t refresh_interval_us)
++      : host_(host), refresh_interval_us_(refresh_interval_us) {}
++
++  void OnChannelDestroyed(int host_id) override {
++    if (host_id_ == host_id)
++      host_->Reset();
++  }
++
++  void OnGpuServiceLaunched(
++      int host_id,
++      GpuHostBindInterfaceCallback binder,
++      GpuHostTerminateCallback terminate_callback) override {
++    (void)terminate_callback;
++    host_id_ = host_id;
++    // The local remote dies after Initialize is queued. Mojo delivers that
++    // message before the disconnect, and the GPU keeps |pending|.
++    mojo::Remote<ozone::mojom::HaikuFrameGpu> gpu_remote;
++    binder.Run(ozone::mojom::HaikuFrameGpu::Name_,
++               gpu_remote.BindNewPipeAndPassReceiver().PassPipe());
++    gpu_remote->Initialize(host_->Bind(), refresh_interval_us_);
++  }
++
++ private:
++  raw_ptr<HaikuFrameHost> host_;
++  int64_t refresh_interval_us_;
++  int host_id_ = -1;
++};
++
++class OzonePlatformHaiku : public OzonePlatform {
++ public:
++  OzonePlatformHaiku()
++      : old_synthesize_key_repeat_(KeyEvent::IsSynthesizeKeyRepeatEnabled()) {
++    // No Haiku key-repeat stream in 11.1. Leave the flag off so a later phase
++    // does not also synthesize repeats on top of real ones.
++    KeyEvent::SetSynthesizeKeyRepeatEnabled(false);
++    gpu_platform_support_host_.reset(CreateStubGpuPlatformSupportHost());
++    overlay_manager_ = std::make_unique<StubOverlayManager>();
++    input_controller_ = std::make_unique<StubInputController>();
++    cursor_factory_ = std::make_unique<BitmapCursorFactory>();
++    surface_factory_ = std::make_unique<HaikuSurfaceFactory>();
++    // Used if CreateScreen runs in the GPU process, which must not call the
++    // shim (that dlopens libbe). The browser overwrites this in InitializeUI.
++    screen_bounds_ = gfx::Rect(0, 0, 1920, 1080);
++  }
++
++  OzonePlatformHaiku(const OzonePlatformHaiku&) = delete;
++  OzonePlatformHaiku& operator=(const OzonePlatformHaiku&) = delete;
++
++  ~OzonePlatformHaiku() override {
++    KeyEvent::SetSynthesizeKeyRepeatEnabled(old_synthesize_key_repeat_);
++    StopApp();
++    if (keyboard_layout_engine_) {
++      KeyboardLayoutEngineManager::ResetKeyboardLayoutEngine();
++      keyboard_layout_engine_.reset();
++    }
++  }
++
++  SurfaceFactoryOzone* GetSurfaceFactoryOzone() override {
++    return surface_factory_.get();
++  }
++
++  OverlayManagerOzone* GetOverlayManager() override {
++    return overlay_manager_.get();
++  }
++
++  CursorFactory* GetCursorFactory() override { return cursor_factory_.get(); }
++
++  InputController* GetInputController() override {
++    return input_controller_.get();
++  }
++
++  GpuPlatformSupportHost* GetGpuPlatformSupportHost() override {
++    return connector_ ? static_cast<GpuPlatformSupportHost*>(connector_.get())
++                      : gpu_platform_support_host_.get();
++  }
++
++  std::unique_ptr<SystemInputInjector> CreateSystemInputInjector() override {
++    return nullptr;
++  }
++
++  std::unique_ptr<PlatformWindow> CreatePlatformWindow(
++      PlatformWindowDelegate* delegate,
++      PlatformWindowInitProperties properties) override {
++    CHECK(window_manager_)
++        << "Haiku PlatformWindow is created in the browser process only";
++    return std::make_unique<HaikuWindow>(delegate, std::move(properties),
++                                         window_manager_.get());
++  }
++
++  std::unique_ptr<display::NativeDisplayDelegate> CreateNativeDisplayDelegate()
++      override {
++    return nullptr;
++  }
++
++  std::unique_ptr<PlatformScreen> CreateScreen() override {
++    return std::make_unique<HaikuScreen>(screen_bounds_, refresh_interval_us_);
++  }
++
++  void InitScreen(PlatformScreen* screen) override { (void)screen; }
++
++  std::unique_ptr<InputMethod> CreateInputMethod(
++      ImeKeyEventDispatcher* dispatcher,
++      gfx::AcceleratedWidget) override {
++    // IME is phase 11.5. Same minimal input method the Haiku Wayland build uses
++    // until then, and 11.1 does not deliver key events at all.
++    return std::make_unique<InputMethodMinimal>(dispatcher);
++  }
++
++  bool IsWindowCompositingSupported() const override { return false; }
++
++  const PlatformProperties& GetPlatformProperties() override {
++    static base::NoDestructor<OzonePlatform::PlatformProperties> properties;
++    static bool initialized = false;
++    if (!initialized) {
++      // System title bar, not Chrome's custom frame.
++      properties->custom_frame_pref_default = false;
++      // 11.3 needs a parent hint. The flag does not create child windows yet.
++      properties->set_parent_for_non_top_level_windows = true;
++      // Default is true, which would make Views skip its own drag image and
++      // hide the missing 11.4 path.
++      properties->platform_shows_drag_image = false;
++      properties->app_modal_dialogs_use_event_blocker = false;
++      properties->supports_global_screen_coordinates = true;
++      // BWindow::Show cannot map a window without activating it, and
++      // B_AVOID_FOCUS would stick. Section 22 leaves this untested; claim
++      // false so Chrome does not rely on it.
++      properties->supports_inactive_window_show = false;
++      properties->supports_vulkan_swap_chain = false;
++      properties->webgpu_on_vulkan_via_gl_interop = false;
++      initialized = true;
++    }
++    return *properties;
++  }
++
++  const PlatformRuntimeProperties& GetPlatformRuntimeProperties() override {
++    static OzonePlatform::PlatformRuntimeProperties properties;
++    static bool initialized = false;
++    if (!initialized) {
++      properties.supports_server_side_window_decorations = true;
++      properties.supports_native_pixmaps = false;
++      properties.supports_overlays = false;
++      properties.supports_per_window_scaling = false;
++      initialized = true;
++    }
++    return properties;
++  }
++
++  bool InitializeUI(const InitParams& params) override {
++    (void)params;
++    const hn_window_api* api = hn_window_api_get(haiku_native::GetApi());
++    if (!api) {
++      LOG(ERROR)
++          << "Haiku native platform needs libchromium_haiku_native.so with "
++             "the window API (HN_API_VERSION >= 6). This chrome was built "
++             "with --ozone-platform=haiku, but the loaded shim is missing or "
++             "older. Launch without that flag still uses Wayland.";
++      return false;
++    }
++    int started = api->app_start();
++    if (started == 1) {
++      LOG(ERROR)
++          << "Haiku native platform refused to start: be_app already exists. "
++             "The Wayland server creates that object; do not combine it with "
++             "--ozone-platform=haiku.";
++      return false;
++    }
++    if (started != 0) {
++      LOG(ERROR) << "Haiku native platform: BApplication failed to start.";
++      return false;
++    }
++    app_started_ = true;
++
++    int32_t x = 0;
++    int32_t y = 0;
++    int32_t width = 0;
++    int32_t height = 0;
++    api->screen_frame(&x, &y, &width, &height);
++    if (width < 1)
++      width = 1;
++    if (height < 1)
++      height = 1;
++    screen_origin_ = gfx::Point(x, y);
++    screen_bounds_ = gfx::Rect(0, 0, width, height);
++    refresh_interval_us_ = api->screen_refresh_interval_us();
++
++    window_manager_ = std::make_unique<HaikuWindowManager>(
++        screen_origin_, screen_bounds_.size());
++    frame_host_ = std::make_unique<HaikuFrameHost>(window_manager_.get());
++    connector_ = std::make_unique<HaikuFrameConnector>(frame_host_.get(),
++                                                       refresh_interval_us_);
++
++    DeviceDataManager::CreateInstance();
++    if (!PlatformEventSource::GetInstance())
++      event_source_ = std::make_unique<HaikuPlatformEventSource>();
++    keyboard_layout_engine_ = std::make_unique<StubKeyboardLayoutEngine>();
++    KeyboardLayoutEngineManager::SetKeyboardLayoutEngine(
++        keyboard_layout_engine_.get());
++
++    LOG(INFO) << "Haiku native window API started, screen " << width << "x"
++              << height << " origin " << x << "," << y << " refresh "
++              << refresh_interval_us_ << " us";
++    return true;
++  }
++
++  void InitializeGPU(const InitParams& params) override {
++    (void)params;
++    // Same mojo path in single-process and in the GPU process. This object
++    // does not call haiku_native::GetApi, so the GPU process does not dlopen
++    // the shim and does not load libbe.
++    frame_gpu_ = std::make_unique<HaikuFrameGpu>();
++    surface_factory_->set_frame_gpu(frame_gpu_.get());
++  }
++
++  void AddInterfaces(mojo::BinderMap* binders) override {
++    if (!frame_gpu_)
++      return;
++    binders->Add<ozone::mojom::HaikuFrameGpu>(
++        base::BindRepeating(&HaikuFrameGpu::BindReceiver,
++                            base::Unretained(frame_gpu_.get())),
++        base::SingleThreadTaskRunner::GetCurrentDefault());
++  }
++
++  void PostMainMessageLoopRun() override { StopApp(); }
++
++ private:
++  void StopApp() {
++    if (!app_started_)
++      return;
++    app_started_ = false;
++    if (const hn_window_api* api = hn_window_api_get(haiku_native::GetApi()))
++      api->app_stop();
++  }
++
++  bool old_synthesize_key_repeat_;
++  bool app_started_ = false;
++  gfx::Point screen_origin_;
++  gfx::Rect screen_bounds_;
++  int64_t refresh_interval_us_ = 0;
++
++  std::unique_ptr<HaikuPlatformEventSource> event_source_;
++  std::unique_ptr<StubKeyboardLayoutEngine> keyboard_layout_engine_;
++  std::unique_ptr<GpuPlatformSupportHost> gpu_platform_support_host_;
++  std::unique_ptr<StubOverlayManager> overlay_manager_;
++  std::unique_ptr<StubInputController> input_controller_;
++  std::unique_ptr<BitmapCursorFactory> cursor_factory_;
++  std::unique_ptr<HaikuSurfaceFactory> surface_factory_;
++  std::unique_ptr<HaikuFrameGpu> frame_gpu_;
++  std::unique_ptr<HaikuFrameHost> frame_host_;
++  std::unique_ptr<HaikuFrameConnector> connector_;
++  std::unique_ptr<HaikuWindowManager> window_manager_;
++};
++
++}  // namespace
++
++OzonePlatform* CreateOzonePlatformHaiku() {
++  return new OzonePlatformHaiku();
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.h b/ui/ozone/platform/haiku/ozone_platform_haiku.h
+new file mode 100644
+index 00000000000..59a21003d22
+--- /dev/null
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.h
+@@ -0,0 +1,18 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_OZONE_PLATFORM_HAIKU_H_
++#define UI_OZONE_PLATFORM_HAIKU_OZONE_PLATFORM_HAIKU_H_
++
++namespace ui {
++
++class OzonePlatform;
++
++// Constructor hook for the generated platform list. The platform name is
++// "haiku", so the generator looks for CreateOzonePlatformHaiku.
++OzonePlatform* CreateOzonePlatformHaiku();
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_OZONE_PLATFORM_HAIKU_H_
+-- 
+2.53.0
+

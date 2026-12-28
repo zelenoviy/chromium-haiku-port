@@ -1,0 +1,302 @@
+From cb03971b089898aff942f1035caa986cfad614a8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:45:46 +0700
+Subject: [PATCH 002/129] build: add is_haiku, a Haiku clang toolchain and
+ //build/config/haiku
+
+target_os="haiku" selects //build/toolchain/haiku:clang_x64, a plain
+clang_toolchain using Chromium's clang (which has a Haiku driver). The host
+toolchain stays the Linux one.
+
+- BUILDCONFIG.gn: is_haiku; is_posix stays true, is_linux false.
+- //build/config/haiku: haiku_sysroot / haiku_gcc_version /
+  haiku_gcc_lib_dir args. The sysroot goes through the normal sysroot.gni
+  path; -B/-L to Haiku's gcc directory supplies crtbeginS/crtendS/libgcc,
+  which clang does not ship for Haiku. -z max-page-size=4096,
+  _DEFAULT_SOURCE. Executables get no -pie: the Haiku driver already links
+  them as ET_DYN with start_dyn.o. Component builds get $ORIGIN rpath.
+- compiler_cpu_abi.gn: --target=x86_64-unknown-haiku.
+- compiler: hook haiku:compiler, -z defs/--as-needed; no --unwindlib for
+  Haiku (the driver rejects it).
+- clang: no compiler-rt builtins for Haiku (none shipped; libgcc is used).
+- unwind.gni: use the in-tree libunwind on Haiku.
+
+Everything is conditional on is_haiku; generated Linux ninja files are
+unchanged.
+
+(cherry picked from commit d0fca4b79d36cd55b7141a0ba1e17390573bd872)
+---
+ build/config/BUILD.gn            |  4 +++
+ build/config/BUILDCONFIG.gn      |  4 +++
+ build/config/clang/BUILD.gn      |  4 ++-
+ build/config/compiler/BUILD.gn   |  8 ++++--
+ build/config/compiler_cpu_abi.gn |  5 +++-
+ build/config/haiku/BUILD.gn      | 46 ++++++++++++++++++++++++++++++++
+ build/config/haiku/haiku.gni     | 43 +++++++++++++++++++++++++++++
+ build/config/sysroot.gni         |  3 +++
+ build/config/unwind.gni          |  2 +-
+ build/toolchain/haiku/BUILD.gn   | 16 +++++++++++
+ 10 files changed, 130 insertions(+), 5 deletions(-)
+ create mode 100644 build/config/haiku/BUILD.gn
+ create mode 100644 build/config/haiku/haiku.gni
+ create mode 100644 build/toolchain/haiku/BUILD.gn
+
+diff --git a/build/config/BUILD.gn b/build/config/BUILD.gn
+index d2b2454a9ac..6ad0a0bdcad 100644
+--- a/build/config/BUILD.gn
++++ b/build/config/BUILD.gn
+@@ -352,6 +352,8 @@ config("executable_config") {
+       "//build/config/ios:ios_dynamic_flags",
+       "//build/config/ios:ios_executable_flags",
+     ]
++  } else if (is_haiku) {
++    configs += [ "//build/config/haiku:executable_config" ]
+   } else if (is_linux || is_chromeos || is_android || current_os == "aix") {
+     configs += [ "//build/config/gcc:executable_config" ]
+     if (is_castos || is_cast_android) {
+@@ -386,6 +388,8 @@ config("shared_library_config") {
+     ]
+   } else if (is_castos || is_cast_android) {
+     configs += [ "//build/config/chromecast:shared_library_config" ]
++  } else if (is_haiku) {
++    configs += [ "//build/config/haiku:shared_library_config" ]
+   } else if (is_linux || is_chromeos || current_os == "aix") {
+     configs += [ "//build/config/gcc:shared_library_config" ]
+   }
+diff --git a/build/config/BUILDCONFIG.gn b/build/config/BUILDCONFIG.gn
+index 7e5ebec4198..561f6790e1e 100644
+--- a/build/config/BUILDCONFIG.gn
++++ b/build/config/BUILDCONFIG.gn
+@@ -271,6 +271,9 @@ if (target_os == "android") {
+   }
+ } else if (target_os == "fuchsia") {
+   _default_toolchain = "//build/toolchain/fuchsia:$target_cpu"
++} else if (target_os == "haiku") {
++  assert(host_os == "linux", "Haiku builds are only supported on Linux.")
++  _default_toolchain = "//build/toolchain/haiku:clang_$target_cpu"
+ } else if (target_os == "ios") {
+   _default_toolchain = "//build/toolchain/ios:ios_clang_$target_cpu"
+ } else if (target_os == "mac") {
+@@ -334,6 +337,7 @@ if (custom_toolchain != "") {
+ is_android = current_os == "android"
+ is_chromeos = current_os == "chromeos"
+ is_fuchsia = current_os == "fuchsia"
++is_haiku = current_os == "haiku"
+ is_ios = current_os == "ios"
+ is_linux = current_os == "linux"
+ is_mac = current_os == "mac"
+diff --git a/build/config/clang/BUILD.gn b/build/config/clang/BUILD.gn
+index f81d22c25c2..ee995e444a2 100644
+--- a/build/config/clang/BUILD.gn
++++ b/build/config/clang/BUILD.gn
+@@ -178,7 +178,9 @@ group("llvm-symbolizer_data") {
+ }
+ 
+ template("clang_lib") {
+-  if (!defined(invoker.libname) || is_wasm) {
++  # Chromium's clang package has no compiler-rt for Haiku; Haiku links
++  # libgcc from its gcc instead (see //build/config/haiku).
++  if (!defined(invoker.libname) || is_wasm || is_haiku) {
+     not_needed(invoker, "*")
+ 
+     config(target_name) {
+diff --git a/build/config/compiler/BUILD.gn b/build/config/compiler/BUILD.gn
+index 8c3aaebd9cf..63eabccb2f3 100644
+--- a/build/config/compiler/BUILD.gn
++++ b/build/config/compiler/BUILD.gn
+@@ -315,7 +315,7 @@ config("default_include_dirs") {
+ # time and -Wl,-z,defs can safely remain enabled to catch missing symbols.
+ config("no_unresolved_symbols") {
+   if ((!using_sanitizer || is_android) &&
+-      (is_linux || is_chromeos || is_android || is_fuchsia)) {
++      (is_linux || is_chromeos || is_android || is_fuchsia || is_haiku)) {
+     ldflags = [
+       "-Wl,-z,defs",
+       "-Wl,--as-needed",
+@@ -363,6 +363,8 @@ config("compiler") {
+     configs += [ "//build/config/ios:compiler" ]
+   } else if (is_fuchsia) {
+     configs += [ "//build/config/fuchsia:compiler" ]
++  } else if (is_haiku) {
++    configs += [ "//build/config/haiku:compiler" ]
+   } else if (current_os == "aix") {
+     configs += [ "//build/config/aix:compiler" ]
+   } else if (current_os == "zos") {
+@@ -1766,7 +1768,9 @@ config("runtime_library") {
+   if (is_posix || is_fuchsia) {
+     configs += [ "//build/config/posix:runtime_library" ]
+ 
+-    if (use_custom_libunwind) {
++    # clang's Haiku driver never links an unwind library and rejects
++    # --unwindlib.
++    if (use_custom_libunwind && !is_haiku) {
+       # Instead of using an unwind lib from the toolchain,
+       # buildtools/third_party/libunwind will be built and used directly.
+       ldflags = [ "--unwindlib=none" ]
+diff --git a/build/config/compiler_cpu_abi.gn b/build/config/compiler_cpu_abi.gn
+index ae62bab587e..78956e2f208 100644
+--- a/build/config/compiler_cpu_abi.gn
++++ b/build/config/compiler_cpu_abi.gn
+@@ -48,7 +48,10 @@ if (is_chromeos_device && is_chromeos) {
+ if ((is_posix && !is_apple) || is_fuchsia) {
+   # simplicity we always explicitly set the architecture.
+   if (current_cpu == "x64") {
+-    if (is_clang && !is_android && !is_fuchsia && !is_chromeos_device) {
++    if (is_haiku) {
++      cpu_abi_cflags += [ "--target=x86_64-unknown-haiku" ]
++      cpu_abi_ldflags += [ "--target=x86_64-unknown-haiku" ]
++    } else if (is_clang && !is_android && !is_fuchsia && !is_chromeos_device) {
+       cpu_abi_cflags += [ "--target=x86_64-unknown-linux-gnu" ]
+       cpu_abi_ldflags += [ "--target=x86_64-unknown-linux-gnu" ]
+     } else {
+diff --git a/build/config/haiku/BUILD.gn b/build/config/haiku/BUILD.gn
+new file mode 100644
+index 00000000000..4055233c26b
+--- /dev/null
++++ b/build/config/haiku/BUILD.gn
+@@ -0,0 +1,46 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/config/haiku/haiku.gni")
++
++assert(is_haiku)
++
++# This is included by reference in the //build/config/compiler config that
++# is applied to all targets. The sysroot itself is passed by
++# //build/config/posix:runtime_library, see //build/config/sysroot.gni.
++config("compiler") {
++  # --target=<cpu>-unknown-haiku comes from //build/config/compiler_cpu_abi.gn.
++  _gcc_lib_dir = rebase_path(haiku_gcc_lib_dir, root_build_dir)
++
++  asmflags = [ "-fPIC" ]
++  cflags = [ "-fPIC" ]
++  ldflags = [
++    "-fPIC",
++    "-B$_gcc_lib_dir",
++    "-L$_gcc_lib_dir",
++
++    # Haiku uses 4K pages; do not pad LOAD segments for larger ones.
++    "-Wl,-z,max-page-size=4096",
++  ]
++
++  # Haiku only exposes its BSD/GNU extensions (memrchr, strchrnul,
++  # pthread_getattr_np, ...) under _DEFAULT_SOURCE.
++  defines = [ "_DEFAULT_SOURCE" ]
++}
++
++# Applied to all executables, see //build/config:executable_config.
++config("executable_config") {
++  # clang's Haiku driver links executables as position independent shared
++  # objects with start_dyn.o, like Haiku's gcc, so no -pie here.
++  if (is_component_build) {
++    configs = [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
++  }
++}
++
++# Applied to all shared libraries, see //build/config:shared_library_config.
++config("shared_library_config") {
++  if (is_component_build) {
++    configs = [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
++  }
++}
+diff --git a/build/config/haiku/haiku.gni b/build/config/haiku/haiku.gni
+new file mode 100644
+index 00000000000..3a17df4c52b
+--- /dev/null
++++ b/build/config/haiku/haiku.gni
+@@ -0,0 +1,43 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Build arguments for targeting Haiku (https://www.haiku-os.org/).
++#
++# Haiku is cross-compiled from a Linux host with Chromium's own clang, which
++# has a Haiku driver (x86_64-unknown-haiku). What clang does not ship is a
++# Haiku sysroot or Haiku's compiler runtime, so both are taken from a Haiku
++# installation: the sysroot is a copy of /boot/system/develop and
++# /boot/system/lib, and the runtime is the one that comes with Haiku's gcc.
++
++declare_args() {
++  # Root of the Haiku sysroot, i.e. the directory that contains
++  # boot/system/develop/headers and boot/system/develop/lib.
++  # The default is the location used on the port's development machine;
++  # override it in args.gn.
++  haiku_sysroot = "/home/chromiumdev/haiku-sysroot/current"
++
++  # Version of the gcc that ships with the Haiku in haiku_sysroot.
++  haiku_gcc_version = "13.3.0"
++
++  # Directory with gcc's runtime objects: crtbeginS.o, crtendS.o and libgcc.a.
++  # They belong to the compiler, not to the sysroot, so --sysroot does not
++  # find them; -B/-L to this directory gives clang's Haiku driver what Haiku's
++  # gcc driver would find on its own. The driver also takes the gcc C++
++  # headers from here, but those are unused with use_custom_libcxx=true.
++  # Empty means the gcc directory inside haiku_sysroot.
++  haiku_gcc_lib_dir = ""
++}
++
++if (current_cpu == "x64") {
++  haiku_target_triple = "x86_64-unknown-haiku"
++} else if (current_cpu == "arm64") {
++  haiku_target_triple = "aarch64-unknown-haiku"
++} else {
++  assert(false, "Unsupported Haiku CPU: $current_cpu")
++}
++
++if (haiku_gcc_lib_dir == "") {
++  haiku_gcc_lib_dir = "$haiku_sysroot/boot/system/develop/tools/lib/gcc/" +
++                      "$haiku_target_triple/$haiku_gcc_version"
++}
+diff --git a/build/config/sysroot.gni b/build/config/sysroot.gni
+index e7aaa18479d..311b894d728 100644
+--- a/build/config/sysroot.gni
++++ b/build/config/sysroot.gni
+@@ -29,6 +29,9 @@ if (sysroot == "") {
+ 
+     # Android uses unified headers, and thus a single compile time sysroot
+     sysroot = "$android_toolchain_root/sysroot"
++  } else if (is_haiku) {
++    import("//build/config/haiku/haiku.gni")
++    sysroot = haiku_sysroot
+   } else if ((is_linux || is_chromeos) && use_sysroot) {
+     # By default build against a sysroot image downloaded from Cloud Storage
+     # during gclient runhooks.
+diff --git a/build/config/unwind.gni b/build/config/unwind.gni
+index fd2b597f1a5..d116ccbbb1c 100644
+--- a/build/config/unwind.gni
++++ b/build/config/unwind.gni
+@@ -3,5 +3,5 @@ import("//build_overrides/build.gni")
+ declare_args() {
+   # Use in-tree libunwind (buildtools/third_party/libunwind) instead of whatever
+   # system library provides unwind symbols (e.g. libgcc).
+-  use_custom_libunwind = is_fuchsia || is_android
++  use_custom_libunwind = is_fuchsia || is_android || is_haiku
+ }
+diff --git a/build/toolchain/haiku/BUILD.gn b/build/toolchain/haiku/BUILD.gn
+new file mode 100644
+index 00000000000..af249e54b97
+--- /dev/null
++++ b/build/toolchain/haiku/BUILD.gn
+@@ -0,0 +1,16 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/toolchain/gcc_toolchain.gni")
++
++# Target toolchains for Haiku. They use Chromium's clang, which gets the
++# Haiku target, sysroot and runtime from //build/config/haiku. The host
++# toolchain stays the Linux one.
++
++clang_toolchain("clang_x64") {
++  toolchain_args = {
++    current_cpu = "x64"
++    current_os = "haiku"
++  }
++}
+-- 
+2.53.0
+

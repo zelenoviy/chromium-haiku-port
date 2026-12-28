@@ -1,0 +1,41 @@
+From d1bdea1da39db2e1e1ff71740a22d782d74cbc18 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 22:41:12 +0700
+Subject: [PATCH] Haiku: fxge builds the Linux platform file
+ (fx_linux_impl.cpp) on Haiku
+
+---
+ core/fxge/BUILD.gn                | 2 +-
+ core/fxge/linux/fx_linux_impl.cpp | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/core/fxge/BUILD.gn b/core/fxge/BUILD.gn
+index 93de99d1b..f2d2de3d6 100644
+--- a/core/fxge/BUILD.gn
++++ b/core/fxge/BUILD.gn
+@@ -134,7 +134,7 @@ source_set("fxge") {
+     ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_haiku || is_chromeos) {
+     sources += [ "linux/fx_linux_impl.cpp" ]
+   }
+ 
+diff --git a/core/fxge/linux/fx_linux_impl.cpp b/core/fxge/linux/fx_linux_impl.cpp
+index 3cf0a2cf3..22f6ad545 100644
+--- a/core/fxge/linux/fx_linux_impl.cpp
++++ b/core/fxge/linux/fx_linux_impl.cpp
+@@ -18,7 +18,8 @@
+ #include "core/fxge/fx_font.h"
+ #include "core/fxge/systemfontinfo_iface.h"
+ 
+-#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS) && !defined(OS_ASMJS)
++#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_HAIKU) && \
++    !defined(OS_ASMJS)
+ #error "Included on the wrong platform"
+ #endif
+ 
+-- 
+2.53.0
+

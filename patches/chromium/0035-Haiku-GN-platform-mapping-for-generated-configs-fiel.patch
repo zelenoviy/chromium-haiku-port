@@ -1,0 +1,97 @@
+From 02322c995fd4cb7e7eba3fa20bed900f52f2822d Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 03:24:57 +0700
+Subject: [PATCH 035/129] Haiku: GN platform mapping for generated configs
+ (fieldtrial, policy, safe_browsing, libxslt) (step 4.1)
+
+(cherry picked from commit 35a43ec12e5a9a9031580182313e47c8b2d60a39)
+---
+ components/policy/tools/generate_policy_source.gni        | 8 +++++++-
+ .../content/resources/download_file_types/BUILD.gn        | 3 ++-
+ components/variations/field_trial_config/BUILD.gn         | 5 +++++
+ third_party/libxslt/BUILD.gn                              | 5 +++--
+ 4 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/components/policy/tools/generate_policy_source.gni b/components/policy/tools/generate_policy_source.gni
+index 9bfa5409337..b4523ae59ad 100644
+--- a/components/policy/tools/generate_policy_source.gni
++++ b/components/policy/tools/generate_policy_source.gni
+@@ -48,6 +48,12 @@ template("generate_policy_source") {
+ 
+     script = "//components/policy/tools/generate_policy_source.py"
+ 
++    # Haiku has no policy templates of its own; it takes the desktop Linux set.
++    _policy_target_platform = target_os
++    if (target_os == "haiku") {
++      _policy_target_platform = "linux"
++    }
++
+     deps = [ "//components/policy:generate_policy_templates" ]
+     inputs = [ policy_templates_generated_json_path ]
+     outputs = [
+@@ -59,7 +65,7 @@ template("generate_policy_source") {
+       "--chrome-version-major=" + chrome_version_major,
+       "--policy-templates-file=" +
+           rebase_path(policy_templates_generated_json_path, root_build_dir),
+-      "--target-platform=" + target_os,
++      "--target-platform=" + _policy_target_platform,
+     ]
+     if (!chunking) {
+       args += [ "--no-chunking" ]
+diff --git a/components/safe_browsing/content/resources/download_file_types/BUILD.gn b/components/safe_browsing/content/resources/download_file_types/BUILD.gn
+index 960ff8c6b16..8f7b9c865af 100644
+--- a/components/safe_browsing/content/resources/download_file_types/BUILD.gn
++++ b/components/safe_browsing/content/resources/download_file_types/BUILD.gn
+@@ -28,7 +28,8 @@ action("make_file_types_protobuf") {
+     target_arch = "win"
+   } else if (is_mac) {
+     target_arch = "mac"
+-  } else if (is_linux) {
++  } else if (is_linux || is_haiku) {
++    # Haiku: download file-type policy of desktop Linux.
+     target_arch = "linux"
+   } else {
+     # This will cause the script to fail.
+diff --git a/components/variations/field_trial_config/BUILD.gn b/components/variations/field_trial_config/BUILD.gn
+index d495fcef1ac..d2f433f347b 100644
+--- a/components/variations/field_trial_config/BUILD.gn
++++ b/components/variations/field_trial_config/BUILD.gn
+@@ -20,7 +20,12 @@ action("field_trial_testing_config_action") {
+ 
+   if (current_os == "win") {
+     platform = "windows"
++  } else if (current_os == "haiku") {
++    # The variations schema has no Haiku platform; Haiku is bucketed with Linux,
++    # as BSD and Solaris are in client_filterable_state.cc.
++    platform = "linux"
+   } else {
++
+     platform = current_os
+   }
+ 
+diff --git a/third_party/libxslt/BUILD.gn b/third_party/libxslt/BUILD.gn
+index 6460d87f598..f3ae86f1e8a 100644
+--- a/third_party/libxslt/BUILD.gn
++++ b/third_party/libxslt/BUILD.gn
+@@ -84,7 +84,7 @@ static_library("libxslt") {
+   ]
+   public_configs = [ ":libxslt_config" ]
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_haiku) {
+     sources += [ "linux/config.h" ]
+   }
+   if (is_apple) {
+@@ -92,7 +92,8 @@ static_library("libxslt") {
+   }
+ 
+   cflags = []
+-  if (is_linux || is_chromeos || is_android || is_fuchsia) {
++  # Haiku shares the plain autoconf linux/config.h, as libxml does.
++  if (is_linux || is_chromeos || is_android || is_fuchsia || is_haiku) {
+     include_dirs = [ "linux" ]
+   } else if (is_win) {
+     include_dirs = [ "win32" ]
+-- 
+2.53.0
+

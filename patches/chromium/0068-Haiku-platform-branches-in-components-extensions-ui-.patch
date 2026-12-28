@@ -1,0 +1,94 @@
+From 97426a4bf6044b863e498a79427b394b4d85d267 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:26:47 +0700
+Subject: [PATCH 068/129] Haiku: platform branches in components/, extensions/,
+ ui/, device/ (stage 6.1 round 1)
+
+- security_interstitials: the clock settings link opens /boot/system/preferences/Time.
+- extensions command: Haiku uses the Linux keybinding platform.
+- global accelerator listener (Ozone): return nullptr when no backend (Linux without D-Bus hit the
+  same missing return); deferred.md "Global shortcuts (extensions commands)".
+- device/fido features: kPasskeyUnlockErrorUi desktop list includes Haiku (used by chrome/browser/webauthn).
+---
+ components/security_interstitials/content/utils.cc         | 7 +++++++
+ device/fido/public/features.cc                             | 2 +-
+ device/fido/public/features.h                              | 2 +-
+ extensions/common/command.cc                               | 2 +-
+ .../global_accelerator_listener_ozone.cc                   | 4 ++++
+ 5 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/components/security_interstitials/content/utils.cc b/components/security_interstitials/content/utils.cc
+index 8644f277234..c9bcef52c52 100644
+--- a/components/security_interstitials/content/utils.cc
++++ b/components/security_interstitials/content/utils.cc
+@@ -93,6 +93,13 @@ void LaunchDateAndTimeSettings() {
+   options.wait = false;
+   base::LaunchProcess(command, options);
+ 
++#elif BUILDFLAG(IS_HAIKU)
++  // Haiku: the Time preferences app.
++  base::LaunchOptions options;
++  options.wait = false;
++  base::LaunchProcess(
++      base::CommandLine(base::FilePath("/boot/system/preferences/Time")),
++      options);
+ #elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS)
+   // TODO(crbug.com/40191566): Send to the platform settings.
+   // The iOS Blink port also need to send the platform settings.
+diff --git a/device/fido/public/features.cc b/device/fido/public/features.cc
+index be7124c184d..79683a17f39 100644
+--- a/device/fido/public/features.cc
++++ b/device/fido/public/features.cc
+@@ -25,7 +25,7 @@ namespace device {
+ // default-enabled for long enough, based on the removal milestone in their
+ // comment.
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || \
+     BUILDFLAG(IS_CHROMEOS)
+ // Not yet enabled by default.
+ BASE_FEATURE(kPasskeyUnlockErrorUi, base::FEATURE_DISABLED_BY_DEFAULT);
+diff --git a/device/fido/public/features.h b/device/fido/public/features.h
+index 497c4d5c266..e7e8fc9308a 100644
+--- a/device/fido/public/features.h
++++ b/device/fido/public/features.h
+@@ -13,7 +13,7 @@
+ 
+ namespace device {
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || \
+     BUILDFLAG(IS_CHROMEOS)
+ // Allows the passkey unlock error UI to be shown.
+ COMPONENT_EXPORT(FIDO_PUBLIC)
+diff --git a/extensions/common/command.cc b/extensions/common/command.cc
+index 1768b63cb70..a787d7260fb 100644
+--- a/extensions/common/command.cc
++++ b/extensions/common/command.cc
+@@ -117,7 +117,7 @@ std::string Command::CommandPlatform() {
+   return ui::kKeybindingPlatformMac;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   return ui::kKeybindingPlatformChromeOs;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   return ui::kKeybindingPlatformLinux;
+ #elif BUILDFLAG(IS_DESKTOP_ANDROID)
+   // For now, we use linux keybindings on desktop android.
+diff --git a/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc b/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc
+index 58c2c075898..0e0e62016f2 100644
+--- a/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc
++++ b/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc
+@@ -56,6 +56,10 @@ GlobalAcceleratorListener* GlobalAcceleratorListener::GetInstance() {
+     return linux_instance;
+   }
+   return nullptr;
++#else
++  // No global shortcuts backend (Linux without D-Bus, Haiku: postponed, see
++  // the port's docs/deferred.md "Global shortcuts (extensions commands)").
++  return nullptr;
+ #endif
+ }
+ 
+-- 
+2.53.0
+

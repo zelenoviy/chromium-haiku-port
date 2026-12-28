@@ -1,0 +1,29 @@
+From ff600279e30c35eedf2260a9deb659022792da0c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 01:33:17 +0700
+Subject: [PATCH 119/129] Haiku: fix the mojom dependency label of
+ platform/haiku after the 159 port
+
+The port briefly wrote ':mojom', which names a target in the same
+directory; the mojom target lives in platform/haiku/mojom. Restore the
+original '//ui/ozone/platform/haiku/mojom'.
+---
+ ui/ozone/platform/haiku/BUILD.gn | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+index c13fa867db0..d521d168796 100644
+--- a/ui/ozone/platform/haiku/BUILD.gn
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -29,7 +29,7 @@ source_set("haiku") {
+   defines = [ "OZONE_IMPLEMENTATION" ]
+ 
+   public_deps = [
+-    ":mojom",
++    "//ui/ozone/platform/haiku/mojom",
+     # 159: Ozone platform headers moved out of :platform into :platform_headers.
+     "//ui/ozone:platform_headers",
+   ]
+-- 
+2.53.0
+

@@ -1,0 +1,70 @@
+From aada38b8890563ec80a1b421732d15a60890311a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 23:41:08 +0700
+Subject: [PATCH 084/129] Haiku: Haiku window frame for chrome (KDE server
+ decoration counts as SSD, system frame by default) and no window compositing
+ on x512 (stage 6.1 round 7)
+
+---
+ .../wayland/ozone_platform_wayland.cc         | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/ui/ozone/platform/wayland/ozone_platform_wayland.cc b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+index 7935c031500..f5f30b1bb99 100644
+--- a/ui/ozone/platform/wayland/ozone_platform_wayland.cc
++++ b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+@@ -243,11 +243,22 @@ class OzonePlatformWayland : public OzonePlatform,
+   }
+ 
+   bool IsWindowCompositingSupported() const override {
++#if BUILDFLAG(IS_HAIKU)
++    // x512 copies each surface into an opaque BWindow: no alpha, no
++    // compositing of translucent regions (shadows would be painted opaque).
++    return false;
++#else
+     // Wayland always supports compositing.
+     return true;
++#endif
+   }
+ 
+   bool ShouldUseCustomFrame() override {
++#if BUILDFLAG(IS_HAIKU)
++    if (connection_->kde_server_decoration_manager()) {
++      return false;
++    }
++#endif
+     return connection_->xdg_decoration_manager_v1() == nullptr;
+   }
+ 
+@@ -362,7 +373,13 @@ class OzonePlatformWayland : public OzonePlatform,
+       // Whether the environment has any support only gets known at run time, so
+       // we use the custom frame by default.  If there is support, the user will
+       // be able to enable the system frame.
++#if BUILDFLAG(IS_HAIKU)
++      // Haiku: the Haiku window frame (server side, via x512) by default;
++      // "Use system title bar and borders" can still be turned off.
++      properties->custom_frame_pref_default = false;
++#else
+       properties->custom_frame_pref_default = true;
++#endif
+ 
+       // Wayland uses sub-surfaces to show tooltips, and sub-surfaces must be
+       // bound to their root surfaces always, but finding the correct root
+@@ -415,6 +432,14 @@ class OzonePlatformWayland : public OzonePlatform,
+           (connection_->xdg_decoration_manager_v1() != nullptr &&
+            override_supports_ssd_for_test == SupportsForTest::kNotSet) ||
+           override_supports_ssd_for_test == SupportsForTest::kYes;
++#if BUILDFLAG(IS_HAIKU)
++      // x512 offers server decorations through org_kde_kwin_server_decoration
++      // (bound on Haiku, see XdgToplevel::SetTopLevelDecorationMode).
++      if (connection_->kde_server_decoration_manager() &&
++          override_supports_ssd_for_test == SupportsForTest::kNotSet) {
++        properties.supports_server_side_window_decorations = true;
++      }
++#endif
+       properties.supports_server_window_menus = connection_->shell();
+       properties.supports_overlays =
+           connection_->ShouldUseOverlayDelegation() &&
+-- 
+2.53.0
+

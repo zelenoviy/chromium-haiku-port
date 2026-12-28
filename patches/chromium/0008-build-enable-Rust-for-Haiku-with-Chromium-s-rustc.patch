@@ -1,0 +1,40 @@
+From f063568467292e2fbe2f98c9576c5aad9820d9f9 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 13:46:53 +0700
+Subject: [PATCH 008/129] build: enable Rust for Haiku with Chromium's rustc
+
+Chromium's bundled rustc already has the x86_64-unknown-haiku target and ships rust-src, and target-side std is built from source (rust_prebuilt_stdlib=false), so the Haiku toolchain can use it. //base cannot be built without Rust (base:file_path and others are rust_static_library). Adds x86_64-unknown-haiku to known-target-triples.txt.
+
+(cherry picked from commit 6406108a7a71b4dfa6fa02129e8f2f6a750cd84c)
+---
+ build/config/rust.gni               | 4 +---
+ build/rust/known-target-triples.txt | 1 +
+ 2 files changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/build/config/rust.gni b/build/config/rust.gni
+index a4b2897a79a..960710947b4 100644
+--- a/build/config/rust.gni
++++ b/build/config/rust.gni
+@@ -147,9 +147,7 @@ use_chromium_rust_toolchain = rust_sysroot_absolute == ""
+ rustc_nightly_capability = use_chromium_rust_toolchain || build_with_chromium
+ 
+ # Platform support for the Rust toolchain.
+-# Chromium's Rust toolchain has no standard library for Haiku; a custom
+-# toolchain (use_chromium_rust_toolchain=false) is needed there.
+-chromium_toolchain_supports_platform = !is_wasm && !is_haiku
++chromium_toolchain_supports_platform = !is_wasm
+ custom_toolchain_supports_platform = true
+ 
+ # Not all target triples (GN toolchains) are supported by the Rust compiler.
+diff --git a/build/rust/known-target-triples.txt b/build/rust/known-target-triples.txt
+index fc4780bf65b..bacc0d06a12 100644
+--- a/build/rust/known-target-triples.txt
++++ b/build/rust/known-target-triples.txt
+@@ -43,3 +43,4 @@ x86_64-unknown-fuchsia
+ x86_64-unknown-linux-gnu
+ powerpc64le-unknown-linux-gnu
+ s390x-unknown-linux-gnu
++x86_64-unknown-haiku
+-- 
+2.53.0
+

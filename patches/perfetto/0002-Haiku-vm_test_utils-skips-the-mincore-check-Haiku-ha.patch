@@ -1,0 +1,29 @@
+From 5e0b2ae41055d7e273ed58fdfe8227a117015e55 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 14:09:38 +0700
+Subject: [PATCH 2/3] Haiku: vm_test_utils skips the mincore() check (Haiku has
+ none)
+
+(cherry picked from commit 63600c8b32b55cbcbceb3fd3aff6072425b3a3fc)
+---
+ src/base/test/vm_test_utils.cc | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/base/test/vm_test_utils.cc b/src/base/test/vm_test_utils.cc
+index 16ac2780a1..655235d6ed 100644
+--- a/src/base/test/vm_test_utils.cc
++++ b/src/base/test/vm_test_utils.cc
+@@ -92,8 +92,8 @@ bool IsMapped(void* start, size_t size) {
+   // Fuchsia doesn't yet support paging (b/119503290).
+   ignore_result(page_size);
+   return true;
+-#elif PERFETTO_BUILDFLAG(PERFETTO_OS_NACL)
+-  // mincore isn't available on NaCL.
++#elif PERFETTO_BUILDFLAG(PERFETTO_OS_NACL) || defined(__HAIKU__)
++  // mincore isn't available on NaCL or Haiku.
+   ignore_result(page_size);
+   return true;
+ #else
+-- 
+2.53.0
+

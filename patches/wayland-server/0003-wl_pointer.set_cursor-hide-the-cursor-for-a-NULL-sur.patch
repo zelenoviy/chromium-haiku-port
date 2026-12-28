@@ -1,0 +1,70 @@
+From aec66efb4e1b0755017e8118d2f5c403c3821a82 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 06:22:35 +0700
+Subject: [PATCH 3/3] wl_pointer.set_cursor: hide the cursor for a NULL surface
+
+A NULL surface used to restore the default arrow, so cursor:none and
+fullscreen-video cursor hiding in clients had no effect.
+---
+ HaikuSeat.cpp | 26 +++++++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index 4d8f96d..7e7b2ba 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -11,6 +11,8 @@
+ #include <Window.h>
+ #include <View.h>
+ #include <Cursor.h>
++#include <Bitmap.h>
++#include <string.h>
+ #include <Autolock.h>
+ #include "AppKitPtrs.h"
+ 
+@@ -193,6 +195,22 @@ static bool IsModifierKey(uint32 haikuKey)
+ 	return false;
+ }
+ 
++// An invisible cursor: wl_pointer.set_cursor with a NULL surface (or a cursor surface without a buffer) means
++// "hide the cursor" (CSS cursor:none, fullscreen video). It only applies over this application's windows.
++static void HideAppCursor()
++{
++	static BCursor *hiddenCursor = NULL;
++	if (hiddenCursor == NULL) {
++		BBitmap bitmap(BRect(0, 0, 15, 15), B_RGBA32);
++		memset(bitmap.Bits(), 0, bitmap.BitsLength());
++		hiddenCursor = new(std::nothrow) BCursor(&bitmap, BPoint(0, 0));
++	}
++	if (hiddenCursor != NULL)
++		AppKitPtrs::LockedPtr(be_app)->SetCursor(hiddenCursor);
++	else
++		be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
++}
++
+ class SurfaceCursorHook: public HaikuSurface::Hook {
+ private:
+ 	BCursor *fCursor = NULL;
+@@ -214,7 +232,7 @@ void SurfaceCursorHook::HandleCommit()
+ 			AppKitPtrs::LockedPtr(be_app)->SetCursor(fCursor);
+ 		}
+ 	} else {
+-		be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
++		HideAppCursor();
+ 	}
+ }
+ 
+@@ -233,9 +251,11 @@ void HaikuPointer::HandleSetCursor(uint32_t serial, struct wl_resource *_surface
+ 		SurfaceCursorHook *hook = new SurfaceCursorHook();
+ 		hook->fHotspot = BPoint(hotspot_x, hotspot_y);
+ 		surface->SetHook(hook);
+-		hook->HandleCommit();
++		// A fresh cursor surface has no buffer yet: its first commit will apply the cursor.
++		if (surface->Bitmap() != NULL)
++			hook->HandleCommit();
+ 	} else {
+-		be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
++		HideAppCursor();
+ 	}
+ }
+ 

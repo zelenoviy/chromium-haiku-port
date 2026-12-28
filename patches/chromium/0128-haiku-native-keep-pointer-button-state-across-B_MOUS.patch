@@ -1,0 +1,134 @@
+From bbc7af3d12cc06c4eb2ccf8d133b1be12bcc966a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 23 Dec 2026 04:52:25 +0700
+Subject: [PATCH 128/129] haiku-native: keep pointer button state across
+ B_MOUSE_MOVED before B_MOUSE_UP
+
+Haiku can deliver B_MOUSE_MOVED with buttons=0 right before B_MOUSE_UP when
+the cursor moves while releasing a mouse button. Updating the tracked button
+mask on B_MOUSE_MOVED wiped the pressed bit before B_MOUSE_UP arrived, so
+B_MOUSE_UP computed changed=0 and dropped kMouseReleased. In the three-dot
+AppMenu, clicking a child Button (New Tab, New Window, Incognito, Settings,
+Exit, About Chromium) with even 1px of movement on release left
+MenuController::active_mouse_view_tracker_ stuck on that button, and the next
+click hit DCHECK(!active_mouse_view_tracker_->view()) at menu_controller.cc:2244.
+
+Add hn_pointer_button_diff() in haiku_native_api.h so only B_MOUSE_DOWN and
+B_MOUSE_UP update the pressed-button mask, while remembering dragged buttons
+seen on move so B_MOUSE_UP still releases a drag that entered from another
+window. Add HaikuPointerButtonDiffTest.MoveBeforeMouseUpDoesNotDropRelease.
+---
+ ui/haiku_native/haiku_m4b_unittest.cc | 51 +++++++++++++++++++++++++++
+ ui/haiku_native/haiku_native_api.h    | 35 ++++++++++++++++++
+ 2 files changed, 86 insertions(+)
+
+diff --git a/ui/haiku_native/haiku_m4b_unittest.cc b/ui/haiku_native/haiku_m4b_unittest.cc
+index d8750e6eadf..047d9e33504 100644
+--- a/ui/haiku_native/haiku_m4b_unittest.cc
++++ b/ui/haiku_native/haiku_m4b_unittest.cc
+@@ -506,5 +506,56 @@ TEST_F(HaikuM4bWindowTest, MinimizeOnlyWhenHaikuMinimizedAndShowResyncs) {
+   EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
+ }
+ 
++TEST(HaikuPointerButtonDiffTest, MoveBeforeMouseUpDoesNotDropRelease) {
++  int32_t buttons = 0;
++  int32_t drag_buttons = 0;
++
++  // Normal press.
++  EXPECT_EQ(1, hn_pointer_button_diff(HN_POINTER_DOWN, 1, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(1, buttons);
++
++  // Haiku delivers B_MOUSE_MOVED with buttons=0 right before B_MOUSE_UP when
++  // the pointer moves while releasing. Must not wipe buttons or emit release.
++  EXPECT_EQ(0, hn_pointer_button_diff(HN_POINTER_MOVE, 0, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(1, buttons);
++
++  // B_MOUSE_UP must still emit the left-button release.
++  EXPECT_EQ(1, hn_pointer_button_diff(HN_POINTER_UP, 0, 0, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(0, buttons);
++  EXPECT_EQ(0, drag_buttons);
++
++  // Drag entering a popup from another window: B_MOUSE_MOVED with button held
++  // inside the view does not synthesize a press, and B_MOUSE_UP still releases
++  // even if B_MOUSE_MOVED with buttons=0 arrives first.
++  EXPECT_EQ(0, hn_pointer_button_diff(HN_POINTER_MOVE, 1, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(0, hn_pointer_button_diff(HN_POINTER_MOVE, 0, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(1, hn_pointer_button_diff(HN_POINTER_UP, 0, 0, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(0, buttons);
++  EXPECT_EQ(0, drag_buttons);
++
++  // Context menu opened under a held right button (enter only, no drag):
++  // no synthetic press and no spurious release on B_MOUSE_UP.
++  EXPECT_EQ(0, hn_pointer_button_diff(HN_POINTER_MOVE, 2, 0, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(0, hn_pointer_button_diff(HN_POINTER_UP, 0, 0, &buttons,
++                                      &drag_buttons));
++
++  // Multi-button chord: left down, right down, left up, right up.
++  EXPECT_EQ(1, hn_pointer_button_diff(HN_POINTER_DOWN, 1, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(2, hn_pointer_button_diff(HN_POINTER_DOWN, 3, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(1, hn_pointer_button_diff(HN_POINTER_UP, 2, 1, &buttons,
++                                      &drag_buttons));
++  EXPECT_EQ(2, hn_pointer_button_diff(HN_POINTER_UP, 0, 1, &buttons,
++                                      &drag_buttons));
++}
++
+ }  // namespace
+ }  // namespace ui
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 6d841240704..65d1d3ab961 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -757,6 +757,41 @@ static inline int hn_window_api_has_is_minimized(const hn_window_api* w) {
+          w->window_is_minimized != NULL;
+ }
+ 
++/* Pointer message kind passed to hn_pointer_button_diff(). */
++enum {
++  HN_POINTER_MOVE = 0,
++  HN_POINTER_DOWN = 1,
++  HN_POINTER_UP = 2,
++};
++
++/* Computes the changed_buttons mask for a Haiku pointer message while keeping
++ * pressed-button tracking immune to B_MOUSE_MOVED. Haiku can deliver
++ * B_MOUSE_MOVED with buttons=0 right before B_MOUSE_UP when the cursor moves
++ * while releasing a button; clearing *buttons on move would lose the release
++ * event (leaving MenuController::active_mouse_view_tracker_ stuck and hitting
++ * DCHECK(!active_mouse_view_tracker_->view()) on the next click). Dragged
++ * buttons reported on move (inside the view) are remembered in *drag_buttons
++ * so B_MOUSE_UP still releases a drag that entered from another window. */
++static inline int32_t hn_pointer_button_diff(int kind, int32_t new_buttons,
++                                             int transit, int32_t* buttons,
++                                             int32_t* drag_buttons) {
++  int32_t changed = 0;
++  if (kind == HN_POINTER_DOWN) {
++    changed = new_buttons & ~(*buttons);
++    *buttons = new_buttons;
++  } else if (kind == HN_POINTER_UP) {
++    changed = (*buttons | *drag_buttons) & ~new_buttons;
++    *buttons = new_buttons;
++    *drag_buttons &= new_buttons;
++  } else {
++    /* transit: 0=B_ENTERED_VIEW, 1=B_INSIDE_VIEW, 2=B_EXITED_VIEW,
++     * 3=B_OUTSIDE_VIEW. */
++    if (new_buttons != 0 && transit != 0 && transit != 2)
++      *drag_buttons |= new_buttons;
++  }
++  return changed;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+-- 
+2.53.0
+

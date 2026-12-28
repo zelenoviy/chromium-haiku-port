@@ -1,0 +1,79 @@
+From e527e81bcf175c2f69d6d9abf42e1bdfb356c132 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 23:39:39 +0700
+Subject: [PATCH 083/129] Haiku: WebUI load-time keys that grit's is_linux
+ templates read (settings window decorations, sandbox internals) (stage 6.1
+ round 7)
+
+---
+ .../ui/webui/sandbox/sandbox_internals_ui.cc        | 13 ++++++++++++-
+ .../settings/settings_localized_strings_provider.cc |  8 ++++++--
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc b/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc
+index 1174a704b81..b1d114b4bbb 100644
+--- a/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc
++++ b/chrome/browser/ui/webui/sandbox/sandbox_internals_ui.cc
+@@ -65,6 +65,17 @@ static void SetSandboxStatusData(content::WebUIDataSource* source) {
+   bool good_layer2 = status & sandbox::policy::SandboxLinux::kSeccompBPF;
+   source->AddBoolean("sandboxGood", good_layer1 && good_layer2);
+ }
++#elif BUILDFLAG(IS_HAIKU)
++// The page's resources are built with grit's is_linux on Haiku, so it reads the
++// Linux keys. Haiku has no renderer sandbox yet (deferred, see deferred.md):
++// report every layer as absent instead of leaving the keys undefined.
++static void SetSandboxStatusData(content::WebUIDataSource* source) {
++  for (const char* key :
++       {"suid", "userNs", "pidNs", "netNs", "seccompBpf", "seccompTsync",
++        "yamaBroker", "yamaNonbroker", "sandboxGood"}) {
++    source->AddBoolean(key, false);
++  }
++}
+ #endif
+ 
+ void CreateAndAddDataSource(Profile* profile) {
+@@ -77,7 +88,7 @@ void CreateAndAddDataSource(Profile* profile) {
+       network::mojom::CSPDirectiveName::ScriptSrc,
+       "script-src chrome://resources chrome://webui-test 'self';");
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   SetSandboxStatusData(source);
+   source->UseStringsJs();
+ #endif
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index c90b91c92cb..75f3f3bfedc 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -176,6 +176,10 @@
+ #include "ui/ozone/public/ozone_platform.h"
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/ozone/public/ozone_platform.h"  // nogncheck
++#endif
++
+ #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
+ #include "net/base/features.h"
+ #endif
+@@ -637,7 +641,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"resetToDefaultTheme", IDS_SETTINGS_RESET_TO_DEFAULT_THEME},
+ #endif
+       {"resetToolbarToDefault", IDS_SETTINGS_RESET_TOOLBAR_TO_DEFAULT},
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+       {"showWindowDecorations", IDS_SHOW_WINDOW_DECORATIONS},
+ #endif
+ #if BUILDFLAG(IS_MAC)
+@@ -679,7 +683,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+   html_source->AddString("configurableSidePanelAlignments",
+                          configurable_alignments_json);
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   bool show_custom_chrome_frame = ui::OzonePlatform::GetInstance()
+                                       ->GetPlatformRuntimeProperties()
+                                       .supports_server_side_window_decorations;
+-- 
+2.53.0
+

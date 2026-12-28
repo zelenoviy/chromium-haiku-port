@@ -1,0 +1,43 @@
+From e8c93a7579695689e21c8159f7f88f3cd600cf7f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 16 Dec 2026 09:07:13 +0700
+Subject: [PATCH 111/129] Haiku: haiku_sysroot has no default, set it in
+ args.gn
+
+The default pointed at the old /home/chromiumdev/haiku-sysroot/current. A path default is
+tied to one machine layout; gn now stops with a message when args.gn does not set it
+(gen-haiku.sh always does).
+---
+ build/config/haiku/haiku.gni | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/build/config/haiku/haiku.gni b/build/config/haiku/haiku.gni
+index f12ad25d479..37d743e9f7a 100644
+--- a/build/config/haiku/haiku.gni
++++ b/build/config/haiku/haiku.gni
+@@ -13,9 +13,9 @@
+ declare_args() {
+   # Root of the Haiku sysroot, i.e. the directory that contains
+   # boot/system/develop/headers and boot/system/develop/lib.
+-  # The default is the location used on the port's development machine;
+-  # override it in args.gn.
+-  haiku_sysroot = "/home/chromiumdev/haiku-sysroot/current"
++  # There is no default: set it in args.gn (the port's gen-haiku.sh writes
++  # it), an empty value stops gn below.
++  haiku_sysroot = ""
+ 
+   # Version of the gcc that ships with the Haiku in haiku_sysroot.
+   haiku_gcc_version = "13.3.0"
+@@ -43,6 +43,9 @@ if (current_cpu == "x64") {
+   assert(false, "Unsupported Haiku CPU: $current_cpu")
+ }
+ 
++assert(haiku_sysroot != "",
++       "haiku_sysroot is not set: point it at the Haiku sysroot in args.gn")
++
+ if (haiku_gcc_lib_dir == "") {
+   haiku_gcc_lib_dir = "$haiku_sysroot/boot/system/develop/tools/lib/gcc/" +
+                       "$haiku_target_triple/$haiku_gcc_version"
+-- 
+2.53.0
+

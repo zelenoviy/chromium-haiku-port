@@ -1,0 +1,36 @@
+From 4358d6c9d731f2e867a6156100c7a89a26e31ecc Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:06:45 +0700
+Subject: [PATCH 017/129] Haiku: //tools/haiku_stage3 root group for the
+ stage-3 test binaries
+
+(cherry picked from commit 219545c0c49973085c7c6053953a34e2ad2579f7)
+---
+ tools/haiku_stage3/BUILD.gn | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+ create mode 100644 tools/haiku_stage3/BUILD.gn
+
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+new file mode 100644
+index 00000000000..ca093e5818a
+--- /dev/null
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -0,0 +1,15 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Root target for the Haiku port: lets `gn gen --root-target=//tools/haiku_stage3`
++# pull in only the stage-3 test binaries instead of the whole tree.
++group("haiku_stage3") {
++  testonly = true
++  deps = [
++    "//base:base_unittests",
++    "//crypto:crypto_unittests",
++    "//third_party/boringssl:boringssl_crypto_tests",
++    "//third_party/boringssl:boringssl_ssl_tests",
++  ]
++}
+-- 
+2.53.0
+

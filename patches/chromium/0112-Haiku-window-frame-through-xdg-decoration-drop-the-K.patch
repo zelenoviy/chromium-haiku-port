@@ -1,0 +1,339 @@
+From 927f24901898f3f041bb48a2398ef7626d273ae4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 04:16:19 +0700
+Subject: [PATCH 112/129] Haiku: window frame through xdg-decoration, drop the
+ KDE server decoration code
+
+The Wayland server now offers the standard zxdg_decoration_manager_v1
+(wayland-server patch 0019): server_side is the Haiku frame
+(B_TITLED_WINDOW_LOOK, yellow tab), client_side is no frame, and every
+set_mode is answered with a configure. Chromium's own xdg-decoration
+code therefore covers Haiku as it covers other compositors:
+ShouldUseCustomFrame(), ShouldUseNativeFrame() and
+supports_server_side_window_decorations follow the bound
+zxdg_decoration_manager_v1, and "Use system title bar and borders"
+sends set_mode(server_side / client_side).
+
+Removed (Haiku-only, added by 0055 and 0084): the
+org_kde_kwin_server_decoration protocol target and dependency, its
+object traits, the manager binding and accessor in WaylandConnection,
+the per-toplevel KDE decoration object and its request_mode path in
+XdgToplevel, the KDE branch in ShouldUseNativeFrame(), and the KDE
+branches in ShouldUseCustomFrame() and the SSD support property.
+
+Kept: custom_frame_pref_default = false on Haiku (the Haiku frame by
+default) and IsWindowCompositingSupported() = false (0084, unrelated
+to decorations). The server keeps the KDE protocol for older builds.
+
+Decided on 2026-12-17: less Haiku-specific platform code;
+xdg-decoration is the normal implementation in the Wayland server.
+---
+ third_party/wayland-protocols/BUILD.gn        |  7 -----
+ ui/ozone/platform/wayland/BUILD.gn            |  3 --
+ .../platform/wayland/common/wayland_object.cc |  8 ------
+ .../platform/wayland/common/wayland_object.h  |  5 ----
+ .../wayland/host/wayland_connection.cc        | 12 --------
+ .../wayland/host/wayland_connection.h         | 14 ----------
+ .../wayland/host/wayland_toplevel_window.cc   |  7 -----
+ .../platform/wayland/host/xdg_toplevel.cc     | 28 -------------------
+ ui/ozone/platform/wayland/host/xdg_toplevel.h |  5 ----
+ .../wayland/ozone_platform_wayland.cc         | 18 ++----------
+ 10 files changed, 3 insertions(+), 104 deletions(-)
+
+diff --git a/third_party/wayland-protocols/BUILD.gn b/third_party/wayland-protocols/BUILD.gn
+index cacbf03c257..071994748e5 100644
+--- a/third_party/wayland-protocols/BUILD.gn
++++ b/third_party/wayland-protocols/BUILD.gn
+@@ -107,13 +107,6 @@ wayland_protocol("org_kde_kwin_appmenu") {
+   sources = [ "kde/src/src/protocols/appmenu.xml" ]
+ }
+ 
+-if (is_haiku) {
+-  # Server-side window frames on Haiku's x512 server (stage 5.6), as GTK does.
+-  wayland_protocol("org_kde_kwin_server_decoration") {
+-    sources = [ "kde/src/protocols/server-decoration.xml" ]
+-  }
+-}
+-
+ wayland_protocol("org_kde_kwin_idle") {
+   sources = [ "kde/src/src/protocols/idle.xml" ]
+ }
+diff --git a/ui/ozone/platform/wayland/BUILD.gn b/ui/ozone/platform/wayland/BUILD.gn
+index ef631ef8953..d9cf285956d 100644
+--- a/ui/ozone/platform/wayland/BUILD.gn
++++ b/ui/ozone/platform/wayland/BUILD.gn
+@@ -326,9 +326,6 @@ source_set("wayland") {
+   ]
+ 
+   if (is_haiku) {
+-    # Haiku-style frames from the x512 server (KDE server decoration).
+-    deps += [ "//third_party/wayland-protocols:org_kde_kwin_server_decoration" ]
+-
+     # No DRM on Haiku (ADR-0016 D3): the x512 server offers neither
+     # linux-dmabuf nor wl_drm, and these files need the libdrm library. Their
+     # users are behind BUILDFLAG(IS_HAIKU) guards; buffers go through wl_shm.
+diff --git a/ui/ozone/platform/wayland/common/wayland_object.cc b/ui/ozone/platform/wayland/common/wayland_object.cc
+index 437976709bd..8f2afa7c82e 100644
+--- a/ui/ozone/platform/wayland/common/wayland_object.cc
++++ b/ui/ozone/platform/wayland/common/wayland_object.cc
+@@ -40,9 +40,6 @@
+ #include <xdg-foreign-unstable-v2-client-protocol.h>
+ #include <xdg-output-unstable-v1-client-protocol.h>
+ #include <xdg-shell-client-protocol.h>
+-#if BUILDFLAG(IS_HAIKU)
+-#include <server-decoration-client-protocol.h>
+-#endif
+ #include <xdg-toplevel-drag-v1-client-protocol.h>
+ #include <xdg-toplevel-icon-v1-client-protocol.h>
+ #include <xx-session-management-v1-client-protocol.h>
+@@ -162,11 +159,6 @@ IMPLEMENT_WAYLAND_OBJECT_TRAITS(gtk_primary_selection_source)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(org_kde_kwin_appmenu,
+                                              delete_appmenu)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS(org_kde_kwin_appmenu_manager)
+-#if BUILDFLAG(IS_HAIKU)
+-IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(org_kde_kwin_server_decoration,
+-                                             org_kde_kwin_server_decoration_release)
+-IMPLEMENT_WAYLAND_OBJECT_TRAITS(org_kde_kwin_server_decoration_manager)
+-#endif
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS(org_kde_kwin_idle)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS(org_kde_kwin_idle_timeout)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS(overlay_prioritized_surface)
+diff --git a/ui/ozone/platform/wayland/common/wayland_object.h b/ui/ozone/platform/wayland/common/wayland_object.h
+index 6230da0c6c9..964c654f434 100644
+--- a/ui/ozone/platform/wayland/common/wayland_object.h
++++ b/ui/ozone/platform/wayland/common/wayland_object.h
+@@ -8,7 +8,6 @@
+ #include <memory>
+ 
+ #include "base/check.h"
+-#include "build/build_config.h"
+ #include "ui/ozone/platform/wayland/common/wayland.h"
+ 
+ struct wl_proxy;
+@@ -112,10 +111,6 @@ DECLARE_WAYLAND_OBJECT_TRAITS(gtk_primary_selection_offer)
+ DECLARE_WAYLAND_OBJECT_TRAITS(gtk_primary_selection_source)
+ DECLARE_WAYLAND_OBJECT_TRAITS(org_kde_kwin_appmenu)
+ DECLARE_WAYLAND_OBJECT_TRAITS(org_kde_kwin_appmenu_manager)
+-#if BUILDFLAG(IS_HAIKU)
+-DECLARE_WAYLAND_OBJECT_TRAITS(org_kde_kwin_server_decoration)
+-DECLARE_WAYLAND_OBJECT_TRAITS(org_kde_kwin_server_decoration_manager)
+-#endif
+ DECLARE_WAYLAND_OBJECT_TRAITS(org_kde_kwin_idle)
+ DECLARE_WAYLAND_OBJECT_TRAITS(org_kde_kwin_idle_timeout)
+ DECLARE_WAYLAND_OBJECT_TRAITS(overlay_prioritized_surface)
+diff --git a/ui/ozone/platform/wayland/host/wayland_connection.cc b/ui/ozone/platform/wayland/host/wayland_connection.cc
+index 2d11bdcbe99..33b9c0906d9 100644
+--- a/ui/ozone/platform/wayland/host/wayland_connection.cc
++++ b/ui/ozone/platform/wayland/host/wayland_connection.cc
+@@ -792,18 +792,6 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+       LOG(ERROR) << "Failed to bind zxdg_decoration_manager_v1";
+       return;
+     }
+-#if BUILDFLAG(IS_HAIKU)
+-  } else if (!kde_server_decoration_manager_ &&
+-             UNSAFE_TODO(strcmp(interface,
+-                                "org_kde_kwin_server_decoration_manager")) ==
+-                 0) {
+-    kde_server_decoration_manager_ =
+-        wl::Bind<org_kde_kwin_server_decoration_manager>(registry, name, 1);
+-    if (!kde_server_decoration_manager_) {
+-      LOG(ERROR) << "Failed to bind org_kde_kwin_server_decoration_manager";
+-      return;
+-    }
+-#endif
+   } else if (!extended_drag_v1_ &&
+              UNSAFE_TODO(strcmp(interface, "zcr_extended_drag_v1")) == 0) {
+     extended_drag_v1_ = wl::Bind<zcr_extended_drag_v1>(
+diff --git a/ui/ozone/platform/wayland/host/wayland_connection.h b/ui/ozone/platform/wayland/host/wayland_connection.h
+index a6157749e63..e8f969e172b 100644
+--- a/ui/ozone/platform/wayland/host/wayland_connection.h
++++ b/ui/ozone/platform/wayland/host/wayland_connection.h
+@@ -15,7 +15,6 @@
+ #include "base/containers/flat_map.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
+-#include "build/build_config.h"
+ #include "ui/gl/gl_display.h"
+ #include "ui/ozone/platform/wayland/common/wayland_object.h"
+ #include "ui/ozone/platform/wayland/host/wayland_serial_tracker.h"
+@@ -121,12 +120,6 @@ class WaylandConnection {
+     return linux_drm_syncobj_manager_.get();
+   }
+   bool SupportsExplicitSync() const { return !!linux_drm_syncobj_manager_v1(); }
+-#if BUILDFLAG(IS_HAIKU)
+-  org_kde_kwin_server_decoration_manager* kde_server_decoration_manager()
+-      const {
+-    return kde_server_decoration_manager_.get();
+-  }
+-#endif
+   zxdg_decoration_manager_v1* xdg_decoration_manager_v1() const {
+     return xdg_decoration_manager_.get();
+   }
+@@ -439,13 +432,6 @@ class WaylandConnection {
+   bool enable_linux_drm_syncobj_for_testing_ = false;
+   wl::Object<wp_linux_drm_syncobj_manager_v1> linux_drm_syncobj_manager_;
+   wl::Object<zxdg_decoration_manager_v1> xdg_decoration_manager_;
+-#if BUILDFLAG(IS_HAIKU)
+-  // x512 has no xdg-decoration; like GTK, Haiku asks for server-side frames
+-  // through the KDE protocol, so the windows get the native Haiku look and
+-  // resizing/zooming through the Haiku window frame.
+-  wl::Object<org_kde_kwin_server_decoration_manager>
+-      kde_server_decoration_manager_;
+-#endif
+   wl::Object<zcr_extended_drag_v1> extended_drag_v1_;
+   wl::Object<::xdg_toplevel_drag_manager_v1> xdg_toplevel_drag_manager_v1_;
+   wl::Object<zxdg_output_manager_v1> xdg_output_manager_;
+diff --git a/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc b/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
+index 7d02b41a61b..6354bde05a5 100644
+--- a/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
++++ b/ui/ozone/platform/wayland/host/wayland_toplevel_window.cc
+@@ -2,7 +2,6 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include "build/build_config.h"
+ #include "ui/ozone/platform/wayland/host/wayland_toplevel_window.h"
+ 
+ #include <algorithm>
+@@ -492,12 +491,6 @@ bool WaylandToplevelWindow::ShouldUseNativeFrame() const {
+   // This depends on availability of xdg-decoration protocol extension.
+   // Returns false if there is no xdg-decoration protocol extension provided
+   // even if use_native_frame_ is true.
+-#if BUILDFLAG(IS_HAIKU)
+-  // Haiku: x512 draws the frame when asked through the KDE protocol.
+-  if (use_native_frame_ && connection()->kde_server_decoration_manager()) {
+-    return true;
+-  }
+-#endif
+   return use_native_frame_ && connection()->xdg_decoration_manager_v1();
+ }
+ 
+diff --git a/ui/ozone/platform/wayland/host/xdg_toplevel.cc b/ui/ozone/platform/wayland/host/xdg_toplevel.cc
+index 2852ef4e768..003beaee587 100644
+--- a/ui/ozone/platform/wayland/host/xdg_toplevel.cc
++++ b/ui/ozone/platform/wayland/host/xdg_toplevel.cc
+@@ -8,12 +8,6 @@
+ #include <xdg-shell-client-protocol.h>
+ #include <xdg-toplevel-icon-v1-client-protocol.h>
+ 
+-#include "build/build_config.h"
+-
+-#if BUILDFLAG(IS_HAIKU)
+-#include <server-decoration-client-protocol.h>
+-#endif
+-
+ #include <algorithm>
+ #include <optional>
+ 
+@@ -37,7 +31,6 @@
+ #include "ui/ozone/platform/wayland/host/wayland_serial_tracker.h"
+ #include "ui/ozone/platform/wayland/host/wayland_shm_buffer.h"
+ #include "ui/ozone/platform/wayland/host/wayland_toplevel_window.h"
+-#include "ui/ozone/platform/wayland/host/wayland_surface.h"
+ #include "ui/ozone/platform/wayland/host/wayland_window.h"
+ #include "ui/ozone/platform/wayland/host/xdg_surface.h"
+ 
+@@ -308,20 +301,6 @@ void XdgToplevel::OnDecorationConfigure(void* data,
+ }
+ 
+ void XdgToplevel::SetTopLevelDecorationMode(DecorationMode requested_mode) {
+-#if BUILDFLAG(IS_HAIKU)
+-  if (kde_server_decoration_) {
+-    if (requested_mode != decoration_mode_) {
+-      org_kde_kwin_server_decoration_request_mode(
+-          kde_server_decoration_.get(),
+-          requested_mode == DecorationMode::kServerSide
+-              ? ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER
+-              : ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT);
+-      // x512 does not echo the mode back; take the request as applied.
+-      decoration_mode_ = requested_mode;
+-    }
+-    return;
+-  }
+-#endif
+   if (!zxdg_toplevel_decoration_ || requested_mode == decoration_mode_) {
+     return;
+   }
+@@ -344,13 +323,6 @@ void XdgToplevel::InitializeXdgDecoration() {
+     zxdg_toplevel_decoration_v1_add_listener(
+         zxdg_toplevel_decoration_.get(), &kToplevelDecorationListener, this);
+   }
+-#if BUILDFLAG(IS_HAIKU)
+-  else if (connection()->kde_server_decoration_manager()) {
+-    kde_server_decoration_.reset(org_kde_kwin_server_decoration_manager_create(
+-        connection()->kde_server_decoration_manager(),
+-        window()->root_surface()->surface()));
+-  }
+-#endif
+ }
+ 
+ wl::Object<wl_region> XdgToplevel::CreateAndAddRegion(
+diff --git a/ui/ozone/platform/wayland/host/xdg_toplevel.h b/ui/ozone/platform/wayland/host/xdg_toplevel.h
+index 48a5733306a..9dbbbd96f0a 100644
+--- a/ui/ozone/platform/wayland/host/xdg_toplevel.h
++++ b/ui/ozone/platform/wayland/host/xdg_toplevel.h
+@@ -12,7 +12,6 @@
+ #include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
+-#include "build/build_config.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/ozone/platform/wayland/common/wayland_object.h"
+@@ -102,10 +101,6 @@ class XdgToplevel {
+   wl::Object<xdg_toplevel> xdg_toplevel_;
+ 
+   wl::Object<zxdg_toplevel_decoration_v1> zxdg_toplevel_decoration_;
+-#if BUILDFLAG(IS_HAIKU)
+-  // KDE server decoration (Haiku x512), used when xdg-decoration is absent.
+-  wl::Object<org_kde_kwin_server_decoration> kde_server_decoration_;
+-#endif
+ 
+   // On client side, it keeps track of the decoration mode currently in
+   // use if xdg-decoration protocol extension is available.
+diff --git a/ui/ozone/platform/wayland/ozone_platform_wayland.cc b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+index f5f30b1bb99..7aa7aa6a2ab 100644
+--- a/ui/ozone/platform/wayland/ozone_platform_wayland.cc
++++ b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+@@ -254,11 +254,6 @@ class OzonePlatformWayland : public OzonePlatform,
+   }
+ 
+   bool ShouldUseCustomFrame() override {
+-#if BUILDFLAG(IS_HAIKU)
+-    if (connection_->kde_server_decoration_manager()) {
+-      return false;
+-    }
+-#endif
+     return connection_->xdg_decoration_manager_v1() == nullptr;
+   }
+ 
+@@ -374,8 +369,9 @@ class OzonePlatformWayland : public OzonePlatform,
+       // we use the custom frame by default.  If there is support, the user will
+       // be able to enable the system frame.
+ #if BUILDFLAG(IS_HAIKU)
+-      // Haiku: the Haiku window frame (server side, via x512) by default;
+-      // "Use system title bar and borders" can still be turned off.
++      // Haiku: the Haiku window frame by default (server side, asked for
++      // through xdg-decoration); "Use system title bar and borders" can
++      // still be turned off.
+       properties->custom_frame_pref_default = false;
+ #else
+       properties->custom_frame_pref_default = true;
+@@ -432,14 +428,6 @@ class OzonePlatformWayland : public OzonePlatform,
+           (connection_->xdg_decoration_manager_v1() != nullptr &&
+            override_supports_ssd_for_test == SupportsForTest::kNotSet) ||
+           override_supports_ssd_for_test == SupportsForTest::kYes;
+-#if BUILDFLAG(IS_HAIKU)
+-      // x512 offers server decorations through org_kde_kwin_server_decoration
+-      // (bound on Haiku, see XdgToplevel::SetTopLevelDecorationMode).
+-      if (connection_->kde_server_decoration_manager() &&
+-          override_supports_ssd_for_test == SupportsForTest::kNotSet) {
+-        properties.supports_server_side_window_decorations = true;
+-      }
+-#endif
+       properties.supports_server_window_menus = connection_->shell();
+       properties.supports_overlays =
+           connection_->ShouldUseOverlayDelegation() &&
+-- 
+2.53.0
+

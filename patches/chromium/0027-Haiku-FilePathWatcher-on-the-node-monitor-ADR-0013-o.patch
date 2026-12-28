@@ -1,0 +1,396 @@
+From 113aff77815b718bb780800c30d54d2467b83e7b Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:14:35 +0700
+Subject: [PATCH 027/129] Haiku: FilePathWatcher on the node monitor (ADR-0013
+ option A, step 3.6)
+
+One process-wide port and reader thread receive node monitor KMessages
+(private _kern_start_watching/_kern_stop_notifying, <util/KMessage.h> from
+libroot via -idirafter). Each watcher watches the existing directories on
+its path and the target (directories also B_WATCH_CHILDREN), restarts all
+watches on every message (watches follow inodes) and reports a change when
+the message was about the target or the target appeared/disappeared/was
+replaced, coalescing messages for 10 ms. No libbe. Non-recursive only for
+now: RecursiveWatchAvailable() stays false. All FilePathWatcherTest pass in
+the 1-vCPU guest, 10 repeats.
+
+(cherry picked from commit 44da383b4d0d2ff61c243f806e7b9a6d67a17950)
+---
+ base/BUILD.gn                         |  10 +-
+ base/files/file_path_watcher_haiku.cc | 336 ++++++++++++++++++++++++++
+ 2 files changed, 345 insertions(+), 1 deletion(-)
+ create mode 100644 base/files/file_path_watcher_haiku.cc
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 8892203da84..a5fee9481e2 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -1794,7 +1794,7 @@ component("base") {
+       "base_paths_haiku.cc",
+       "debug/elf_reader.cc",
+       "debug/elf_reader.h",
+-      "files/file_path_watcher_stub.cc",
++      "files/file_path_watcher_haiku.cc",
+       "process/memory_haiku.cc",
+       "process/process_haiku.cc",
+       "process/process_handle_haiku.cc",
+@@ -1807,6 +1807,14 @@ component("base") {
+     # Sockets live in libnetwork on Haiku.
+     libs += [ "network" ]
+ 
++    # file_path_watcher_haiku.cc uses the private <util/KMessage.h> (libroot).
++    # -idirafter: only names found nowhere else resolve there.
++    cflags = [
++      "-idirafter",
++      rebase_path("$sysroot/boot/system/develop/headers/private/kernel",
++                  root_build_dir),
++    ]
++
+     # Linux-only signal-based stack copier; the POSIX StackSampler returns
+     # nullptr outside ChromeOS anyway.
+     sources -= [
+diff --git a/base/files/file_path_watcher_haiku.cc b/base/files/file_path_watcher_haiku.cc
+new file mode 100644
+index 00000000000..a420bf9e141
+--- /dev/null
++++ b/base/files/file_path_watcher_haiku.cc
+@@ -0,0 +1,336 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// FilePathWatcher on Haiku's node monitor (ADR-0013, option A).
++//
++// One process-wide port receives the kernel's node monitor messages
++// (KMessages) for all watchers; a reader thread forwards each message to the
++// watcher that owns its token. Every watcher watches each existing directory
++// on the path to its target, plus the target itself. On any message it
++// restarts all its watches (node monitor watches follow inodes, and an inode
++// can be reused after a delete) and reports a change when the message was
++// about the target (or, for a directory, its entries and children), or when
++// the target appeared, disappeared or was replaced. Messages are coalesced for
++// kCoalesceDelay, so one write/close reports one change.
++//
++// Not supported yet: recursive watches (RecursiveWatchAvailable() is false).
++// The kernel drops messages when the port is full; that is not detected.
++
++#include <OS.h>
++#include <sys/stat.h>
++#include <util/KMessage.h>  // Private, from libroot; see base/BUILD.gn.
++
++#include <map>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/files/file_path_watcher.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/threading/platform_thread.h"
++#include "base/time/time.h"
++
++// Private node monitor syscalls exported by libroot
++// (headers/private/system/syscalls.h).
++extern "C" status_t _kern_start_watching(dev_t device,
++                                         ino_t node,
++                                         uint32 flags,
++                                         port_id port,
++                                         uint32 token);
++extern "C" status_t _kern_stop_notifying(port_id port, uint32 token);
++
++namespace base {
++
++namespace {
++
++// From <NodeMonitor.h>, which pulls in libbe headers.
++constexpr uint32 kWatchName = 0x0001;
++constexpr uint32 kWatchStat = 0x0002;
++constexpr uint32 kWatchDirectory = 0x0008;
++constexpr uint32 kWatchChildren = 0x0040;  // Stat changes of direct children.
++
++constexpr int32 kPortCapacity = 1024;
++constexpr TimeDelta kCoalesceDelay = Milliseconds(10);
++
++// What a watcher needs from one node monitor message.
++struct NodeEvent {
++  dev_t device = -1;
++  ino_t node = -1;
++  ino_t directory = -1;       // B_ENTRY_CREATED/REMOVED.
++  ino_t from_directory = -1;  // B_ENTRY_MOVED.
++  ino_t to_directory = -1;    // B_ENTRY_MOVED.
++};
++
++class FilePathWatcherImpl;
++
++class NodeMonitorReader : public PlatformThread::Delegate {
++ public:
++  static NodeMonitorReader& Get() {
++    static NoDestructor<NodeMonitorReader> reader;
++    return *reader;
++  }
++
++  NodeMonitorReader() {
++    port_ = create_port(kPortCapacity, "FilePathWatcher");
++    if (port_ < 0) {
++      LOG(ERROR) << "FilePathWatcher: create_port failed: " << port_;
++      return;
++    }
++    if (!PlatformThread::CreateNonJoinable(0, this)) {
++      LOG(ERROR) << "FilePathWatcher: no reader thread";
++      delete_port(port_);
++      port_ = -1;
++    }
++  }
++
++  bool valid() const { return port_ >= 0; }
++  port_id port() const { return port_; }
++
++  // Returns the token for the watcher's node monitor watches.
++  uint32 Register(scoped_refptr<SequencedTaskRunner> runner,
++                  WeakPtr<FilePathWatcherImpl> watcher) {
++    AutoLock lock(lock_);
++    uint32 token = next_token_++;
++    watchers_[token] = {std::move(runner), std::move(watcher)};
++    return token;
++  }
++
++  void Unregister(uint32 token) {
++    _kern_stop_notifying(port_, token);
++    AutoLock lock(lock_);
++    watchers_.erase(token);
++  }
++
++  // PlatformThread::Delegate:
++  void ThreadMain() override;
++
++ private:
++  struct Registration {
++    scoped_refptr<SequencedTaskRunner> runner;
++    WeakPtr<FilePathWatcherImpl> watcher;
++  };
++
++  port_id port_ = -1;
++  Lock lock_;
++  uint32 next_token_ GUARDED_BY(lock_) = 1;
++  std::map<uint32, Registration> watchers_ GUARDED_BY(lock_);
++};
++
++class FilePathWatcherImpl : public FilePathWatcher::PlatformDelegate {
++ public:
++  FilePathWatcherImpl() = default;
++  FilePathWatcherImpl(const FilePathWatcherImpl&) = delete;
++  FilePathWatcherImpl& operator=(const FilePathWatcherImpl&) = delete;
++  ~FilePathWatcherImpl() override { Cancel(); }
++
++  // FilePathWatcher::PlatformDelegate:
++  bool Watch(const FilePath& path,
++             Type type,
++             const FilePathWatcher::Callback& callback) override;
++  void Cancel() override;
++
++  // Called on the watcher's sequence for every message with its token.
++  void OnEvent(const NodeEvent& event);
++
++ private:
++  struct Identity {
++    bool exists = false;
++    dev_t device = -1;
++    ino_t node = -1;
++    bool operator==(const Identity&) const = default;
++  };
++
++  // Restarts all watches for the current state of the path. Returns false if
++  // the kernel refused a watch on an existing node.
++  bool UpdateWatches();
++  bool IsAncestorEvent(const NodeEvent& event) const;
++  void Flush();
++
++  FilePath target_;
++  FilePathWatcher::Callback callback_;
++  uint32 token_ = 0;
++  bool registered_ = false;
++  // Existing directories on the path above the target, outermost first.
++  std::vector<std::pair<dev_t, ino_t>> ancestors_;
++  Identity target_identity_;
++  bool target_changed_ = false;
++  bool flush_scheduled_ = false;
++  WeakPtrFactory<FilePathWatcherImpl> weak_factory_{this};
++};
++
++void NodeMonitorReader::ThreadMain() {
++  PlatformThread::SetName("FilePathWatcher");
++  std::vector<char> buffer(4096);
++  for (;;) {
++    int32 code;
++    ssize_t size = read_port(port_, &code, buffer.data(), buffer.size());
++    if (size == B_INTERRUPTED) {
++      continue;
++    }
++    if (size < 0) {
++      LOG(ERROR) << "FilePathWatcher: read_port failed: " << size;
++      return;
++    }
++    KMessage message;
++    if (message.SetTo(buffer.data(), static_cast<int32>(size)) != B_OK) {
++      continue;
++    }
++    NodeEvent event;
++    int32 device = -1;
++    int64 value;
++    message.FindInt32("device", &device);
++    event.device = device;
++    if (message.FindInt64("node", &value) == B_OK) {
++      event.node = value;
++    }
++    if (message.FindInt64("directory", &value) == B_OK) {
++      event.directory = value;
++    }
++    if (message.FindInt64("from directory", &value) == B_OK) {
++      event.from_directory = value;
++    }
++    if (message.FindInt64("to directory", &value) == B_OK) {
++      event.to_directory = value;
++    }
++    uint32 token = static_cast<uint32>(message.TargetToken());
++    AutoLock lock(lock_);
++    auto it = watchers_.find(token);
++    if (it == watchers_.end()) {
++      continue;  // Cancelled meanwhile.
++    }
++    it->second.runner->PostTask(
++        FROM_HERE,
++        BindOnce(&FilePathWatcherImpl::OnEvent, it->second.watcher, event));
++  }
++}
++
++bool FilePathWatcherImpl::Watch(const FilePath& path,
++                                Type type,
++                                const FilePathWatcher::Callback& callback) {
++  DCHECK(!callback.is_null());
++  DCHECK(target_.empty());
++  if (type == Type::kRecursive) {
++    return false;  // RecursiveWatchAvailable() is false on Haiku.
++  }
++  NodeMonitorReader& reader = NodeMonitorReader::Get();
++  if (!reader.valid()) {
++    return false;
++  }
++  set_task_runner(SequencedTaskRunner::GetCurrentDefault());
++  target_ = path;
++  callback_ = callback;
++  token_ = reader.Register(task_runner(), weak_factory_.GetWeakPtr());
++  registered_ = true;
++  if (!UpdateWatches()) {
++    Cancel();
++    return false;
++  }
++  return true;
++}
++
++void FilePathWatcherImpl::Cancel() {
++  if (registered_) {
++    NodeMonitorReader::Get().Unregister(token_);
++    registered_ = false;
++  }
++  weak_factory_.InvalidateWeakPtrs();
++  callback_.Reset();
++  set_cancelled();
++}
++
++bool FilePathWatcherImpl::UpdateWatches() {
++  port_id port = NodeMonitorReader::Get().port();
++  _kern_stop_notifying(port, token_);
++  ancestors_.clear();
++  target_identity_ = Identity();
++
++  std::vector<FilePath::StringType> components = target_.GetComponents();
++  FilePath path;
++  for (size_t i = 0; i < components.size(); ++i) {
++    path = i == 0 ? FilePath(components[0]) : path.Append(components[i]);
++    struct stat st;
++    if (stat(path.value().c_str(), &st) != 0) {
++      return true;  // Watch the deepest existing directory, wait for the rest.
++    }
++    const bool is_target = i + 1 == components.size();
++    if (!is_target && !S_ISDIR(st.st_mode)) {
++      return true;  // A file where a directory should be.
++    }
++    uint32 flags = is_target ? kWatchName | kWatchStat : kWatchDirectory;
++    if (is_target && S_ISDIR(st.st_mode)) {
++      flags |= kWatchDirectory | kWatchChildren;
++    }
++    status_t status =
++        _kern_start_watching(st.st_dev, st.st_ino, flags, port, token_);
++    if (status != B_OK) {
++      LOG(ERROR) << "FilePathWatcher: watching " << path << " failed: "
++                 << status;
++      return false;
++    }
++    if (is_target) {
++      target_identity_ = {true, st.st_dev, st.st_ino};
++    } else {
++      ancestors_.emplace_back(st.st_dev, st.st_ino);
++    }
++  }
++  return true;
++}
++
++bool FilePathWatcherImpl::IsAncestorEvent(const NodeEvent& event) const {
++  for (const auto& [device, node] : ancestors_) {
++    if (event.device != device) {
++      continue;
++    }
++    if (event.node == node || event.directory == node ||
++        event.from_directory == node || event.to_directory == node) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void FilePathWatcherImpl::OnEvent(const NodeEvent& event) {
++  if (is_cancelled()) {
++    return;
++  }
++  // Everything that isn't about a directory above the target is about the
++  // target, its entries or (for a directory) its children: only those are
++  // watched with this token.
++  if (!IsAncestorEvent(event)) {
++    target_changed_ = true;
++  }
++  if (!flush_scheduled_) {
++    flush_scheduled_ = true;
++    task_runner()->PostDelayedTask(
++        FROM_HERE,
++        BindOnce(&FilePathWatcherImpl::Flush, weak_factory_.GetWeakPtr()),
++        kCoalesceDelay);
++  }
++}
++
++void FilePathWatcherImpl::Flush() {
++  flush_scheduled_ = false;
++  const Identity before = target_identity_;
++  const bool ok = UpdateWatches();
++  const bool changed = target_changed_ || !(before == target_identity_);
++  target_changed_ = false;
++  if (!ok) {
++    callback_.Run(target_, /*error=*/true);  // May delete |this|.
++  } else if (changed) {
++    callback_.Run(target_, /*error=*/false);  // May delete |this|.
++  }
++}
++
++}  // namespace
++
++FilePathWatcher::FilePathWatcher()
++    : FilePathWatcher(std::make_unique<FilePathWatcherImpl>()) {}
++
++}  // namespace base
+-- 
+2.53.0
+

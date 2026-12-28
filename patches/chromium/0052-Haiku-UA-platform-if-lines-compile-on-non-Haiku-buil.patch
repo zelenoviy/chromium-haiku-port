@@ -1,0 +1,53 @@
+From feabaaeca3d4d38309aa594316f15f95118693c0 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 13:53:41 +0700
+Subject: [PATCH 052/129] Haiku: UA platform #if lines compile on non-Haiku
+ builds
+
+HAIKU_UA_REPORT_HAIKU exists only in Haiku builds; using it inside an
+#if on Linux is an error even behind BUILDFLAG(IS_HAIKU) &&. Use a local
+HAIKU_UA_AS_LINUX() macro that is 0 elsewhere. Found by the 158 Linux
+reference build (linux-ref-158).
+---
+ components/embedder_support/user_agent_utils.cc | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 8a11af8ab91..20132db223f 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -33,6 +33,12 @@
+ 
+ #if BUILDFLAG(IS_HAIKU)
+ #include "build/config/haiku/ua_buildflags.h"
++// Haiku sends the frozen Linux tokens unless haiku_ua_report_haiku is set.
++// A plain macro, so #if lines can use it on every platform: the
++// HAIKU_UA_REPORT_HAIKU buildflag only exists in Haiku builds.
++#define HAIKU_UA_AS_LINUX() (!BUILDFLAG(HAIKU_UA_REPORT_HAIKU))
++#else
++#define HAIKU_UA_AS_LINUX() 0
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -608,8 +614,7 @@ std::string GetPlatformVersion() {
+ 
+ #if BUILDFLAG(IS_WIN)
+   return GetWindowsPlatformVersion();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || \
+-    (BUILDFLAG(IS_HAIKU) && !BUILDFLAG(HAIKU_UA_REPORT_HAIKU))
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || HAIKU_UA_AS_LINUX()
+   return std::string();
+ #else
+ 
+@@ -646,7 +651,7 @@ std::string GetPlatformForUAMetadata() {
+ #else
+   return "Chromium OS";
+ #endif
+-#elif BUILDFLAG(IS_HAIKU) && !BUILDFLAG(HAIKU_UA_REPORT_HAIKU)
++#elif HAIKU_UA_AS_LINUX()
+   return "Linux";
+ #else
+   return std::string(version_info::GetOSType());
+-- 
+2.53.0
+

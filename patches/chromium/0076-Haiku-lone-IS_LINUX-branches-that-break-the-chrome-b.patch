@@ -1,0 +1,127 @@
+From 093f58f29693212538ed429784dfe64b86452b67 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 22:14:08 +0700
+Subject: [PATCH 076/129] Haiku: lone IS_LINUX branches that break the chrome
+ build (stage 6.1 round 3)
+
+IDC_USE_SYSTEM_TITLE_BAR, glic widget resize border and its includes, settings theme strings (grit treats Haiku as
+is_linux, so resetToDefaultTheme does not exist), no ZygoteHost in memory_details (no zygote), device::features
+kWebBluetoothConfirmPairingSupport.
+---
+ chrome/app/chrome_command_ids.h                               | 2 +-
+ chrome/browser/glic/widget/glic_widget.cc                     | 4 ++--
+ chrome/browser/memory_details.cc                              | 3 ++-
+ .../ui/webui/settings/settings_localized_strings_provider.cc  | 4 ++--
+ device/base/features.cc                                       | 4 ++--
+ device/base/features.h                                        | 4 ++--
+ 6 files changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/chrome/app/chrome_command_ids.h b/chrome/app/chrome_command_ids.h
+index 42b425d3445..7c3b52c5b71 100644
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -67,7 +67,7 @@
+ #define IDC_TOGGLE_MULTITASK_MENU       34050
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #define IDC_USE_SYSTEM_TITLE_BAR        34051
+ #endif
+ 
+diff --git a/chrome/browser/glic/widget/glic_widget.cc b/chrome/browser/glic/widget/glic_widget.cc
+index 4863abd2b82..e4a3514e4f9 100644
+--- a/chrome/browser/glic/widget/glic_widget.cc
++++ b/chrome/browser/glic/widget/glic_widget.cc
+@@ -51,7 +51,7 @@
+ #include "ui/views/win/hwnd_util.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #include "chrome/browser/shell_integration_linux.h"
+ #include "chrome/browser/ui/views/frame/opaque_browser_frame_view_layout.h"
+ #endif
+@@ -125,7 +125,7 @@ class GlicFrameView : public views::NativeFrameView {
+ #if BUILDFLAG(IS_WIN)
+     int resize_border = resize_border =
+         display::win::GetScreenWin()->GetSystemMetricsInDIP(SM_CXSIZEFRAME);
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     int resize_border = OpaqueBrowserFrameViewLayout::kFrameBorderThickness;
+ #endif
+     const bool can_resize = GetWidget()->widget_delegate() &&
+diff --git a/chrome/browser/memory_details.cc b/chrome/browser/memory_details.cc
+index 804da894a41..29e74612fc1 100644
+--- a/chrome/browser/memory_details.cc
++++ b/chrome/browser/memory_details.cc
+@@ -341,7 +341,8 @@ void MemoryDetails::CollectChildInfoOnUIThread() {
+           });
+     }
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_ANDROID) && \
++    !BUILDFLAG(IS_HAIKU)  // Haiku has no zygote.
+     if (content::ZygoteHost::GetInstance()->IsZygotePid(process.pid)) {
+       process.process_type = content::PROCESS_TYPE_ZYGOTE;
+     }
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index 8ad22fae78e..c90b91c92cb 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -625,7 +625,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"uiFeatureAlignSide", IDS_SETTINGS_UI_FEATURE_ALIGN_SIDE},
+       {"uiFeatureAlignTop", IDS_SETTINGS_UI_FEATURE_ALIGN_TOP},
+       {"resetToDefault", IDS_SETTINGS_RESET_TO_DEFAULT},
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+       {"gtkTheme", IDS_SETTINGS_GTK_THEME},
+       {"useGtkTheme", IDS_SETTINGS_USE_GTK_THEME},
+       {"qtTheme", IDS_SETTINGS_QT_THEME},
+@@ -633,7 +633,7 @@ void AddAppearanceStrings(content::WebUIDataSource* html_source,
+       {"classicTheme", IDS_SETTINGS_CLASSIC_THEME},
+       {"useClassicTheme", IDS_SETTINGS_USE_CLASSIC_THEME},
+ #endif
+-#if !BUILDFLAG(IS_LINUX)
++#if !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU))
+       {"resetToDefaultTheme", IDS_SETTINGS_RESET_TO_DEFAULT_THEME},
+ #endif
+       {"resetToolbarToDefault", IDS_SETTINGS_RESET_TOOLBAR_TO_DEFAULT},
+diff --git a/device/base/features.cc b/device/base/features.cc
+index 1a155e6f293..dda08081541 100644
+--- a/device/base/features.cc
++++ b/device/base/features.cc
+@@ -18,12 +18,12 @@ BASE_FEATURE(kNewBLEGattSessionHandling, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ namespace features {
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ // Controls whether Web Bluetooth should support confirm-only and confirm-PIN
+ // pairing mode on Win/Linux
+ BASE_FEATURE(kWebBluetoothConfirmPairingSupport,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ #if BUILDFLAG(IS_WIN)
+ // Controls whether to use uncached mode when triggering GATT discovery for
+diff --git a/device/base/features.h b/device/base/features.h
+index a4378969b94..56c706c06d4 100644
+--- a/device/base/features.h
++++ b/device/base/features.h
+@@ -19,9 +19,9 @@ DEVICE_BASE_EXPORT BASE_DECLARE_FEATURE(kNewBLEGattSessionHandling);
+ 
+ namespace features {
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ DEVICE_BASE_EXPORT BASE_DECLARE_FEATURE(kWebBluetoothConfirmPairingSupport);
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ #if BUILDFLAG(IS_WIN)
+ DEVICE_BASE_EXPORT BASE_DECLARE_FEATURE(
+-- 
+2.53.0
+

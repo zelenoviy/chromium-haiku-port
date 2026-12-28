@@ -1,0 +1,546 @@
+From f38a2c3d4ff294b556fbdb2a4ff9fa72eac1a407 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 22:41:28 +0700
+Subject: [PATCH 079/129] Haiku: postponed subsystems link as documented stubs
+ or Haiku-native launchers (stage 6.1 round 4)
+
+platform_util (open via /bin/open), settings proxy page (Network preflet), icon loader (generic icon), removable drives
+(empty list), desktop shortcuts and web app OS integration (upstream web_app_stubs.cc), status tray (none), notification
+bridge (none, message center until BNotification), download progress badge, default browser registration, storage monitor
+(dummy). Each has a docs/deferred.md row.
+---
+ chrome/browser/BUILD.gn                       | 26 ++++++-
+ chrome/browser/download/BUILD.gn              |  4 +
+ .../download/download_status_updater_haiku.cc | 11 +++
+ .../removable_storage_provider_haiku.cc       | 18 +++++
+ chrome/browser/icon_loader_haiku.cc           | 31 ++++++++
+ chrome/browser/notifications/BUILD.gn         |  4 +
+ .../notification_platform_bridge_haiku.cc     | 20 +++++
+ chrome/browser/platform_util_haiku.cc         | 75 +++++++++++++++++++
+ chrome/browser/shell_integration_haiku.cc     | 54 +++++++++++++
+ chrome/browser/shortcuts/BUILD.gn             |  4 +
+ .../shortcuts/shortcut_creator_haiku.cc       | 30 ++++++++
+ chrome/browser/status_icons/BUILD.gn          |  4 +
+ .../browser/status_icons/status_tray_haiku.cc | 13 ++++
+ chrome/browser/ui/webui/settings/BUILD.gn     |  4 +
+ .../ui/webui/settings/settings_utils_haiku.cc | 33 ++++++++
+ chrome/browser/web_applications/BUILD.gn      |  6 ++
+ .../os_integration/web_app_stubs.cc           |  3 +-
+ components/storage_monitor/BUILD.gn           |  2 +-
+ 18 files changed, 338 insertions(+), 4 deletions(-)
+ create mode 100644 chrome/browser/download/download_status_updater_haiku.cc
+ create mode 100644 chrome/browser/extensions/api/image_writer_private/removable_storage_provider_haiku.cc
+ create mode 100644 chrome/browser/icon_loader_haiku.cc
+ create mode 100644 chrome/browser/notifications/notification_platform_bridge_haiku.cc
+ create mode 100644 chrome/browser/platform_util_haiku.cc
+ create mode 100644 chrome/browser/shell_integration_haiku.cc
+ create mode 100644 chrome/browser/shortcuts/shortcut_creator_haiku.cc
+ create mode 100644 chrome/browser/status_icons/status_tray_haiku.cc
+ create mode 100644 chrome/browser/ui/webui/settings/settings_utils_haiku.cc
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 2caeec64a29..e22e389fbde 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -677,7 +677,7 @@ if (!is_android) {
+   }
+ }
+ 
+-if (is_linux) {
++if (is_linux || is_haiku) {
+   source_set("shell_integration_linux") {
+     public = [ "shell_integration_linux.h" ]
+     public_deps = [
+@@ -1899,6 +1899,30 @@ source_set("core") {
+     }
+   }
+ 
++  if (is_haiku) {
++    sources += [
++      "fullscreen_linux.cc",
++      "icon_loader_haiku.cc",
++      "platform_util_haiku.cc",
++      "shell_integration_haiku.cc",
++    ]
++    deps += [
++      ":fullscreen",
++      "//chrome/browser/ui/views/frame:browser_desktop_window_tree_host_linux",
++      "//chrome/browser/ui/views/frame:browser_desktop_window_tree_host_linux_impl",
++      "//chrome/browser/ui/views/frame:browser_frame_view_layout_linux_native",
++      "//chrome/browser/ui/views/frame:browser_frame_view_linux",
++      "//chrome/browser/ui/views/frame:browser_frame_view_linux_native",
++      "//chrome/browser/ui/views/frame:browser_native_widget_aura_linux",
++      "//chrome/browser/ui/views/frame:browser_native_widget_aura_linux_impl",
++      "//chrome/browser/ui/views/frame:picture_in_picture_browser_frame_view_linux",
++      "//ui/linux:linux_ui",
++      "//ui/platform_window",
++      ":shell_integration_linux",
++      "//components/os_crypt/browser:posix_key_provider",
++    ]
++  }
++
+   if (is_linux) {
+     sources += [
+       "chrome_browser_main_extra_parts_linux.cc",
+diff --git a/chrome/browser/download/BUILD.gn b/chrome/browser/download/BUILD.gn
+index 8f852964629..523935fb9f9 100644
+--- a/chrome/browser/download/BUILD.gn
++++ b/chrome/browser/download/BUILD.gn
+@@ -366,6 +366,10 @@ source_set("impl") {
+     deps += [ "//chrome/browser/ui/cocoa" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "download_status_updater_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [ "download_status_updater_linux.cc" ]
+   }
+diff --git a/chrome/browser/download/download_status_updater_haiku.cc b/chrome/browser/download/download_status_updater_haiku.cc
+new file mode 100644
+index 00000000000..4429d4c6bec
+--- /dev/null
++++ b/chrome/browser/download/download_status_updater_haiku.cc
+@@ -0,0 +1,11 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/download/download_status_updater.h"
++
++// Haiku: there is no launcher or taskbar icon with a progress badge to update
++// (a Deskbar replicant is postponed, docs/deferred.md "Download progress in the
++// app icon").
++void DownloadStatusUpdater::UpdateAppIconDownloadProgress(
++    download::DownloadItem* download) {}
+diff --git a/chrome/browser/extensions/api/image_writer_private/removable_storage_provider_haiku.cc b/chrome/browser/extensions/api/image_writer_private/removable_storage_provider_haiku.cc
+new file mode 100644
+index 00000000000..1e83d73beb9
+--- /dev/null
++++ b/chrome/browser/extensions/api/image_writer_private/removable_storage_provider_haiku.cc
+@@ -0,0 +1,18 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/memory/scoped_refptr.h"
++#include "chrome/browser/extensions/api/image_writer_private/removable_storage_provider.h"
++
++namespace extensions {
++
++// Haiku: listing removable drives (BDiskDeviceRoster) is postponed; the image
++// writer extension API sees no devices (docs/deferred.md "Image writer removable
++// drives").
++// static
++scoped_refptr<StorageDeviceList> RemovableStorageProvider::PopulateDeviceList() {
++  return base::MakeRefCounted<StorageDeviceList>();
++}
++
++}  // namespace extensions
+diff --git a/chrome/browser/icon_loader_haiku.cc b/chrome/browser/icon_loader_haiku.cc
+new file mode 100644
+index 00000000000..1883ecd2840
+--- /dev/null
++++ b/chrome/browser/icon_loader_haiku.cc
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/functional/bind.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/icon_loader.h"
++#include "ui/gfx/image/image.h"
++
++// Haiku: native file-type icons (BMimeType::GetIcon) are postponed to the BeAPI
++// stage; until then every file gets the generic icon the callers fall back to
++// when the image is empty (docs/deferred.md "IconLoader file-type icons").
++
++// static
++IconLoader::IconGroup IconLoader::GroupForFilepath(
++    const base::FilePath& file_path) {
++  return file_path.Extension();
++}
++
++// static
++scoped_refptr<base::TaskRunner> IconLoader::GetReadIconTaskRunner() {
++  return base::ThreadPool::CreateSequencedTaskRunner(
++      {base::MayBlock(), base::TaskPriority::USER_VISIBLE});
++}
++
++void IconLoader::ReadIcon() {
++  target_task_runner_->PostTask(
++      FROM_HERE,
++      base::BindOnce(std::move(callback_), gfx::Image(), group_));
++  delete this;
++}
+diff --git a/chrome/browser/notifications/BUILD.gn b/chrome/browser/notifications/BUILD.gn
+index e382933576d..ccd77eabe65 100644
+--- a/chrome/browser/notifications/BUILD.gn
++++ b/chrome/browser/notifications/BUILD.gn
+@@ -327,6 +327,10 @@ source_set("impl") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "notification_platform_bridge_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     if (use_dbus) {
+       sources += [ "notification_platform_bridge_linux.cc" ]
+diff --git a/chrome/browser/notifications/notification_platform_bridge_haiku.cc b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+new file mode 100644
+index 00000000000..7ade84cb7e7
+--- /dev/null
++++ b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/notifications/notification_platform_bridge.h"
++
++// Haiku: no native notification bridge yet. CanHandleType() is false, so the
++// display service shows Chrome's own message-center popups. The native bridge
++// (BNotification) is stage 6.2 of the port plan.
++
++// static
++std::unique_ptr<NotificationPlatformBridge> NotificationPlatformBridge::Create() {
++  return nullptr;
++}
++
++// static
++bool NotificationPlatformBridge::CanHandleType(
++    NotificationHandler::Type notification_type) {
++  return false;
++}
+diff --git a/chrome/browser/platform_util_haiku.cc b/chrome/browser/platform_util_haiku.cc
+new file mode 100644
+index 00000000000..62062fb893b
+--- /dev/null
++++ b/chrome/browser/platform_util_haiku.cc
+@@ -0,0 +1,75 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/platform_util.h"
++#include "chrome/browser/platform_util_internal.h"
++#include "content/public/browser/browser_thread.h"
++#include "url/gurl.h"
++
++using content::BrowserThread;
++
++namespace platform_util {
++
++namespace {
++
++// Haiku's /bin/open hands a file, folder or URL to the application registered
++// for its type (Tracker for folders, the default browser for URLs).
++void Open(const base::FilePath& working_directory, const std::string& target) {
++  base::LaunchOptions options;
++  options.current_directory = working_directory;
++  base::Process process =
++      base::LaunchProcess(std::vector<std::string>{"open", target}, options);
++  if (process.IsValid()) {
++    // Wait for the child on a worker so it does not stay a zombie.
++    base::ThreadPool::PostTask(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(
++            [](base::Process process) {
++              int exit_code;
++              process.WaitForExit(&exit_code);
++            },
++            std::move(process)));
++  }
++}
++
++}  // namespace
++
++namespace internal {
++
++void PlatformOpenVerifiedItem(const base::FilePath& path, OpenItemType type) {
++  switch (type) {
++    case OPEN_FILE:
++      Open(path.DirName(), path.value());
++      break;
++    case OPEN_FOLDER:
++      // As on Linux: open "." from inside the directory, so the target can only
++      // be a directory.
++      Open(path, ".");
++      break;
++  }
++}
++
++}  // namespace internal
++
++// Tracker cannot be told over /bin/open to select the file, so this opens the
++// containing folder (docs/deferred.md "Platform util: reveal file in Tracker").
++void ShowItemInFolder(Profile*, const base::FilePath& full_path) {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  Open(full_path.DirName(), ".");
++}
++
++void OpenExternal(const GURL& url) {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  Open(base::FilePath(), url.spec());
++}
++
++}  // namespace platform_util
+diff --git a/chrome/browser/shell_integration_haiku.cc b/chrome/browser/shell_integration_haiku.cc
+new file mode 100644
+index 00000000000..53e0a77fda6
+--- /dev/null
++++ b/chrome/browser/shell_integration_haiku.cc
+@@ -0,0 +1,54 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++
++#include "chrome/browser/shell_integration.h"
++#include "url/gurl.h"
++
++// Haiku: default browser / URL handler registration is postponed (native way:
++// the application's supported types and the preferred application of the
++// "Preferred Applications" preflet; docs/deferred.md "Default browser and URL
++// handler registration"). Chrome sees "state unknown, cannot set", so the
++// settings page does not offer the button.
++namespace shell_integration {
++
++bool SetAsDefaultBrowser() {
++  return false;
++}
++
++bool SetAsDefaultClientForScheme(const std::string& scheme) {
++  return false;
++}
++
++std::u16string GetApplicationNameForScheme(const GURL& url) {
++  return std::u16string();
++}
++
++DefaultWebClientState GetDefaultBrowser() {
++  return UNKNOWN_DEFAULT;
++}
++
++bool IsFirefoxDefaultBrowser() {
++  return false;
++}
++
++DefaultWebClientState IsDefaultClientForScheme(const std::string& scheme) {
++  return UNKNOWN_DEFAULT;
++}
++
++std::string GetDirectLaunchUrlScheme() {
++  return "chromium";
++}
++
++namespace internal {
++
++DefaultWebClientSetPermission GetPlatformSpecificDefaultWebClientSetPermission(
++    WebClientSetMethod method) {
++  return SET_DEFAULT_NOT_ALLOWED;
++}
++
++}  // namespace internal
++
++}  // namespace shell_integration
+diff --git a/chrome/browser/shortcuts/BUILD.gn b/chrome/browser/shortcuts/BUILD.gn
+index 2eb058cd724..e1164f9b2a4 100644
+--- a/chrome/browser/shortcuts/BUILD.gn
++++ b/chrome/browser/shortcuts/BUILD.gn
+@@ -75,6 +75,10 @@ source_set("shortcuts") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "shortcut_creator_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [
+       "linux_xdg_wrapper.h",
+diff --git a/chrome/browser/shortcuts/shortcut_creator_haiku.cc b/chrome/browser/shortcuts/shortcut_creator_haiku.cc
+new file mode 100644
+index 00000000000..6519f81c36f
+--- /dev/null
++++ b/chrome/browser/shortcuts/shortcut_creator_haiku.cc
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/shortcuts/shortcut_creator.h"
++
++namespace shortcuts {
++
++// Haiku: desktop shortcuts need a native way (a Desktop link or a BRoster
++// launcher); postponed, see docs/deferred.md "Desktop shortcuts and web app OS
++// integration". The result is reported as an error.
++void CreateShortcutOnUserDesktop(ShortcutMetadata shortcut_metadata,
++                                 ShortcutCreatorCallback complete) {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(std::move(complete), base::FilePath(),
++                                ShortcutCreatorResult::kError));
++}
++
++scoped_refptr<base::SequencedTaskRunner> GetShortcutsTaskRunner() {
++  return base::ThreadPool::CreateSequencedTaskRunner(
++      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++       base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
++}
++
++}  // namespace shortcuts
+diff --git a/chrome/browser/status_icons/BUILD.gn b/chrome/browser/status_icons/BUILD.gn
+index 77b3f32b691..867881d66c7 100644
+--- a/chrome/browser/status_icons/BUILD.gn
++++ b/chrome/browser/status_icons/BUILD.gn
+@@ -32,6 +32,10 @@ source_set("impl") {
+     "//ui/gfx",
+   ]
+ 
++  if (is_haiku) {
++    sources += [ "status_tray_haiku.cc" ]
++  }
++
+   if (!is_android) {
+     sources += [ "desktop_notification_balloon.cc" ]
+     deps += [
+diff --git a/chrome/browser/status_icons/status_tray_haiku.cc b/chrome/browser/status_icons/status_tray_haiku.cc
+new file mode 100644
+index 00000000000..c05f71e4056
+--- /dev/null
++++ b/chrome/browser/status_icons/status_tray_haiku.cc
+@@ -0,0 +1,13 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <memory>
++
++#include "chrome/browser/status_icons/status_tray.h"
++
++// Haiku: no status tray (a Deskbar replicant is postponed, docs/deferred.md
++// "Status tray icon"). BrowserProcessImpl::status_tray() returns null then.
++std::unique_ptr<StatusTray> StatusTray::Create() {
++  return nullptr;
++}
+diff --git a/chrome/browser/ui/webui/settings/BUILD.gn b/chrome/browser/ui/webui/settings/BUILD.gn
+index 6714e3a7085..09c97dbd1f2 100644
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -401,6 +401,10 @@ source_set("impl") {
+     deps += [ "//chrome/browser/win" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "settings_utils_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [ "settings_utils_linux.cc" ]
+     deps += [
+diff --git a/chrome/browser/ui/webui/settings/settings_utils_haiku.cc b/chrome/browser/ui/webui/settings/settings_utils_haiku.cc
+new file mode 100644
+index 00000000000..ce9e39b3f0a
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/settings_utils_haiku.cc
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/ui/webui/settings/settings_utils.h"
++
++namespace settings_utils {
++
++// Haiku has one Network preferences app for all network settings, including
++// proxies.
++void ShowNetworkProxySettings(content::WebContents* web_contents) {
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock()}, base::BindOnce([] {
++        base::LaunchOptions options;
++        base::Process process = base::LaunchProcess(
++            std::vector<std::string>{"open", "/boot/system/preferences/Network"},
++            options);
++        int exit_code;
++        if (process.IsValid()) {
++          process.WaitForExit(&exit_code);
++        }
++      }));
++}
++
++}  // namespace settings_utils
+diff --git a/chrome/browser/web_applications/BUILD.gn b/chrome/browser/web_applications/BUILD.gn
+index f425014b4e0..0abc9c9def0 100644
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -453,6 +453,12 @@ source_set("web_applications") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    # Haiku has no web app OS integration yet (docs/deferred.md "Desktop shortcuts and
++    # web app OS integration"); upstream's stubs file gives the no-op API.
++    sources += [ "os_integration/web_app_stubs.cc" ]
++  }
++
+   if (is_linux) {
+     # Desktop linux, doesn't count ChromeOS.
+     sources += [
+diff --git a/chrome/browser/web_applications/os_integration/web_app_stubs.cc b/chrome/browser/web_applications/os_integration/web_app_stubs.cc
+index b0d7706507e..a4b5e0fb312 100644
+--- a/chrome/browser/web_applications/os_integration/web_app_stubs.cc
++++ b/chrome/browser/web_applications/os_integration/web_app_stubs.cc
+@@ -39,9 +39,8 @@ void UnregisterFileHandlersWithOs(const webapps::AppId& app_id,
+ namespace internals {
+ 
+ void RegisterRunOnOsLogin(const ShortcutInfo& shortcut_info,
+-                          CreateShortcutsCallback callback) {
++                          ResultCallback callback) {
+   NOTIMPLEMENTED();
+-  return false;
+ }
+ 
+ bool UnregisterRunOnOsLogin(const std::string& app_id,
+diff --git a/components/storage_monitor/BUILD.gn b/components/storage_monitor/BUILD.gn
+index cf0dd936c6c..8a15012524b 100644
+--- a/components/storage_monitor/BUILD.gn
++++ b/components/storage_monitor/BUILD.gn
+@@ -65,7 +65,7 @@ component("storage_monitor") {
+       ]
+       deps += [ "//services/device/public/mojom" ]
+     }
+-  } else if (is_linux) {
++  } else if (is_linux || is_haiku) {
+     if (use_udev) {
+       sources += [
+         "mtab_watcher_linux.cc",
+-- 
+2.53.0
+

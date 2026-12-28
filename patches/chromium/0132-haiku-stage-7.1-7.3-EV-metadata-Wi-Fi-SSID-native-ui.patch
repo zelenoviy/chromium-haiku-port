@@ -1,0 +1,866 @@
+From b92eb35a91af1310a1cf915ac878f4ea50299541 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 24 Dec 2026 16:58:31 +0700
+Subject: [PATCH] haiku: stage 7.1-7.3 EV metadata, Wi-Fi SSID, native
+ ui_color() theme, BFilePanel filter/Upload, notification exit close &
+ progress throttle (API v8)
+
+---
+ .../browser/media/router/discovery/BUILD.gn   |   1 +
+ .../discovery_network_list_wifi_haiku.cc      |  22 +++-
+ .../notification_platform_bridge_haiku.cc     |  63 ++++++++-
+ .../notification_platform_bridge_haiku.h      |   5 +
+ net/cert/ev_root_ca_metadata.h                |   2 +-
+ ui/haiku_native/BUILD.gn                      |   2 +
+ ui/haiku_native/haiku_m3_unittest.cc          |   2 +-
+ ui/haiku_native/haiku_native.cc               |  20 +++
+ ui/haiku_native/haiku_native.h                |   9 ++
+ ui/haiku_native/haiku_native_api.h            |  61 ++++++++-
+ ui/haiku_native/haiku_popup_unittest.cc       |   2 +-
+ ui/haiku_native/haiku_theme_unittest.cc       | 123 ++++++++++++++++++
+ ui/native_theme/BUILD.gn                      |   8 ++
+ ui/native_theme/DEPS                          |   1 +
+ ui/native_theme/os_settings_provider.cc       |   2 +
+ ui/native_theme/os_settings_provider.h        |   3 +
+ ui/native_theme/os_settings_provider_haiku.cc | 104 +++++++++++++++
+ ui/native_theme/os_settings_provider_haiku.h  |  46 +++++++
+ ui/ozone/platform/haiku/haiku_ime.cc          |   5 +
+ ui/shell_dialogs/select_file_dialog_haiku.cc  |  39 +++++-
+ 20 files changed, 502 insertions(+), 18 deletions(-)
+ create mode 100644 ui/haiku_native/haiku_theme_unittest.cc
+ create mode 100644 ui/native_theme/os_settings_provider_haiku.cc
+ create mode 100644 ui/native_theme/os_settings_provider_haiku.h
+
+diff --git a/chrome/browser/media/router/discovery/BUILD.gn b/chrome/browser/media/router/discovery/BUILD.gn
+index 09f08886965..d3d79f4457b 100644
+--- a/chrome/browser/media/router/discovery/BUILD.gn
++++ b/chrome/browser/media/router/discovery/BUILD.gn
+@@ -87,6 +87,7 @@ static_library("discovery") {
+ 
+   if (is_haiku) {
+     sources += [ "discovery_network_list_wifi_haiku.cc" ]
++    deps += [ "//ui/haiku_native" ]
+   }
+ 
+   if (is_chromeos) {
+diff --git a/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc b/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc
+index 167d4d65a9f..5a18004f153 100644
+--- a/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc
++++ b/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc
+@@ -7,14 +7,28 @@
+ #include <string_view>
+ 
+ #include "chrome/browser/media/router/discovery/discovery_network_list_wifi.h"
++#include "ui/haiku_native/haiku_native.h"
+ 
+ namespace media_router {
+ 
+-// Haiku: Wi-Fi SSID lookup is postponed (the port's docs/deferred.md "Media
+-// Router Wi-Fi SSID"); the native way is BNetworkDevice::GetNextAssociatedNetwork
+-// (libbnetapi). Without it the network id falls back to the MAC address, as
+-// for wired interfaces.
++// Queries the associated Wi-Fi SSID for |if_name| via Haiku's libbnetapi
++// (BNetworkDevice::GetNextAssociatedNetwork) inside libchromium_haiku_native.so
++// (API v8). Returns std::nullopt when |if_name| is not a wireless interface, is
++// not associated, or the shim is unavailable (falling back to MAC address).
+ std::optional<std::string> MaybeGetWifiSSID(std::string_view if_name) {
++  if (if_name.empty()) {
++    return std::nullopt;
++  }
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_wifi_ssid(api)) {
++    return std::nullopt;
++  }
++  std::string name(if_name);
++  char ssid[64] = {};
++  if (api->wifi_ssid_for_interface(name.c_str(), ssid, sizeof(ssid)) == 0 &&
++      ssid[0] != '\0') {
++    return std::string(ssid);
++  }
+   return std::nullopt;
+ }
+ 
+diff --git a/chrome/browser/notifications/notification_platform_bridge_haiku.cc b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+index 15ffd804280..64ff30b36b1 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_haiku.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+@@ -150,6 +150,13 @@ NotificationPlatformBridgeHaiku::~NotificationPlatformBridgeHaiku() {
+   if (hn_has_notify_click(api_)) {
+     api_->notify_set_click_handler(nullptr, nullptr);
+   }
++  // Dismiss any lingering native notifications on browser shutdown.
++  for (const auto& [message_id, entry] : entries_) {
++    if (!entry.in_message_center) {
++      api_->notify_close(group_.c_str(), message_id.c_str());
++    }
++  }
++  entries_.clear();
+ }
+ 
+ void NotificationPlatformBridgeHaiku::OnClick(const std::string& message_id) {
+@@ -204,11 +211,39 @@ void NotificationPlatformBridgeHaiku::Display(
+     if (it != entries_.end() && it->second.in_message_center) {
+       message_center_->Close(profile, notification.id());
+     }
+-    task_runner_->PostTask(
+-        FROM_HERE,
+-        base::BindOnce(&ShowOnPool, api_,
+-                       MakeHaikuNotificationData(notification, message_id,
+-                                                 group_)));
++    bool should_show = true;
++    const base::TimeTicks now = base::TimeTicks::Now();
++    if (notification.type() == message_center::NOTIFICATION_TYPE_PROGRESS) {
++      const int progress = notification.progress();
++      if (was_native && it->second.last_progress >= 0) {
++        const bool boundary = (progress <= 0 || progress >= 100);
++        const bool stepped = std::abs(progress - it->second.last_progress) >= 20;
++        const bool timed_out =
++            (now - it->second.last_progress_time) >= base::Seconds(5);
++        const bool text_changed =
++            (notification.title() != it->second.last_title ||
++             notification.message() != it->second.last_message);
++        should_show = boundary || stepped || timed_out || text_changed;
++      }
++      if (should_show) {
++        entry.last_progress = progress;
++        entry.last_progress_time = now;
++        entry.last_title = notification.title();
++        entry.last_message = notification.message();
++      } else {
++        entry.last_progress = it->second.last_progress;
++        entry.last_progress_time = it->second.last_progress_time;
++        entry.last_title = it->second.last_title;
++        entry.last_message = it->second.last_message;
++      }
++    }
++    if (should_show) {
++      task_runner_->PostTask(
++          FROM_HERE,
++          base::BindOnce(&ShowOnPool, api_,
++                         MakeHaikuNotificationData(notification, message_id,
++                                                   group_)));
++    }
+   }
+   entries_[message_id] = std::move(entry);
+ }
+@@ -282,13 +317,27 @@ void NotificationPlatformBridgeHaiku::SetReadyCallback(
+ void NotificationPlatformBridgeHaiku::DisplayServiceShutDown(
+     Profile* profile) {
+   if (!profile) {
++    for (const auto& [message_id, entry] : entries_) {
++      if (!entry.in_message_center) {
++        task_runner_->PostTask(
++            FROM_HERE, base::BindOnce(&CloseOnPool, api_, group_, message_id));
++      }
++    }
+     entries_.clear();
+     return;
+   }
+   const std::string profile_id = GetProfileId(profile);
+   const bool incognito = profile->IsOffTheRecord();
+   std::erase_if(entries_, [&](const auto& item) {
+-    return item.second.profile_id == profile_id &&
+-           item.second.incognito == incognito;
++    if (item.second.profile_id == profile_id &&
++        item.second.incognito == incognito) {
++      if (!item.second.in_message_center) {
++        task_runner_->PostTask(
++            FROM_HERE,
++            base::BindOnce(&CloseOnPool, api_, group_, item.first));
++      }
++      return true;
++    }
++    return false;
+   });
+ }
+diff --git a/chrome/browser/notifications/notification_platform_bridge_haiku.h b/chrome/browser/notifications/notification_platform_bridge_haiku.h
+index c97c42ca25c..a2293a4abc8 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_haiku.h
++++ b/chrome/browser/notifications/notification_platform_bridge_haiku.h
+@@ -13,6 +13,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "chrome/browser/notifications/notification_platform_bridge.h"
+ #include "url/gurl.h"
+ 
+@@ -62,6 +63,10 @@ class NotificationPlatformBridgeHaiku : public NotificationPlatformBridge {
+     GURL origin;
+     NotificationHandler::Type type = NotificationHandler::Type::MAX;
+     bool in_message_center = false;
++    int last_progress = -1;
++    base::TimeTicks last_progress_time;
++    std::u16string last_title;
++    std::u16string last_message;
+   };
+ 
+   // The user clicked the native notification |message_id| (UI thread).
+diff --git a/net/cert/ev_root_ca_metadata.h b/net/cert/ev_root_ca_metadata.h
+index b7ea9eb9c0f..73f3a583c31 100644
+--- a/net/cert/ev_root_ca_metadata.h
++++ b/net/cert/ev_root_ca_metadata.h
+@@ -17,7 +17,7 @@
+ #include "net/cert/x509_certificate.h"
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || \
+-    BUILDFLAG(IS_MAC) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_MAC) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+ // When not defined, the EVRootCAMetadata singleton is a dumb placeholder
+ // implementation that will fail all EV lookup operations.
+ #define PLATFORM_USES_CHROMIUM_EV_METADATA
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index c8dfa0a6005..7953357be82 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -34,6 +34,7 @@ test("haiku_native_unittests") {
+     "haiku_m4_unittest.cc",
+     "haiku_m4b_unittest.cc",
+     "haiku_popup_unittest.cc",
++    "haiku_theme_unittest.cc",
+     "select_file_dialog_haiku_unittest.cc",
+   ]
+   # haiku_input.cc is already in //ui/ozone/platform/haiku:haiku, which this
+@@ -52,6 +53,7 @@ test("haiku_native_unittests") {
+     "//ui/ozone/platform/haiku",
+     "//ui/ozone/platform/haiku:ui_test_support",
+     "//ui/platform_window",
++    "//ui/native_theme",
+     "//ui/shell_dialogs",
+     "//ui/base",
+     "//ui/base:test_support",
+diff --git a/ui/haiku_native/haiku_m3_unittest.cc b/ui/haiku_native/haiku_m3_unittest.cc
+index efcc356604f..cacb0574ea6 100644
+--- a/ui/haiku_native/haiku_m3_unittest.cc
++++ b/ui/haiku_native/haiku_m3_unittest.cc
+@@ -174,7 +174,7 @@ TEST(HaikuM3Test, DropMimeKind) {
+ 
+ TEST(HaikuM3Test, AbiVersion4Layout) {
+   EXPECT_EQ(4, HN_WINDOW_API_VERSION);
+-  EXPECT_EQ(7, HN_API_VERSION);
++  EXPECT_EQ(8, HN_API_VERSION);
+   EXPECT_GT(offsetof(hn_window_api, screen_watch),
+             offsetof(hn_window_api, window_create_ex));
+   EXPECT_GT(offsetof(hn_window_event, ime_opcode),
+diff --git a/ui/haiku_native/haiku_native.cc b/ui/haiku_native/haiku_native.cc
+index 1f42930e40a..6745527dc7b 100644
+--- a/ui/haiku_native/haiku_native.cc
++++ b/ui/haiku_native/haiku_native.cc
+@@ -15,6 +15,8 @@
+ #include "base/base_paths.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/no_destructor.h"
+ #include "base/logging.h"
+ #include "base/path_service.h"
+ 
+@@ -90,4 +92,22 @@ void SetLoadDisabledForTesting(bool disabled) {
+   g_load_disabled_for_testing.store(disabled);
+ }
+ 
++namespace {
++base::RepeatingClosure& ColorsChangedCallbackStorage() {
++  static base::NoDestructor<base::RepeatingClosure> cb;
++  return *cb;
++}
++}  // namespace
++
++void SetColorsChangedCallback(base::RepeatingClosure cb) {
++  ColorsChangedCallbackStorage() = std::move(cb);
++}
++
++void NotifyColorsChanged() {
++  auto& cb = ColorsChangedCallbackStorage();
++  if (cb) {
++    cb.Run();
++  }
++}
++
+ }  // namespace haiku_native
+diff --git a/ui/haiku_native/haiku_native.h b/ui/haiku_native/haiku_native.h
+index 72dfefdc9a2..57c46f275bf 100644
+--- a/ui/haiku_native/haiku_native.h
++++ b/ui/haiku_native/haiku_native.h
+@@ -6,6 +6,7 @@
+ #define UI_HAIKU_NATIVE_HAIKU_NATIVE_H_
+ 
+ #include "base/component_export.h"
++#include "base/functional/callback_forward.h"
+ #include "ui/haiku_native/haiku_native_api.h"
+ 
+ namespace haiku_native {
+@@ -29,6 +30,14 @@ COMPONENT_EXPORT(HAIKU_NATIVE) void SetApiForTesting(const hn_api* api);
+ // still finds lib/libchromium_haiku_native.so next to the test binary.
+ COMPONENT_EXPORT(HAIKU_NATIVE) void SetLoadDisabledForTesting(bool disabled);
+ 
++// Registers a callback invoked on the UI thread when Haiku broadcasts
++// B_COLORS_UPDATED (Appearance color change).
++COMPONENT_EXPORT(HAIKU_NATIVE)
++void SetColorsChangedCallback(base::RepeatingClosure cb);
++
++// Dispatches the registered B_COLORS_UPDATED callback, if any.
++COMPONENT_EXPORT(HAIKU_NATIVE) void NotifyColorsChanged();
++
+ }  // namespace haiku_native
+ 
+ #endif  // UI_HAIKU_NATIVE_HAIKU_NATIVE_H_
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 3117d3a6244..5b414b6824e 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -36,7 +36,7 @@ extern "C" {
+  * older library keeps the older services working. Do not ask get_api() for
+  * HN_API_VERSION from Chromium's Load(): an older shim would return NULL and
+  * Wayland file panels would break. The native platform checks hn_has_window(). */
+-#define HN_API_VERSION 7
++#define HN_API_VERSION 8
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -77,6 +77,18 @@ typedef struct hn_file_request {
+    * AcceleratedWidget of the owning HaikuWindow. The shim uses subset
+    * modality only when that id is a live window in its registry. */
+   uint32_t parent_widget;
++  /* ---- stage 7.3 (API v8). Appended; shim checks struct_size. ---- */
++  /* Optional label for the default (accept) button, e.g. "Upload" for
++   * SELECT_UPLOAD_FOLDER. NULL/empty keeps BFilePanel's default label. */
++  const char* accept_label;
++  /* Optional display labels for each entry in |ext_groups| (same length
++   * |ext_group_count|). NULL entries fall back to formatted extensions. */
++  const char* const* ext_group_labels;
++  /* Non-zero to offer an "All Files" option in the type filter menu. */
++  int include_all_files;
++  /* 0-based initial group index (-1 or >= ext_group_count selects "All Files"
++   * when |include_all_files| is non-zero). */
++  int initial_ext_group;
+ } hn_file_request;
+ 
+ enum hn_key_status {
+@@ -191,6 +203,7 @@ enum hn_window_event_kind {
+   HN_WINDOW_EVENT_IME_STOPPED = 18,
+   HN_WINDOW_EVENT_SCREEN_CHANGED = 19,
+   HN_WINDOW_EVENT_FONTS_CHANGED = 20,
++  HN_WINDOW_EVENT_COLORS_CHANGED = 21,
+ };
+ 
+ /* One MIME payload. Pointers are valid only during the shim callback. */
+@@ -229,6 +242,24 @@ typedef struct hn_font_settings {
+   uint8_t valid;           /* 1 if queried from app_server/libbe */
+ } hn_font_settings;
+ 
++/* Haiku system UI colors queried via ui_color() (stage 7.2, API v8).
++ * All color fields are packed 0xAARRGGBB (SkColor / ARGB). */
++typedef struct hn_system_colors {
++  uint32_t struct_size;
++  int valid;                    /* 1 if ui_color() succeeded (be_app ready) */
++  uint32_t panel_background;    /* B_PANEL_BACKGROUND_COLOR */
++  uint32_t panel_text;          /* B_PANEL_TEXT_COLOR */
++  uint32_t document_background; /* B_DOCUMENT_BACKGROUND_COLOR */
++  uint32_t document_text;       /* B_DOCUMENT_TEXT_COLOR */
++  uint32_t control_background;  /* B_CONTROL_BACKGROUND_COLOR */
++  uint32_t control_text;        /* B_CONTROL_TEXT_COLOR */
++  uint32_t control_highlight;   /* B_CONTROL_HIGHLIGHT_COLOR */
++  uint32_t navigation_base;     /* B_NAVIGATION_BASE_COLOR */
++  uint32_t window_tab;          /* B_WINDOW_TAB_COLOR */
++  uint32_t link_text;           /* B_LINK_TEXT_COLOR */
++  uint32_t scroll_bar_thumb;    /* B_SCROLL_BAR_THUMB_COLOR */
++} hn_system_colors;
++
+ typedef struct hn_screen_info {
+   uint32_t struct_size;
+   int32_t index;
+@@ -690,6 +721,18 @@ typedef struct hn_api {
+                        int32_t size,
+                        uint8_t* out_bgra,
+                        uint32_t* inout_len);
++
++  /* ---- version 8 (stage 7.1-7.2: Wi-Fi SSID & native system colors) ---- */
++  /* Queries the associated Wi-Fi SSID for network interface |if_name| via
++   * BNetworkDevice::GetNextAssociatedNetwork (libbnetapi). Returns 0 on
++   * success (writes NUL-terminated UTF-8 SSID to |out|), 1 if not wireless or
++   * not associated, 2 on error or buffer too small. Safe on any thread. */
++  int (*wifi_ssid_for_interface)(const char* if_name,
++                                 char* out,
++                                 size_t out_size);
++  /* Queries Haiku system colors via ui_color(). Returns 0 and sets out->valid=1
++   * when app_server/be_app is ready; non-zero with out->valid=0 otherwise. */
++  int (*system_colors_get)(hn_system_colors* out);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -841,6 +884,22 @@ static inline int32_t hn_pointer_button_diff(int kind, int32_t new_buttons,
+   return changed;
+ }
+ 
++/* 1 if |api| has the version-8 Wi-Fi SSID member. */
++static inline int hn_has_wifi_ssid(const hn_api* api) {
++  return api != NULL && api->version >= 8 &&
++         api->struct_size >= offsetof(hn_api, wifi_ssid_for_interface) +
++                                 sizeof(api->wifi_ssid_for_interface) &&
++         api->wifi_ssid_for_interface != NULL;
++}
++
++/* 1 if |api| has the version-8 system_colors_get member. */
++static inline int hn_has_system_colors(const hn_api* api) {
++  return api != NULL && api->version >= 8 &&
++         api->struct_size >= offsetof(hn_api, system_colors_get) +
++                                 sizeof(api->system_colors_get) &&
++         api->system_colors_get != NULL;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+diff --git a/ui/haiku_native/haiku_popup_unittest.cc b/ui/haiku_native/haiku_popup_unittest.cc
+index d721a8d9f14..444b005b5ae 100644
+--- a/ui/haiku_native/haiku_popup_unittest.cc
++++ b/ui/haiku_native/haiku_popup_unittest.cc
+@@ -134,7 +134,7 @@ TEST(HaikuPopupTest, OutsidePressDismissesCaptureUnlessClickIsOnSubmenu) {
+ 
+ TEST(HaikuPopupTest, WindowApiAndFileRequestStayBackwardCompatible) {
+   EXPECT_EQ(4, HN_WINDOW_API_VERSION);
+-  EXPECT_EQ(7, HN_API_VERSION);
++  EXPECT_EQ(8, HN_API_VERSION);
+   // A v1 request ends at parent_hint. parent_widget sits after that, so an
+   // old struct_size does not cover the new field.
+   hn_file_request request = {};
+diff --git a/ui/haiku_native/haiku_theme_unittest.cc b/ui/haiku_native/haiku_theme_unittest.cc
+new file mode 100644
+index 00000000000..d03286e23eb
+--- /dev/null
++++ b/ui/haiku_native/haiku_theme_unittest.cc
+@@ -0,0 +1,123 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/native_theme/os_settings_provider_haiku.h"
++
++#include "base/test/bind.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/native_theme/native_theme.h"
++
++namespace ui {
++namespace {
++
++hn_system_colors g_fake_colors = {};
++
++int FakeSystemColorsGet(hn_system_colors* out) {
++  if (!out || out->struct_size < sizeof(hn_system_colors)) {
++    return 2;
++  }
++  *out = g_fake_colors;
++  return g_fake_colors.valid ? 0 : 1;
++}
++
++hn_api MakeFakeApi() {
++  hn_api api = {};
++  api.struct_size = sizeof(hn_api);
++  api.version = HN_API_VERSION;
++  api.system_colors_get = &FakeSystemColorsGet;
++  return api;
++}
++
++hn_system_colors MakeLightColors() {
++  hn_system_colors c = {};
++  c.struct_size = sizeof(c);
++  c.valid = 1;
++  c.panel_background = SkColorSetRGB(216, 216, 216);
++  c.panel_text = SkColorSetRGB(0, 0, 0);
++  c.document_background = SkColorSetRGB(255, 255, 255);
++  c.document_text = SkColorSetRGB(0, 0, 0);
++  c.control_background = SkColorSetRGB(245, 245, 245);
++  c.control_text = SkColorSetRGB(0, 0, 0);
++  c.control_highlight = SkColorSetRGB(102, 152, 203);
++  c.navigation_base = SkColorSetRGB(163, 184, 204);
++  c.window_tab = SkColorSetRGB(255, 203, 0);
++  c.link_text = SkColorSetRGB(51, 102, 152);
++  c.scroll_bar_thumb = SkColorSetRGB(190, 190, 190);
++  return c;
++}
++
++hn_system_colors MakeDarkColors() {
++  hn_system_colors c = MakeLightColors();
++  c.panel_background = SkColorSetRGB(36, 36, 36);
++  c.panel_text = SkColorSetRGB(230, 230, 230);
++  c.document_background = SkColorSetRGB(24, 24, 24);
++  c.document_text = SkColorSetRGB(240, 240, 240);
++  c.control_background = SkColorSetRGB(52, 52, 52);
++  c.control_highlight = SkColorSetRGB(80, 130, 200);
++  return c;
++}
++
++TEST(HaikuThemeTest, LightAndDarkDetectionAndLiveRefresh) {
++  hn_api fake_api = MakeFakeApi();
++  g_fake_colors = MakeLightColors();
++  haiku_native::SetApiForTesting(&fake_api);
++
++  OsSettingsProviderHaiku provider(OsSettingsProvider::PriorityLevel::kTesting);
++  EXPECT_EQ(provider.PreferredColorScheme(),
++            NativeTheme::PreferredColorScheme::kLight);
++  EXPECT_EQ(provider.AccentColor(), SkColorSetRGB(102, 152, 203));
++  EXPECT_EQ(provider.Color(OsSettingsProvider::ColorId::kWindow),
++            SkColorSetRGB(255, 255, 255));
++  EXPECT_EQ(provider.Color(OsSettingsProvider::ColorId::kWindowText),
++            SkColorSetRGB(0, 0, 0));
++  EXPECT_EQ(provider.Color(OsSettingsProvider::ColorId::kButtonFace),
++            SkColorSetRGB(245, 245, 245));
++  EXPECT_EQ(provider.Color(OsSettingsProvider::ColorId::kScrollbar),
++            SkColorSetRGB(190, 190, 190));
++
++  int notify_count = 0;
++  auto sub = OsSettingsProvider::RegisterOsSettingsChangedCallback(
++      base::BindLambdaForTesting([&](bool force_notify) {
++        if (force_notify) {
++          ++notify_count;
++        }
++      }));
++
++  // Simulate B_COLORS_UPDATED switching to a dark Appearance theme.
++  g_fake_colors = MakeDarkColors();
++  haiku_native::NotifyColorsChanged();
++  EXPECT_EQ(notify_count, 1);
++  EXPECT_EQ(provider.PreferredColorScheme(),
++            NativeTheme::PreferredColorScheme::kDark);
++  EXPECT_EQ(provider.AccentColor(), SkColorSetRGB(80, 130, 200));
++  EXPECT_EQ(provider.Color(OsSettingsProvider::ColorId::kWindow),
++            SkColorSetRGB(24, 24, 24));
++
++  // Unchanged colors should not spuriously notify again.
++  haiku_native::NotifyColorsChanged();
++  EXPECT_EQ(notify_count, 1);
++
++  haiku_native::SetApiForTesting(nullptr);
++}
++
++TEST(HaikuThemeTest, InvalidColorsFallbackToNoPreference) {
++  hn_api fake_api = MakeFakeApi();
++  g_fake_colors = {};
++  g_fake_colors.struct_size = sizeof(g_fake_colors);
++  g_fake_colors.valid = 0;
++  haiku_native::SetApiForTesting(&fake_api);
++
++  OsSettingsProviderHaiku provider(OsSettingsProvider::PriorityLevel::kTesting);
++  EXPECT_EQ(provider.PreferredColorScheme(),
++            NativeTheme::PreferredColorScheme::kNoPreference);
++  EXPECT_EQ(provider.AccentColor(), std::nullopt);
++  EXPECT_EQ(provider.Color(OsSettingsProvider::ColorId::kWindow), std::nullopt);
++
++  haiku_native::SetApiForTesting(nullptr);
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/native_theme/BUILD.gn b/ui/native_theme/BUILD.gn
+index 25db8fc068f..4314da753d6 100644
+--- a/ui/native_theme/BUILD.gn
++++ b/ui/native_theme/BUILD.gn
+@@ -111,6 +111,14 @@ component("native_theme") {
+ 
+   # Mac uses `NativeThemeAura` for the web instance. That class does not depend
+   # on any other Aura-specific code.
++  if (is_haiku) {
++    sources += [
++      "os_settings_provider_haiku.cc",
++      "os_settings_provider_haiku.h",
++    ]
++    deps += [ "//ui/haiku_native" ]
++  }
++
+   if (use_aura || is_mac) {
+     sources += [
+       "native_theme_aura.cc",
+diff --git a/ui/native_theme/DEPS b/ui/native_theme/DEPS
+index 8600064e857..0213329c17f 100644
+--- a/ui/native_theme/DEPS
++++ b/ui/native_theme/DEPS
+@@ -7,5 +7,6 @@ include_rules = [
+   "+ui/color",
+   "+ui/display",
+   "+ui/gfx",
++  "+ui/haiku_native",
+   "+ui/resources/grit/ui_resources.h",
+ ]
+diff --git a/ui/native_theme/os_settings_provider.cc b/ui/native_theme/os_settings_provider.cc
+index af8cd5a64ec..3ae15d7a953 100644
+--- a/ui/native_theme/os_settings_provider.cc
++++ b/ui/native_theme/os_settings_provider.cc
+@@ -34,6 +34,8 @@
+ #elif BUILDFLAG(IS_WIN)
+ #include "base/win/win_util.h"
+ #include "ui/native_theme/os_settings_provider_win.h"
++#elif BUILDFLAG(IS_HAIKU)
++#include "ui/native_theme/os_settings_provider_haiku.h"
+ #endif
+ 
+ namespace ui {
+diff --git a/ui/native_theme/os_settings_provider.h b/ui/native_theme/os_settings_provider.h
+index 2bb1d358842..cf5a364603b 100644
+--- a/ui/native_theme/os_settings_provider.h
++++ b/ui/native_theme/os_settings_provider.h
+@@ -30,6 +30,9 @@ using OsSettingsProviderImpl = OsSettingsProviderMac;
+ #elif BUILDFLAG(IS_WIN)
+ class OsSettingsProviderWin;
+ using OsSettingsProviderImpl = OsSettingsProviderWin;
++#elif BUILDFLAG(IS_HAIKU)
++class OsSettingsProviderHaiku;
++using OsSettingsProviderImpl = OsSettingsProviderHaiku;
+ #else
+ class OsSettingsProvider;
+ using OsSettingsProviderImpl = OsSettingsProvider;
+diff --git a/ui/native_theme/os_settings_provider_haiku.cc b/ui/native_theme/os_settings_provider_haiku.cc
+new file mode 100644
+index 00000000000..daf98c31786
+--- /dev/null
++++ b/ui/native_theme/os_settings_provider_haiku.cc
+@@ -0,0 +1,104 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/native_theme/os_settings_provider_haiku.h"
++
++#include "base/functional/bind.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/haiku_native/haiku_native.h"
++
++namespace ui {
++
++OsSettingsProviderHaiku::OsSettingsProviderHaiku(PriorityLevel priority_level)
++    : OsSettingsProvider(priority_level) {
++  colors_.struct_size = sizeof(colors_);
++  ReloadFromShim();
++  // Safe because the production provider lives for the process lifetime; tests
++  // clear the callback in the destructor.
++  haiku_native::SetColorsChangedCallback(base::BindRepeating(
++      &OsSettingsProviderHaiku::ReloadFromShim, base::Unretained(this)));
++}
++
++OsSettingsProviderHaiku::~OsSettingsProviderHaiku() {
++  haiku_native::SetColorsChangedCallback(base::RepeatingClosure());
++}
++
++NativeTheme::PreferredColorScheme
++OsSettingsProviderHaiku::PreferredColorScheme() const {
++  if (!colors_.valid) {
++    return OsSettingsProvider::PreferredColorScheme();
++  }
++  return color_utils::IsDark(colors_.panel_background)
++             ? NativeTheme::PreferredColorScheme::kDark
++             : NativeTheme::PreferredColorScheme::kLight;
++}
++
++std::optional<SkColor> OsSettingsProviderHaiku::AccentColor() const {
++  if (!colors_.valid) {
++    return std::nullopt;
++  }
++  // B_CONTROL_HIGHLIGHT_COLOR is Haiku's primary highlight/accent color in
++  // Appearance; fall back to B_NAVIGATION_BASE_COLOR if identical to panel bg.
++  if (colors_.control_highlight != colors_.panel_background) {
++    return static_cast<SkColor>(colors_.control_highlight);
++  }
++  return static_cast<SkColor>(colors_.navigation_base);
++}
++
++std::optional<SkColor> OsSettingsProviderHaiku::Color(ColorId color_id) const {
++  if (!colors_.valid) {
++    return std::nullopt;
++  }
++  switch (color_id) {
++    case ColorId::kWindow:
++      return static_cast<SkColor>(colors_.document_background);
++    case ColorId::kWindowText:
++      return static_cast<SkColor>(colors_.document_text);
++    case ColorId::kButtonFace:
++      return static_cast<SkColor>(colors_.control_background);
++    case ColorId::kButtonHighlight:
++      return static_cast<SkColor>(colors_.control_highlight);
++    case ColorId::kScrollbar:
++      return static_cast<SkColor>(colors_.scroll_bar_thumb);
++  }
++  return std::nullopt;
++}
++
++void OsSettingsProviderHaiku::ReloadFromShim() {
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_system_colors(api)) {
++    return;
++  }
++  hn_system_colors next = {};
++  next.struct_size = sizeof(next);
++  if (api->system_colors_get(&next) != 0 || !next.valid) {
++    return;
++  }
++  auto equal = [](const hn_system_colors& a, const hn_system_colors& b) {
++    return a.valid == b.valid &&
++           a.panel_background == b.panel_background &&
++           a.panel_text == b.panel_text &&
++           a.document_background == b.document_background &&
++           a.document_text == b.document_text &&
++           a.control_background == b.control_background &&
++           a.control_text == b.control_text &&
++           a.control_highlight == b.control_highlight &&
++           a.navigation_base == b.navigation_base &&
++           a.window_tab == b.window_tab &&
++           a.link_text == b.link_text &&
++           a.scroll_bar_thumb == b.scroll_bar_thumb;
++  };
++  if (!equal(colors_, next)) {
++    colors_ = next;
++    NotifyOnSettingsChanged(/*force_notify=*/true);
++  }
++}
++
++void OsSettingsProviderHaiku::ApplyColorsForTesting(
++    const hn_system_colors& colors) {
++  colors_ = colors;
++  NotifyOnSettingsChanged(/*force_notify=*/true);
++}
++
++}  // namespace ui
+diff --git a/ui/native_theme/os_settings_provider_haiku.h b/ui/native_theme/os_settings_provider_haiku.h
+new file mode 100644
+index 00000000000..4b136897b56
+--- /dev/null
++++ b/ui/native_theme/os_settings_provider_haiku.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_NATIVE_THEME_OS_SETTINGS_PROVIDER_HAIKU_H_
++#define UI_NATIVE_THEME_OS_SETTINGS_PROVIDER_HAIKU_H_
++
++#include <optional>
++
++#include "base/component_export.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/native_theme/os_settings_provider.h"
++
++namespace ui {
++
++// Queries Haiku Appearance colors via libchromium_haiku_native.so (ui_color(),
++// API v8) and refreshes live when Haiku broadcasts B_COLORS_UPDATED.
++class COMPONENT_EXPORT(NATIVE_THEME) OsSettingsProviderHaiku
++    : public OsSettingsProvider {
++ public:
++  explicit OsSettingsProviderHaiku(
++      PriorityLevel priority_level = PriorityLevel::kProduction);
++  OsSettingsProviderHaiku(const OsSettingsProviderHaiku&) = delete;
++  OsSettingsProviderHaiku& operator=(const OsSettingsProviderHaiku&) = delete;
++  ~OsSettingsProviderHaiku() override;
++
++  // OsSettingsProvider:
++  NativeTheme::PreferredColorScheme PreferredColorScheme() const override;
++  std::optional<SkColor> AccentColor() const override;
++  std::optional<SkColor> Color(ColorId color_id) const override;
++
++  // Re-queries ui_color() from the native shim and notifies observers if
++  // anything changed.
++  void ReloadFromShim();
++
++  // Tests: inject synthetic hn_system_colors and notify observers.
++  void ApplyColorsForTesting(const hn_system_colors& colors);
++
++ private:
++  hn_system_colors colors_ = {};
++};
++
++}  // namespace ui
++
++#endif  // UI_NATIVE_THEME_OS_SETTINGS_PROVIDER_HAIKU_H_
+diff --git a/ui/ozone/platform/haiku/haiku_ime.cc b/ui/ozone/platform/haiku/haiku_ime.cc
+index 69c508cb533..c743b10eb57 100644
+--- a/ui/ozone/platform/haiku/haiku_ime.cc
++++ b/ui/ozone/platform/haiku/haiku_ime.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "ui/ozone/platform/haiku/haiku_ime.h"
++#include "ui/haiku_native/haiku_native.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -223,6 +224,10 @@ void HaikuOnPlatformEvent(const hn_window_event& event) {
+       g_screen->ReloadFromShim();
+     return;
+   }
++  if (event.kind == HN_WINDOW_EVENT_COLORS_CHANGED) {
++    haiku_native::NotifyColorsChanged();
++    return;
++  }
+   if (event.kind == HN_WINDOW_EVENT_SCREEN_CHANGED && g_screen)
+     g_screen->ReloadFromShim();
+ }
+diff --git a/ui/shell_dialogs/select_file_dialog_haiku.cc b/ui/shell_dialogs/select_file_dialog_haiku.cc
+index d1b9394715e..7384f66241b 100644
+--- a/ui/shell_dialogs/select_file_dialog_haiku.cc
++++ b/ui/shell_dialogs/select_file_dialog_haiku.cc
+@@ -149,17 +149,45 @@ void SelectFileDialogHaiku::SelectFileImpl(
+   std::string title_utf8 = title.empty()
+                                ? l10n_util::GetStringUTF8(DefaultTitleId(type))
+                                : base::UTF16ToUTF8(title);
++  std::string accept_label_utf8;
++  if (type == SELECT_UPLOAD_FOLDER) {
++    accept_label_utf8 = l10n_util::GetStringUTF8(
++        IDS_SELECT_UPLOAD_FOLDER_DIALOG_UPLOAD_BUTTON);
++  }
++
+   std::vector<std::string> groups;
++  std::vector<std::string> group_labels;
++  int include_all_files = 0;
++  int initial_ext_group = 0;
+   if (file_types && type != SELECT_SAVEAS_FILE) {
+-    for (const auto& group : file_types->extensions) {
++    include_all_files = file_types->include_all_files ? 1 : 0;
++    for (size_t i = 0; i < file_types->extensions.size(); ++i) {
++      const auto& group = file_types->extensions[i];
+       if (!group.empty()) {
+         groups.push_back(base::JoinString(group, ","));
++        if (i < file_types->extension_description_overrides.size() &&
++            !file_types->extension_description_overrides[i].empty()) {
++          group_labels.push_back(
++              base::UTF16ToUTF8(file_types->extension_description_overrides[i]));
++        } else {
++          group_labels.emplace_back();
++        }
+       }
+     }
++    if (file_type_index > 0 &&
++        static_cast<size_t>(file_type_index) <= groups.size()) {
++      initial_ext_group = file_type_index - 1;
++    } else if (include_all_files &&
++               file_type_index > static_cast<int>(groups.size())) {
++      initial_ext_group = -1;
++    }
+   }
+   std::vector<const char*> group_ptrs;
+-  for (const auto& g : groups) {
+-    group_ptrs.push_back(g.c_str());
++  std::vector<const char*> label_ptrs;
++  for (size_t i = 0; i < groups.size(); ++i) {
++    group_ptrs.push_back(groups[i].c_str());
++    label_ptrs.push_back(group_labels[i].empty() ? nullptr
++                                                 : group_labels[i].c_str());
+   }
+ 
+   hn_file_request request = {};
+@@ -171,6 +199,11 @@ void SelectFileDialogHaiku::SelectFileImpl(
+   request.ext_group_count = static_cast<int>(group_ptrs.size());
+   request.parent_hint = HN_PARENT_NONE;
+   request.parent_widget = 0;
++  request.accept_label =
++      accept_label_utf8.empty() ? nullptr : accept_label_utf8.c_str();
++  request.ext_group_labels = label_ptrs.empty() ? nullptr : label_ptrs.data();
++  request.include_all_files = include_all_files;
++  request.initial_ext_group = initial_ext_group;
+   // Aura widget id. On --ozone-platform=haiku this is the shim window id.
+   // On Wayland the id is not in the shim registry, and the panel stays
+   // app-modal.
+-- 
+2.53.0
+

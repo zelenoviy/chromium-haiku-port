@@ -1,0 +1,49 @@
+From f88a17821647525eafba325dcc530a647d303d65 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 15 Dec 2026 06:54:43 +0700
+Subject: [PATCH 110/129] Haiku: treat the old 32-bit RLIM_INFINITY as no limit
+ (workaround)
+
+WORKAROUND/HACK (T-113). Haiku before hrev60286 defined RLIM_INFINITY as
+the 32-bit 0xffffffffUL; hrev60286 (commit 2bf941a255) made it 64-bit.
+Built with the newer sysroot headers, chrome on an older Haiku (all
+released betas included) gets 0xffffffff from getrlimit(RLIMIT_DATA),
+does not recognize it as "no limit" and reports a 4 GiB - 1 virtual
+memory limit. V8 then takes limit/8 = 536870911 bytes as its code range
+size, which is not page-aligned, and every renderer dies on the CHECK in
+v8/src/utils/allocation.cc.
+
+AmountOfVirtualMemory() now also returns 0 (no limit) for 0xffffffff on
+Haiku. Remove once the minimum supported Haiku is hrev60286 or newer.
+---
+ base/system/sys_info_posix.cc | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
+index 70ec243392d..9053a5d20f2 100644
+--- a/base/system/sys_info_posix.cc
++++ b/base/system/sys_info_posix.cc
+@@ -59,6 +59,20 @@ base::ByteSize AmountOfVirtualMemory() {
+   if (result != 0) {
+     NOTREACHED();
+   }
++#if BUILDFLAG(IS_HAIKU)
++  // WORKAROUND/HACK (T-113): Haiku before hrev60286 (commit 2bf941a255) defined
++  // RLIM_INFINITY as the 32-bit 0xffffffffUL; hrev60286 made it 64-bit. This
++  // binary is built with the newer sysroot headers, so on an older Haiku an
++  // unlimited RLIMIT_DATA comes back as 0xffffffff, is not recognized as "no
++  // limit" and is reported as a real 4 GiB - 1 limit. V8 then sizes its code
++  // range as limit/8 = 536870911 bytes, which is not page-aligned, and every
++  // renderer dies on the alignment CHECK in v8/src/utils/allocation.cc.
++  // A genuine limit of exactly 4 GiB - 1 byte does not occur in practice.
++  // Remove this once the minimum supported Haiku is hrev60286 or newer.
++  if (limit.rlim_cur == 0xffffffffULL) {
++    return base::ByteSize(0);
++  }
++#endif  // BUILDFLAG(IS_HAIKU)
+   return base::ByteSize(limit.rlim_cur == RLIM_INFINITY ? 0 : limit.rlim_cur);
+ }
+ using LazyVirtualMemory =
+-- 
+2.53.0
+

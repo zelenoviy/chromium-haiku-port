@@ -1,0 +1,884 @@
+From 1ec7d051559f7d0facd596982ae77c11a54f8d43 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 04:04:51 +0700
+Subject: [PATCH 18/18] zwp_pointer_constraints_v1 and
+ zwp_relative_pointer_manager_v1: pointer lock, confinement and relative
+ motion
+
+Chromium binds both globals or neither (version 1 of each) and uses
+them for the web Pointer Lock API: browser games, 3D maps and remote
+desktop pages. It asks for a oneshot lock without a region and, once
+locked, reads only relative motion.
+
+app_server has no pointer lock or confinement, so both are emulated
+in the window, as the Firefox Haiku port does in HaikuView::LockPointer:
+
+- While a constraint is active the surface's view gets every pointer
+  event: SetEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS |
+  B_NO_POINTER_HISTORY). SetMouseEventMask is not used because it only
+  works inside MouseDown, and the request arrives later over IPC. The
+  old event mask is restored when the constraint ends.
+- Lock: the cursor is hidden with be_app->HideCursor() and the client
+  gets zwp_relative_pointer_v1 motion only, no wl_pointer.motion. A
+  relative mouse (USB, PS/2) gives input_server deltas, which reach the
+  window as be:delta_x / be:delta_y (y up); they are sent as they are.
+  When the hidden cursor leaves the middle half of the view it is put
+  back to the view centre with set_mouse_position() (libgame, now
+  linked), so it never stops
+  at a screen edge; the event of that move (be:set_mouse, no deltas) is
+  not motion. An absolute device (a tablet such as QEMU's usb-tablet)
+  gives no deltas: the motion is the change of the screen position, and
+  the cursor is not put back, because the device would move it straight
+  back; such a pointer still stops at the screen edges. At unlock the
+  cursor goes to the client's cursor position hint, or back to where
+  the lock started.
+- Confinement: when the pointer leaves the region it is put back to the
+  nearest point of the region's bounding rectangle inside the view, and
+  the client gets the motion at that point.
+
+A constraint is active only while its surface has the pointer focus and
+its window is the active window. It ends when the window loses
+activation (Haiku window switching, a click into another window), the
+pointer focus moves away, the surface is destroyed or the client
+destroys the constraint; on each of these exits the cursor is shown
+again and the event mask restored. While a constraint is active, pointer
+motion over the client's other windows is ignored. A oneshot constraint
+does not come back; a persistent one starts again when its conditions
+hold. A second constraint on the same surface is the already_constrained
+error.
+
+Without a constraint, relative motion is sent for every pointer motion
+over the focused surface: the deltas when the device gives them,
+otherwise the change of the screen position.
+
+Limits: set_region is applied at once instead of on the next
+wl_surface.commit (Chromium never sends it); confinement keeps the
+pointer in the region's bounding rectangle, not its exact shape;
+dx_unaccel/dy_unaccel repeat dx/dy because input_server applies the
+mouse acceleration before the event leaves it.
+
+The seat calls the constraint code for every B_MOUSE_MOVED and after
+each pointer or keyboard focus change, and gets PointerFocus(),
+KeyboardFocus() and SendPointerFrame(); the compositor exports
+HaikuRegionFromResource() for the constraint region.
+---
+ HaikuCompositor.cpp         |   6 +
+ HaikuCompositor.h           |   4 +
+ HaikuPointerConstraints.cpp | 605 ++++++++++++++++++++++++++++++++++++
+ HaikuPointerConstraints.h   |  28 ++
+ HaikuSeat.cpp               |  15 +
+ HaikuSeat.h                 |   4 +
+ WaylandServer.cpp           |   3 +
+ meson.build                 |   6 +
+ 8 files changed, 671 insertions(+)
+ create mode 100644 HaikuPointerConstraints.cpp
+ create mode 100644 HaikuPointerConstraints.h
+
+diff --git a/HaikuCompositor.cpp b/HaikuCompositor.cpp
+index a307d9f..be4da91 100644
+--- a/HaikuCompositor.cpp
++++ b/HaikuCompositor.cpp
+@@ -46,6 +46,12 @@ public:
+ 	void HandleSubtract(int32_t x, int32_t y, int32_t width, int32_t height) final;
+ };
+ 
++const BRegion *HaikuRegionFromResource(struct wl_resource *resource)
++{
++	HaikuRegion *region = HaikuRegion::FromResource(resource);
++	return region != NULL ? &region->Region() : NULL;
++}
++
+ void HaikuRegion::HandleAdd(int32_t x, int32_t y, int32_t width, int32_t height)
+ {
+ 	width = std::min(width, 1 << 24);
+diff --git a/HaikuCompositor.h b/HaikuCompositor.h
+index 136b4bc..142904f 100644
+--- a/HaikuCompositor.h
++++ b/HaikuCompositor.h
+@@ -18,6 +18,10 @@ class BWindow;
+ class BView;
+ 
+ 
++// The region of a wl_region resource, or NULL if the resource is not a wl_region.
++const BRegion *HaikuRegionFromResource(struct wl_resource *resource);
++
++
+ class HaikuCompositorGlobal: public WlGlocal {
+ public:
+ 	static HaikuCompositorGlobal *Create(struct wl_display *display);
+diff --git a/HaikuPointerConstraints.cpp b/HaikuPointerConstraints.cpp
+new file mode 100644
+index 0000000..ba015f8
+--- /dev/null
++++ b/HaikuPointerConstraints.cpp
+@@ -0,0 +1,605 @@
++// zwp_pointer_constraints_v1 and zwp_relative_pointer_manager_v1: pointer lock (the web Pointer Lock API:
++// browser games, 3D maps, remote desktop), pointer confinement and relative pointer motion. Chromium binds
++// both globals or neither, and locks the pointer with a oneshot lock and no region.
++//
++// app_server has no pointer lock or confinement. As in the Firefox Haiku port (HaikuView::LockPointer), they
++// are emulated in the window:
++//  - the surface's view gets all pointer events while a constraint is active (SetEventMask B_POINTER_EVENTS
++//    with B_LOCK_WINDOW_FOCUS; SetMouseEventMask only works inside MouseDown), and the old mask comes back
++//    when it ends;
++//  - lock: the cursor is hidden with be_app->HideCursor() and the client gets relative motion only (no
++//    wl_pointer.motion). A relative mouse (USB, PS/2) gives input_server deltas that reach the window as
++//    be:delta_x / be:delta_y (y up); they are used as they are, and when the hidden cursor leaves the middle
++//    of the view it is put back to the view centre with set_mouse_position() (libgame), so it never stops at a screen
++//    edge. The event of that move (be:set_mouse, no deltas) is not motion. An absolute device (a tablet such
++//    as QEMU's usb-tablet) gives no deltas: the motion is the change of the screen position, and the cursor is
++//    not put back because the device would move it straight back; such a pointer still stops at the screen
++//    edges. At unlock the cursor goes to the client's position hint, or back to where the lock started;
++//  - confinement: when the pointer leaves the region it is put back to the nearest point of the region's
++//    bounding rectangle inside the view, and the client gets the motion at that point.
++// A constraint is active only while its surface has the pointer and its window is the active window. It ends
++// when the window loses activation, the pointer focus moves away, the surface goes away or the client destroys
++// it; the cursor and the event mask are restored on each of these exits.
++//
++// set_region is applied at once instead of on the next wl_surface.commit (Chromium never sends it).
++// dx_unaccel/dy_unaccel repeat dx/dy: input_server applies the mouse acceleration before the event leaves it.
++#include "HaikuPointerConstraints.h"
++#include "PointerConstraintsUnstableV1.h"
++#include "RelativePointerUnstableV1.h"
++#include "HaikuCompositor.h"
++#include "HaikuSubcompositor.h"
++#include "HaikuSeat.h"
++#include "AppKitPtrs.h"
++
++#include <AutoDeleter.h>
++#include <Application.h>
++#include <InterfaceDefs.h>
++#include <Message.h>
++#include <Region.h>
++#include <View.h>
++#include <Window.h>
++#include <WindowScreen.h>
++#include <util/DoublyLinkedList.h>
++
++#include <wayland-server-protocol.h>
++
++#include <algorithm>
++#include <math.h>
++#include <new>
++#include <optional>
++
++extern const struct wl_interface zwp_pointer_constraints_v1_interface;
++extern const struct wl_interface zwp_relative_pointer_manager_v1_interface;
++
++
++enum {
++	POINTER_CONSTRAINTS_VERSION = 1,
++	RELATIVE_POINTER_MANAGER_VERSION = 1,
++};
++
++
++//#pragma mark - relative pointer
++
++class HaikuRelativePointerManager: public ZwpRelativePointerManagerV1 {
++protected:
++	virtual ~HaikuRelativePointerManager() = default;
++
++public:
++	void HandleGetRelativePointer(uint32_t id, struct wl_resource *pointer) final;
++};
++
++class HaikuRelativePointer: public ZwpRelativePointerV1 {
++private:
++	DoublyLinkedListLink<HaikuRelativePointer> fLink;
++
++protected:
++	virtual ~HaikuRelativePointer();
++
++public:
++	typedef DoublyLinkedList<HaikuRelativePointer, DoublyLinkedListMemberGetLink<HaikuRelativePointer, &HaikuRelativePointer::fLink>> List;
++};
++
++static HaikuRelativePointer::List sRelativePointers;
++
++HaikuRelativePointer::~HaikuRelativePointer()
++{
++	sRelativePointers.Remove(this);
++}
++
++static void SendRelativeMotion(HaikuSeatGlobal *seat, struct wl_client *client, bigtime_t when, double dx, double dy)
++{
++	bool sent = false;
++	for (HaikuRelativePointer *pointer = sRelativePointers.First(); pointer != NULL; pointer = sRelativePointers.GetNext(pointer)) {
++		if (pointer->Client() != client) continue;
++		uint64 utime = (uint64)when;
++		wl_fixed_t fdx = wl_fixed_from_double(dx), fdy = wl_fixed_from_double(dy);
++		pointer->SendRelativeMotion((uint32_t)(utime >> 32), (uint32_t)utime, fdx, fdy, fdx, fdy);
++		sent = true;
++	}
++	if (sent)
++		seat->SendPointerFrame(client);
++}
++
++
++//#pragma mark - constraints
++
++static HaikuSurface *ParentSurface(HaikuSurface *surface)
++{
++	return surface->Subsurface() != NULL ? surface->Subsurface()->Parent() : NULL;
++}
++
++static HaikuSurface *RootSurface(HaikuSurface *surface)
++{
++	while (surface != NULL && ParentSurface(surface) != NULL)
++		surface = ParentSurface(surface);
++	return surface;
++}
++
++static bool SurfaceIsWithin(HaikuSurface *surface, HaikuSurface *ancestor)
++{
++	for (; surface != NULL; surface = ParentSurface(surface)) {
++		if (surface == ancestor)
++			return true;
++	}
++	return false;
++}
++
++static void MoveCursor(BPoint screen)
++{
++	set_mouse_position((int32)floorf(screen.x + 0.5f), (int32)floorf(screen.y + 0.5f));
++}
++
++class PointerConstraint {
++public:
++	enum Kind {
++		kindLock,
++		kindConfine,
++	};
++	enum Mode {
++		modeUnknown,	// no motion yet
++		modeRelative,	// events carry be:delta_x/y
++		modeAbsolute,	// events carry only positions
++	};
++
++private:
++	struct SurfaceListener {
++		struct wl_listener listener;
++		PointerConstraint *owner;
++	};
++
++	DoublyLinkedListLink<PointerConstraint> fLink;
++	SurfaceListener fSurfaceDestroyed{};
++	Kind fKind;
++	HaikuSurface *fSurface;
++	uint32_t fLifetime;
++	std::optional<BRegion> fRegion;
++	bool fActive = false;
++	bool fDefunct = false;
++	BView *fMaskedView = NULL;
++	uint32 fSavedEventMask = 0;
++	bool fCursorHidden = false;
++	Mode fMode = modeUnknown;
++	BPoint fStartScreen;
++	BPoint fLastScreen;
++	BPoint fCenterScreen;
++	BRect fKeepScreen;
++	bool fHasHint = false;
++	BPoint fHint;
++
++	static void HandleSurfaceDestroyed(struct wl_listener *listener, void *data);
++	bool Contains(BPoint local, BRect bounds);
++
++protected:
++	virtual void SendActivated() = 0;
++	virtual void SendDeactivated() = 0;
++
++public:
++	typedef DoublyLinkedList<PointerConstraint, DoublyLinkedListMemberGetLink<PointerConstraint, &PointerConstraint::fLink>> List;
++
++	PointerConstraint(Kind kind, HaikuSurface *surface, uint32_t lifetime, struct wl_resource *region);
++	virtual ~PointerConstraint();
++
++	Kind GetKind() const {return fKind;}
++	HaikuSurface *Surface() const {return fSurface;}
++	bool IsActive() const {return fActive;}
++	bool ShouldBeActive(HaikuSeatGlobal *seat);
++	void Activate();
++	void Deactivate(bool notify);
++	void SetRegion(struct wl_resource *region);
++	void SetHint(BPoint hint) {fHint = hint; fHasHint = true;}
++	bool ViewChanged() const {return fActive && fSurface->View() != fMaskedView;}
++	bool MouseMoved(HaikuSeatGlobal *seat, HaikuSurface *surface, BMessage *msg);
++};
++
++static PointerConstraint::List sConstraints;
++
++static PointerConstraint *ActiveConstraint()
++{
++	for (PointerConstraint *c = sConstraints.First(); c != NULL; c = sConstraints.GetNext(c)) {
++		if (c->IsActive())
++			return c;
++	}
++	return NULL;
++}
++
++PointerConstraint::PointerConstraint(Kind kind, HaikuSurface *surface, uint32_t lifetime, struct wl_resource *region):
++	fKind(kind), fSurface(surface), fLifetime(lifetime)
++{
++	SetRegion(region);
++	fSurfaceDestroyed.owner = this;
++	fSurfaceDestroyed.listener.notify = HandleSurfaceDestroyed;
++	wl_resource_add_destroy_listener(surface->ToResource(), &fSurfaceDestroyed.listener);
++	sConstraints.Insert(this);
++}
++
++PointerConstraint::~PointerConstraint()
++{
++	Deactivate(false);
++	if (fSurface != NULL)
++		wl_list_remove(&fSurfaceDestroyed.listener.link);
++	sConstraints.Remove(this);
++}
++
++// Runs before the surface object is deleted, while its view still exists.
++void PointerConstraint::HandleSurfaceDestroyed(struct wl_listener *listener, void *data)
++{
++	PointerConstraint *c = ((SurfaceListener*)listener)->owner;
++	c->Deactivate(true);
++	wl_list_remove(&listener->link);
++	c->fSurface = NULL;
++	c->fDefunct = true;
++}
++
++void PointerConstraint::SetRegion(struct wl_resource *region)
++{
++	const BRegion *rgn = region != NULL ? HaikuRegionFromResource(region) : NULL;
++	if (rgn != NULL)
++		fRegion.emplace(*rgn);
++	else
++		fRegion.reset();
++}
++
++// Surface-local point inside the view, the constraint region (none means infinite) and the input region.
++bool PointerConstraint::Contains(BPoint local, BRect bounds)
++{
++	if (!bounds.Contains(local)) return false;
++	if (fRegion && !fRegion->Contains(local)) return false;
++	return fSurface->InputRgnContains(local);
++}
++
++bool PointerConstraint::ShouldBeActive(HaikuSeatGlobal *seat)
++{
++	if (fDefunct || fSurface == NULL || fSurface->View() == NULL)
++		return false;
++	HaikuSurface *keyboardFocus = seat->KeyboardFocus();
++	if (keyboardFocus == NULL || RootSurface(keyboardFocus) != RootSurface(fSurface))
++		return false;
++	HaikuSurface *pointerFocus = seat->PointerFocus();
++	return pointerFocus != NULL && SurfaceIsWithin(pointerFocus, fSurface);
++}
++
++void PointerConstraint::Activate()
++{
++	if (fActive) return;
++	BPoint screen;
++	uint32 buttons;
++	if (get_mouse(&screen, &buttons) != B_OK) return;
++	BView *view = fSurface->View();
++	{
++		AppKitPtrs::LockedPtr<BView> locked(view);
++		if (view->Window() == NULL) return;
++		BRect bounds = view->Bounds();
++		BPoint local = view->ConvertFromScreen(screen);
++		if (!Contains(local, bounds)) return;
++		fSavedEventMask = view->EventMask();
++		view->SetEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS | B_NO_POINTER_HISTORY);
++		fCenterScreen = view->ConvertToScreen(BPoint(floorf(bounds.left + bounds.Width() / 2), floorf(bounds.top + bounds.Height() / 2)));
++		BRect keep = bounds.InsetByCopy(bounds.Width() / 4, bounds.Height() / 4);
++		fKeepScreen = view->ConvertToScreen(keep);
++	}
++	fMaskedView = view;
++	fActive = true;
++	fMode = modeUnknown;
++	fStartScreen = screen;
++	fLastScreen = screen;
++	if (fKind == kindLock && be_app != NULL) {
++		be_app->HideCursor();
++		fCursorHidden = true;
++	}
++	SendActivated();
++}
++
++void PointerConstraint::Deactivate(bool notify)
++{
++	if (!fActive) return;
++	fActive = false;
++	bool viewAlive = fSurface != NULL && fSurface->View() == fMaskedView && fMaskedView != NULL;
++	BPoint target = fStartScreen;
++	if (viewAlive) {
++		AppKitPtrs::LockedPtr<BView> locked(fMaskedView);
++		fMaskedView->SetEventMask(fSavedEventMask, 0);
++		if (fHasHint && fMaskedView->Window() != NULL)
++			target = fMaskedView->ConvertToScreen(fHint);
++	}
++	fMaskedView = NULL;
++	if (fCursorHidden) {
++		if (be_app != NULL)
++			be_app->ShowCursor();
++		fCursorHidden = false;
++	}
++	// The cursor was moved only in relative mode. An absolute device would undo the move.
++	if (fKind == kindLock && (fMode == modeRelative || (fMode == modeUnknown && fHasHint)))
++		MoveCursor(target);
++	if (notify)
++		SendDeactivated();
++	if (fLifetime == ZwpPointerConstraintsV1::lifetimeOneshot)
++		fDefunct = true;
++}
++
++bool PointerConstraint::MouseMoved(HaikuSeatGlobal *seat, HaikuSurface *surface, BMessage *msg)
++{
++	// Another window or surface of the client while constrained: no enter/leave, no motion.
++	if (!SurfaceIsWithin(surface, fSurface))
++		return true;
++
++	BPoint screen;
++	if (msg->FindPoint("screen_where", &screen) != B_OK)
++		return fKind == kindLock;
++	bool cursorMoveEcho = msg->GetBool("be:set_mouse", false);
++	int32 deltaX = 0, deltaY = 0;
++	bool hasDelta = msg->FindInt32("be:delta_x", &deltaX) == B_OK && msg->FindInt32("be:delta_y", &deltaY) == B_OK;
++	bigtime_t when;
++	if (msg->FindInt64("when", &when) != B_OK) when = system_time();
++
++	if (fKind == kindLock) {
++		double dx = 0, dy = 0;
++		if (hasDelta) {
++			fMode = modeRelative;
++			dx = deltaX;
++			dy = -deltaY;
++		} else if (!cursorMoveEcho && fMode != modeRelative) {
++			fMode = modeAbsolute;
++			dx = screen.x - fLastScreen.x;
++			dy = screen.y - fLastScreen.y;
++		}
++		fLastScreen = screen;
++		if (dx != 0 || dy != 0)
++			SendRelativeMotion(seat, fSurface->Client(), when, dx, dy);
++		if (fMode == modeRelative && hasDelta && !fKeepScreen.Contains(screen)) {
++			MoveCursor(fCenterScreen);
++			fLastScreen = fCenterScreen;
++		}
++		return true;
++	}
++
++	// Confinement: relative motion as without a constraint, then keep the pointer in the region.
++	if (!cursorMoveEcho) {
++		if (hasDelta)
++			SendRelativeMotion(seat, fSurface->Client(), when, deltaX, -deltaY);
++		else if (screen != fLastScreen)
++			SendRelativeMotion(seat, fSurface->Client(), when, screen.x - fLastScreen.x, screen.y - fLastScreen.y);
++	}
++	fLastScreen = screen;
++	BView *view = fSurface->View();
++	BPoint clampedScreen;
++	BPoint clampedLocal;
++	{
++		AppKitPtrs::LockedPtr<BView> locked(view);
++		BRect bounds = view->Bounds();
++		BPoint local = view->ConvertFromScreen(screen);
++		if (Contains(local, bounds))
++			return false;
++		BRect keep = bounds;
++		if (fRegion)
++			keep = keep & fRegion->Frame();
++		if (!keep.IsValid())
++			return false;
++		clampedLocal.x = std::min(std::max(local.x, keep.left), keep.right);
++		clampedLocal.y = std::min(std::max(local.y, keep.top), keep.bottom);
++		clampedScreen = view->ConvertToScreen(clampedLocal);
++	}
++	MoveCursor(clampedScreen);
++	fLastScreen = clampedScreen;
++	if (surface == fSurface) {
++		msg->ReplacePoint("be:view_where", clampedLocal);
++		msg->ReplaceInt32("be:transit", B_INSIDE_VIEW);
++	}
++	return false;
++}
++
++
++class HaikuLockedPointer: public ZwpLockedPointerV1, public PointerConstraint {
++protected:
++	virtual ~HaikuLockedPointer() = default;
++	void SendActivated() final {SendLocked();}
++	void SendDeactivated() final {SendUnlocked();}
++
++public:
++	HaikuLockedPointer(HaikuSurface *surface, uint32_t lifetime, struct wl_resource *region):
++		PointerConstraint(kindLock, surface, lifetime, region) {}
++
++	void HandleSetCursorPositionHint(wl_fixed_t surface_x, wl_fixed_t surface_y) final
++	{
++		SetHint(BPoint(wl_fixed_to_double(surface_x), wl_fixed_to_double(surface_y)));
++	}
++	void HandleSetRegion(struct wl_resource *region) final {SetRegion(region);}
++};
++
++class HaikuConfinedPointer: public ZwpConfinedPointerV1, public PointerConstraint {
++protected:
++	virtual ~HaikuConfinedPointer() = default;
++	void SendActivated() final {SendConfined();}
++	void SendDeactivated() final {SendUnconfined();}
++
++public:
++	HaikuConfinedPointer(HaikuSurface *surface, uint32_t lifetime, struct wl_resource *region):
++		PointerConstraint(kindConfine, surface, lifetime, region) {}
++
++	void HandleSetRegion(struct wl_resource *region) final {SetRegion(region);}
++};
++
++class HaikuPointerConstraints: public ZwpPointerConstraintsV1 {
++private:
++	bool CheckRequest(HaikuSurface *surface, uint32_t lifetime);
++
++protected:
++	virtual ~HaikuPointerConstraints() = default;
++
++public:
++	void HandleLockPointer(uint32_t id, struct wl_resource *surface, struct wl_resource *pointer, struct wl_resource *region, uint32_t lifetime) final;
++	void HandleConfinePointer(uint32_t id, struct wl_resource *surface, struct wl_resource *pointer, struct wl_resource *region, uint32_t lifetime) final;
++};
++
++
++bool HaikuPointerConstraints::CheckRequest(HaikuSurface *surface, uint32_t lifetime)
++{
++	if (surface == NULL) {
++		wl_resource_post_error(ToResource(), WL_DISPLAY_ERROR_INVALID_OBJECT, "no surface");
++		return false;
++	}
++	if (lifetime != lifetimeOneshot && lifetime != lifetimePersistent) {
++		wl_resource_post_error(ToResource(), WL_DISPLAY_ERROR_INVALID_METHOD, "invalid lifetime %u", lifetime);
++		return false;
++	}
++	// One seat, one pointer: a surface may have one lock or confinement at a time.
++	for (PointerConstraint *c = sConstraints.First(); c != NULL; c = sConstraints.GetNext(c)) {
++		if (c->Surface() == surface) {
++			wl_resource_post_error(ToResource(), errorAlreadyConstrained, "the surface already has a pointer constraint");
++			return false;
++		}
++	}
++	return true;
++}
++
++void HaikuPointerConstraints::HandleLockPointer(uint32_t id, struct wl_resource *_surface, struct wl_resource *pointer, struct wl_resource *region, uint32_t lifetime)
++{
++	HaikuSurface *surface = HaikuSurface::FromResource(_surface);
++	if (!CheckRequest(surface, lifetime)) return;
++	HaikuLockedPointer *locked = new(std::nothrow) HaikuLockedPointer(surface, lifetime, region);
++	if (locked == NULL) {
++		wl_client_post_no_memory(Client());
++		return;
++	}
++	if (!locked->Init(Client(), Version(), id)) {
++		return;
++	}
++	HaikuPointerConstraintsFocusChanged(HaikuGetSeat(Client()));
++}
++
++void HaikuPointerConstraints::HandleConfinePointer(uint32_t id, struct wl_resource *_surface, struct wl_resource *pointer, struct wl_resource *region, uint32_t lifetime)
++{
++	HaikuSurface *surface = HaikuSurface::FromResource(_surface);
++	if (!CheckRequest(surface, lifetime)) return;
++	HaikuConfinedPointer *confined = new(std::nothrow) HaikuConfinedPointer(surface, lifetime, region);
++	if (confined == NULL) {
++		wl_client_post_no_memory(Client());
++		return;
++	}
++	if (!confined->Init(Client(), Version(), id)) {
++		return;
++	}
++	HaikuPointerConstraintsFocusChanged(HaikuGetSeat(Client()));
++}
++
++
++void HaikuRelativePointerManager::HandleGetRelativePointer(uint32_t id, struct wl_resource *pointer)
++{
++	HaikuRelativePointer *relative = new(std::nothrow) HaikuRelativePointer();
++	if (relative == NULL) {
++		wl_client_post_no_memory(Client());
++		return;
++	}
++	if (!relative->Init(Client(), Version(), id)) {
++		return;
++	}
++	sRelativePointers.Insert(relative);
++}
++
++
++//#pragma mark - globals
++
++HaikuPointerConstraintsGlobal *HaikuPointerConstraintsGlobal::Create(struct wl_display *display)
++{
++	ObjectDeleter<HaikuPointerConstraintsGlobal> global(new(std::nothrow) HaikuPointerConstraintsGlobal());
++	if (!global.IsSet()) return NULL;
++	if (!global->Init(display, &zwp_pointer_constraints_v1_interface, POINTER_CONSTRAINTS_VERSION)) return NULL;
++	return global.Detach();
++}
++
++void HaikuPointerConstraintsGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32_t id)
++{
++	HaikuPointerConstraints *manager = new(std::nothrow) HaikuPointerConstraints();
++	if (manager == NULL) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	if (!manager->Init(wl_client, version, id)) {
++		return;
++	}
++}
++
++HaikuRelativePointerManagerGlobal *HaikuRelativePointerManagerGlobal::Create(struct wl_display *display)
++{
++	ObjectDeleter<HaikuRelativePointerManagerGlobal> global(new(std::nothrow) HaikuRelativePointerManagerGlobal());
++	if (!global.IsSet()) return NULL;
++	if (!global->Init(display, &zwp_relative_pointer_manager_v1_interface, RELATIVE_POINTER_MANAGER_VERSION)) return NULL;
++	return global.Detach();
++}
++
++void HaikuRelativePointerManagerGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32_t id)
++{
++	HaikuRelativePointerManager *manager = new(std::nothrow) HaikuRelativePointerManager();
++	if (manager == NULL) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	if (!manager->Init(wl_client, version, id)) {
++		return;
++	}
++}
++
++
++//#pragma mark - seat hooks
++
++// Screen position of the last B_MOUSE_MOVED without an active constraint, for relative motion from an
++// absolute device.
++static BPoint sLastScreen;
++static bool sHasLastScreen = false;
++
++bool HaikuPointerConstraintsMouseMoved(HaikuSeatGlobal *seat, HaikuSurface *surface, BMessage *msg)
++{
++	if (seat == NULL || surface == NULL || msg->what != B_MOUSE_MOVED || msg->WasDropped())
++		return false;
++
++	PointerConstraint *active = ActiveConstraint();
++	if (active != NULL && active->ViewChanged()) {
++		active->Deactivate(true);
++		active = NULL;
++	}
++	if (active == NULL) {
++		// A constraint whose start waits for the pointer to enter its region (or surface).
++		for (PointerConstraint *c = sConstraints.First(); c != NULL && active == NULL; c = sConstraints.GetNext(c)) {
++			if (SurfaceIsWithin(surface, c->Surface()) && c->ShouldBeActive(seat)) {
++				c->Activate();
++				if (c->IsActive())
++					active = c;
++			}
++		}
++	}
++	if (active != NULL) {
++		sHasLastScreen = false;
++		return active->MouseMoved(seat, surface, msg);
++	}
++
++	BPoint screen;
++	if (msg->FindPoint("screen_where", &screen) != B_OK)
++		return false;
++	if (seat->PointerFocus() == surface && !msg->GetBool("be:set_mouse", false)) {
++		int32 deltaX = 0, deltaY = 0;
++		bigtime_t when;
++		if (msg->FindInt64("when", &when) != B_OK) when = system_time();
++		if (msg->FindInt32("be:delta_x", &deltaX) == B_OK && msg->FindInt32("be:delta_y", &deltaY) == B_OK)
++			SendRelativeMotion(seat, surface->Client(), when, deltaX, -deltaY);
++		else if (sHasLastScreen && screen != sLastScreen)
++			SendRelativeMotion(seat, surface->Client(), when, screen.x - sLastScreen.x, screen.y - sLastScreen.y);
++	}
++	sLastScreen = screen;
++	sHasLastScreen = true;
++	return false;
++}
++
++void HaikuPointerConstraintsFocusChanged(HaikuSeatGlobal *seat)
++{
++	if (seat == NULL) return;
++	for (PointerConstraint *c = sConstraints.First(); c != NULL; c = sConstraints.GetNext(c)) {
++		if (c->IsActive() && (c->ViewChanged() || !c->ShouldBeActive(seat)))
++			c->Deactivate(true);
++	}
++	if (ActiveConstraint() != NULL) return;
++	for (PointerConstraint *c = sConstraints.First(); c != NULL; c = sConstraints.GetNext(c)) {
++		if (c->ShouldBeActive(seat)) {
++			c->Activate();
++			if (c->IsActive()) return;
++		}
++	}
++}
+diff --git a/HaikuPointerConstraints.h b/HaikuPointerConstraints.h
+new file mode 100644
+index 0000000..a7c96c9
+--- /dev/null
++++ b/HaikuPointerConstraints.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include "WlGlobal.h"
++
++class BMessage;
++class HaikuSurface;
++class HaikuSeatGlobal;
++
++
++class HaikuPointerConstraintsGlobal: public WlGlocal {
++public:
++	static HaikuPointerConstraintsGlobal *Create(struct wl_display *display);
++	virtual ~HaikuPointerConstraintsGlobal() = default;
++	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
++};
++
++class HaikuRelativePointerManagerGlobal: public WlGlocal {
++public:
++	static HaikuRelativePointerManagerGlobal *Create(struct wl_display *display);
++	virtual ~HaikuRelativePointerManagerGlobal() = default;
++	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
++};
++
++// Seat hooks. The caller holds the wayland looper lock, not the window lock.
++// A B_MOUSE_MOVED for surface: sends relative motion and applies an active lock or confinement.
++// Returns true when the message is consumed (locked pointer, or another surface while constrained).
++bool HaikuPointerConstraintsMouseMoved(HaikuSeatGlobal *seat, HaikuSurface *surface, BMessage *msg);
++// Pointer or keyboard focus changed: start or end constraints.
++void HaikuPointerConstraintsFocusChanged(HaikuSeatGlobal *seat);
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index 7ab7d2b..4173c1c 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -4,6 +4,7 @@
+ #include "HaikuXdgToplevel.h"
+ #include "HaikuXdgToplevelDrag.h"
+ #include "HaikuDataDeviceManager.h"
++#include "HaikuPointerConstraints.h"
+ #include "WaylandKeycodes.h"
+ #include "XkbKeymap.h"
+ #include <SupportDefs.h>
+@@ -333,6 +334,14 @@ void HaikuSeatGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32
+ }
+ 
+ 
++void HaikuSeatGlobal::SendPointerFrame(struct wl_client *client)
++{
++	for (HaikuPointer *pointer = fPointerIfaces.First(); pointer != NULL; pointer = fPointerIfaces.GetNext(pointer)) {
++		if (pointer->Client() != client || pointer->Version() < 5) continue;
++		pointer->SendFrame();
++	}
++}
++
+ uint32_t HaikuSeatGlobal::NextSerial()
+ {
+ 	return (uint32_t)atomic_add((int32*)&fSerial, 1);
+@@ -396,6 +405,7 @@ void HaikuSeatGlobal::SetPointerFocus(HaikuSurface *surface, const BMessage &msg
+ 		}
+ 		}
+ 	}
++	HaikuPointerConstraintsFocusChanged(this);
+ }
+ 
+ void HaikuSeatGlobal::EndToplevelDragTracking()
+@@ -530,6 +540,7 @@ void HaikuSeatGlobal::SetKeyboardFocus(HaikuSurface *surface, bool setFocus)
+ 		}
+ 		fKeyboardFocus = NULL;
+ 	}
++	HaikuPointerConstraintsFocusChanged(this);
+ }
+ 
+ void HaikuSeatGlobal::DoTrack(TrackId id, const TrackInfo &info)
+@@ -553,6 +564,10 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 	// B_MOUSE_MOVED case must not send a second motion in the event view's coordinates.
+ 	bool attachedDragMotion = false;
+ 
++	// Pointer lock or confinement (zwp_pointer_constraints_v1) and relative motion.
++	if (HaikuPointerConstraintsMouseMoved(this, surface, msg))
++		return true;
++
+ 	if (msg->WasDropped()) {
+ 		bool isDrag = msg->HasMessage("be:drag_message") || fTrack.id == trackDrag;
+ 		if (isDrag) {
+diff --git a/HaikuSeat.h b/HaikuSeat.h
+index 1cbe9cc..d5536f5 100644
+--- a/HaikuSeat.h
++++ b/HaikuSeat.h
+@@ -109,6 +109,10 @@ public:
+ 	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
+ 
+ 	HaikuDataDevice *DataDevice() const { return fDataDevice; }
++	HaikuSurface *PointerFocus() const { return fPointerFocus; }
++	HaikuSurface *KeyboardFocus() const { return fKeyboardFocus; }
++	// wl_pointer.frame to the client's pointers (zwp_relative_pointer_v1 motion is part of a pointer frame).
++	void SendPointerFrame(struct wl_client *client);
+ 
+ 	void SetPointerFocus(HaikuSurface *surface, const BMessage &msg, TrackId trackId);
+ 	void SetPointerFocus(HaikuSurface *surface, bool setFocus, const BMessage &msg, TrackId trackId = trackClient);
+diff --git a/WaylandServer.cpp b/WaylandServer.cpp
+index 3e2ae87..1e8ba73 100644
+--- a/WaylandServer.cpp
++++ b/WaylandServer.cpp
+@@ -17,6 +17,7 @@
+ #include "HaikuCursorShape.h"
+ #include "HaikuFractionalScale.h"
+ #include "HaikuIdleNotify.h"
++#include "HaikuPointerConstraints.h"
+ #include "WaylandEnv.h"
+ 
+ #include <wayland-server-core.h>
+@@ -171,6 +172,8 @@ extern "C" _EXPORT int wl_ips_client_connected(void **clientOut, void *clientDis
+ 		Assert(HaikuCursorShapeManagerGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuFractionalScaleManagerGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuIdleNotifierGlobal::Create(sDisplay) != NULL);
++		Assert(HaikuPointerConstraintsGlobal::Create(sDisplay) != NULL);
++		Assert(HaikuRelativePointerManagerGlobal::Create(sDisplay) != NULL);
+ 	}
+ 	fprintf(stderr, "display: %p\n", sDisplay);
+ 	struct wl_client *client = wl_client_create_ips(sDisplay, clientDisplay, display_enqueue);
+diff --git a/meson.build b/meson.build
+index 07efb0c..a7202d4 100644
+--- a/meson.build
++++ b/meson.build
+@@ -33,6 +33,8 @@ protocols = {
+ 	'cursor-shape-v1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	'fractional-scale-v1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+ 	'ext-idle-notify-v1': wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml',
++	'pointer-constraints-unstable-v1': wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
++	'relative-pointer-unstable-v1': wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
+ 	# only for zwp_tablet_tool_v2_interface, which cursor-shape-v1 refers to
+ 	'tablet-unstable-v2': wl_protocol_dir / 'unstable/tablet/tablet-unstable-v2.xml',
+ 	'server-decoration': 'protocols/server-decoration.xml',
+@@ -83,6 +85,8 @@ protocols_cpp = {
+ 	'CursorShapeV1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	'FractionalScaleV1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
+ 	'ExtIdleNotifyV1': wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml',
++	'PointerConstraintsUnstableV1': wl_protocol_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
++	'RelativePointerUnstableV1': wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
+ 	'ServerDecoration': 'protocols/server-decoration.xml',
+ }
+ 
+@@ -124,6 +128,7 @@ shared_library('wayland-server-inproc',
+ 		'HaikuCursorShape.cpp',
+ 		'HaikuFractionalScale.cpp',
+ 		'HaikuIdleNotify.cpp',
++		'HaikuPointerConstraints.cpp',
+ 		'HaikuServerDecoration.cpp',
+ 		'HaikuOutput.cpp',
+ 		'HaikuSeat.cpp',
+@@ -142,6 +147,7 @@ shared_library('wayland-server-inproc',
+ 	dependencies: [
+ 		cpp.find_library('be'),
+ 		cpp.find_library('translation'),
++		cpp.find_library('game'),
+ 		wlserverdep,
+ 	],
+ 	gnu_symbol_visibility: 'hidden',
+-- 
+2.53.0
+

@@ -1,0 +1,106 @@
+From 13c5f416291f3ecb7df87a173ae7b408b91297fd Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:56:08 +0700
+Subject: [PATCH 072/129] Haiku: device signals use the Linux implementation
+ (stage 6.1 round 2)
+
+GN forces enterprise device signals into //chrome. The Linux files are POSIX and /etc/os-release based; Haiku uses them with two guards: no <sys/sysmacros.h>, and GetDiskEncrypted() returns UNKNOWN (no /sys/dev/block). GetDistributionVersion() declared for Haiku (returns nullopt without /etc/os-release); system_signals LinuxSystemSignalsService built for Haiku (it only wraps the POSIX platform delegate).
+---
+ chrome/services/system_signals/BUILD.gn                      | 4 ++--
+ chrome/utility/services.cc                                   | 4 ++--
+ components/device_signals/core/common/BUILD.gn               | 2 +-
+ .../device_signals/core/common/linux/platform_utils_linux.cc | 5 +++++
+ components/device_signals/core/common/platform_utils.h       | 2 +-
+ 5 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/chrome/services/system_signals/BUILD.gn b/chrome/services/system_signals/BUILD.gn
+index 8802090b430..c01eeea417b 100644
+--- a/chrome/services/system_signals/BUILD.gn
++++ b/chrome/services/system_signals/BUILD.gn
+@@ -43,7 +43,7 @@ source_set("system_signals") {
+     deps += [ "//components/device_signals/core/system_signals/mac" ]
+   }
+ 
+-  if (is_linux) {
++  if (is_linux || is_haiku) {
+     public += [ "linux/linux_system_signals_service.h" ]
+ 
+     sources += [ "linux/linux_system_signals_service.cc" ]
+@@ -84,7 +84,7 @@ source_set("unit_tests") {
+     sources += [ "mac/mac_system_signals_service_unittest.mm" ]
+   }
+ 
+-  if (is_linux) {
++  if (is_linux || is_haiku) {
+     sources += [ "linux/linux_system_signals_service_unittest.cc" ]
+   }
+ }
+diff --git a/chrome/utility/services.cc b/chrome/utility/services.cc
+index 56aded39ec6..d5c49f4359d 100644
+--- a/chrome/utility/services.cc
++++ b/chrome/utility/services.cc
+@@ -63,9 +63,9 @@
+ #include "services/proxy_resolver_mac/mac_system_proxy_resolver_impl.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #include "chrome/services/system_signals/linux/linux_system_signals_service.h"
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "chrome/common/importer/profile_import.mojom.h"
+diff --git a/components/device_signals/core/common/BUILD.gn b/components/device_signals/core/common/BUILD.gn
+index ac3ce57c786..da70d00b59c 100644
+--- a/components/device_signals/core/common/BUILD.gn
++++ b/components/device_signals/core/common/BUILD.gn
+@@ -59,7 +59,7 @@ static_library("common") {
+     deps += [ ":features" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_haiku || is_chromeos) {
+     if (use_glib) {
+       deps += [ "//ui/base/glib" ]
+     }
+diff --git a/components/device_signals/core/common/linux/platform_utils_linux.cc b/components/device_signals/core/common/linux/platform_utils_linux.cc
+index 8a39307bba2..a21dad8cd41 100644
+--- a/components/device_signals/core/common/linux/platform_utils_linux.cc
++++ b/components/device_signals/core/common/linux/platform_utils_linux.cc
+@@ -8,7 +8,9 @@
+ #include <gio/gio.h>
+ #endif  // defined(USE_GIO)
+ #include <sys/stat.h>
++#if !BUILDFLAG(IS_HAIKU)
+ #include <sys/sysmacros.h>
++#endif
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -128,6 +130,9 @@ SettingValue GetDiskEncrypted() {
+ #if BUILDFLAG(IS_CHROMEOS)
+   // ChromeOS user partitions are always encrypted via cryptohome.
+   return SettingValue::ENABLED;
++#elif BUILDFLAG(IS_HAIKU)
++  // No /sys/dev/block on Haiku; BFS has no encryption layer to ask about.
++  return SettingValue::UNKNOWN;
+ #else
+   struct stat info;
+   // First figure out the device identifier. Fail fast if this fails.
+diff --git a/components/device_signals/core/common/platform_utils.h b/components/device_signals/core/common/platform_utils.h
+index 31b0520a72b..0ba5f15ded5 100644
+--- a/components/device_signals/core/common/platform_utils.h
++++ b/components/device_signals/core/common/platform_utils.h
+@@ -59,7 +59,7 @@ SettingValue GetSecureBootEnabled();
+ std::optional<std::string> GetWindowsMachineDomain();
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_CHROMEOS)
+ // Return the distribution VERSION_ID contained in
+ // /etc/os-release, if it exists.
+ std::optional<std::string> GetDistributionVersion();
+-- 
+2.53.0
+

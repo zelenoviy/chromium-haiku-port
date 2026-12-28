@@ -1,0 +1,2432 @@
+From 18946cecf5f93586f5c90aab492df83fe7f7cf72 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 14:57:24 +0700
+Subject: [PATCH 122/129] haiku-native(11.4-11.6): clipboard via be_clipboard,
+ drag-and-drop and tab tear-off, Haiku IME composition, screens with Deskbar
+ work area and font scale; no delegate call from HaikuWindow constructor
+ (fresh-profile crash)
+
+---
+ ui/base/ime/linux/BUILD.gn                    |  11 +-
+ ui/base/ime/linux/input_method_auralinux.cc   |   5 +
+ ui/haiku_native/BUILD.gn                      |   4 +
+ ui/haiku_native/haiku_m3_unittest.cc          | 169 ++++++
+ ui/haiku_native/haiku_native_api.h            | 134 ++++-
+ ui/haiku_native/haiku_popup_unittest.cc       |   2 +-
+ ui/ozone/platform/haiku/BUILD.gn              |  15 +-
+ ui/ozone/platform/haiku/DEPS                  |   6 +
+ ui/ozone/platform/haiku/haiku_clipboard.cc    | 252 +++++++++
+ ui/ozone/platform/haiku/haiku_clipboard.h     |  58 +++
+ ui/ozone/platform/haiku/haiku_ime.cc          | 217 ++++++++
+ ui/ozone/platform/haiku/haiku_ime.h           |  84 +++
+ ui/ozone/platform/haiku/haiku_screen.cc       | 224 +++++++-
+ ui/ozone/platform/haiku/haiku_screen.h        |  34 +-
+ ui/ozone/platform/haiku/haiku_window.cc       | 493 +++++++++++++++++-
+ ui/ozone/platform/haiku/haiku_window.h        |  79 ++-
+ .../platform/haiku/ozone_platform_haiku.cc    |  55 +-
+ 17 files changed, 1769 insertions(+), 73 deletions(-)
+ create mode 100644 ui/haiku_native/haiku_m3_unittest.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_clipboard.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_clipboard.h
+ create mode 100644 ui/ozone/platform/haiku/haiku_ime.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_ime.h
+
+diff --git a/ui/base/ime/linux/BUILD.gn b/ui/base/ime/linux/BUILD.gn
+index 76938341fd4..39f396d5f1c 100644
+--- a/ui/base/ime/linux/BUILD.gn
++++ b/ui/base/ime/linux/BUILD.gn
+@@ -20,14 +20,9 @@ component("linux") {
+     "text_edit_command_auralinux.h",
+   ]
+ 
+-  if (is_haiku) {
+-    # Postponed to stage 6 (deferred.md: Linux IME context). Ozone-Wayland on
+-    # Haiku uses InputMethodMinimal until then.
+-    sources -= [
+-      "input_method_auralinux.cc",
+-      "input_method_auralinux.h",
+-    ]
+-  }
++  # Haiku: InputMethodAuraLinux is compiled so the native Ozone platform can
++  # drive composition. Ozone-Wayland on Haiku still returns InputMethodMinimal
++  # from CreateInputMethod, so the Wayland launch does not change.
+ 
+   defines = [ "IS_UI_BASE_IME_LINUX_IMPL" ]
+ 
+diff --git a/ui/base/ime/linux/input_method_auralinux.cc b/ui/base/ime/linux/input_method_auralinux.cc
+index 78d07458cdc..77b7ceca878 100644
+--- a/ui/base/ime/linux/input_method_auralinux.cc
++++ b/ui/base/ime/linux/input_method_auralinux.cc
+@@ -7,6 +7,7 @@
+ #include "base/auto_reset.h"
+ #include "base/environment.h"
+ #include "base/functional/bind.h"
++#include "build/build_config.h"
+ #include "base/strings/utf_offset_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "ui/base/ime/constants.h"
+@@ -535,7 +536,11 @@ void InputMethodAuraLinux::OnSetPreeditRegion(
+   auto* text_input_client = GetTextInputClient();
+   if (!text_input_client)
+     return;
++  // Haiku TextInputClient does not declare SetCompositionFromExistingText.
++  // Composition still arrives through OnPreeditChanged / SetCompositionText.
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   text_input_client->SetCompositionFromExistingText(range, spans);
++#endif
+ 
+   std::u16string text;
+   if (text_input_client->GetTextFromRange(range, &text)) {
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index 6b93453e6ad..18e14a3a630 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -30,6 +30,7 @@ component("haiku_native") {
+ test("haiku_native_unittests") {
+   sources = [
+     "haiku_input_unittest.cc",
++    "haiku_m3_unittest.cc",
+     "haiku_popup_unittest.cc",
+     "select_file_dialog_haiku_unittest.cc",
+   ]
+@@ -45,6 +46,9 @@ test("haiku_native_unittests") {
+     "//ui/events",
+     "//ui/events:dom_keycode_converter",
+     "//ui/events:events_base",
++    "//ui/base/clipboard:clipboard_types",
++    "//ui/ozone/platform/haiku",
++    "//ui/platform_window",
+     "//ui/shell_dialogs",
+   ]
+ }
+diff --git a/ui/haiku_native/haiku_m3_unittest.cc b/ui/haiku_native/haiku_m3_unittest.cc
+new file mode 100644
+index 00000000000..08cebc770b1
+--- /dev/null
++++ b/ui/haiku_native/haiku_m3_unittest.cc
+@@ -0,0 +1,169 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/ozone/platform/haiku/haiku_clipboard.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
++#include "ui/ozone/platform/haiku/haiku_screen.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/events/event.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/platform_window/platform_window_delegate.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++namespace {
++
++class CrashDelegate : public PlatformWindowDelegate {
++ public:
++  bool constructing = true;
++  int bounds_during_ctor = 0;
++  int widget_available = 0;
++
++  gfx::Rect ConvertRectToPixels(const gfx::Rect& rect) const override {
++    return rect;
++  }
++  gfx::Rect ConvertRectToDIP(const gfx::Rect& rect) const override {
++    return rect;
++  }
++
++  void OnBoundsChanged(const BoundsChange&) override {
++    if (constructing)
++      ++bounds_during_ctor;
++  }
++  void OnDamageRect(const gfx::Rect&) override {}
++  void DispatchEvent(Event*) override {}
++  void OnCloseRequest() override {}
++  void OnClosed() override {}
++  void OnWindowStateChanged(PlatformWindowState, PlatformWindowState) override {}
++  void OnLostCapture() override {}
++  void OnAcceleratedWidgetAvailable(gfx::AcceleratedWidget) override {
++    ++widget_available;
++  }
++  void OnWillDestroyAcceleratedWidget() override {}
++  void OnAcceleratedWidgetDestroyed() override {}
++  void OnActivationChanged(bool) override {}
++  void OnCursorUpdate() override {}
++};
++
++TEST(HaikuM3Test, EmptyBoundsDoNotNotifyDuringConstruction) {
++  bool picked = false;
++  gfx::Rect chosen = HaikuChooseInitialBounds(gfx::Rect(), false,
++                                              gfx::Size(1920, 1080), &picked);
++  EXPECT_TRUE(picked);
++  EXPECT_FALSE(chosen.IsEmpty());
++  EXPECT_EQ(1024, chosen.width());
++  EXPECT_EQ(768, chosen.height());
++
++  base::test::TaskEnvironment env;
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  CrashDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.bounds = gfx::Rect();
++  {
++    HaikuWindow window(&delegate, std::move(properties), &manager);
++    EXPECT_EQ(0, delegate.bounds_during_ctor);
++    EXPECT_EQ(1, delegate.widget_available);
++    EXPECT_FALSE(window.GetBoundsInPixels().IsEmpty());
++    delegate.constructing = false;
++  }
++}
++
++TEST(HaikuM3Test, ClipboardMimeMapping) {
++  EXPECT_EQ("text/plain",
++            HaikuClipboardMimeToNative("text/plain;charset=utf-8"));
++  EXPECT_EQ("text/plain", HaikuClipboardMimeToNative("UTF8_STRING"));
++  EXPECT_EQ("text/html", HaikuClipboardMimeToNative("text/html"));
++  EXPECT_EQ("application/x-custom",
++            HaikuClipboardMimeToNative("application/x-custom"));
++  std::vector<std::string> text = HaikuClipboardMimeFromNative("text/plain");
++  ASSERT_EQ(2u, text.size());
++  EXPECT_EQ("text/plain", text[0]);
++  EXPECT_EQ("text/plain;charset=utf-8", text[1]);
++  std::vector<std::string> image = HaikuClipboardMimeFromNative("image/bitmap");
++  ASSERT_EQ(1u, image.size());
++  EXPECT_EQ("image/png", image[0]);
++}
++
++TEST(HaikuM3Test, ClipboardSequenceIgnoresDuplicate) {
++  HaikuClipboard clipboard;
++  int calls = 0;
++  clipboard.SetClipboardDataChangedCallback(base::BindRepeating(
++      [](int* calls, ClipboardBuffer) { ++*calls; }, &calls));
++  uint32_t start = clipboard.last_sequence();
++  clipboard.OnNativeChanged(start);
++  EXPECT_EQ(0, calls);
++  clipboard.OnNativeChanged(start + 1);
++  EXPECT_EQ(1, calls);
++  clipboard.OnNativeChanged(start + 1);
++  EXPECT_EQ(1, calls);
++}
++
++TEST(HaikuM3Test, ScreenScaleWorkAreaAndDip) {
++  EXPECT_FLOAT_EQ(1.0f, HaikuScaleFromFontSize(12.f));
++  EXPECT_FLOAT_EQ(1.5f, HaikuScaleFromFontSize(18.f));
++  EXPECT_FLOAT_EQ(1.0f, HaikuScaleFromFontSize(0.f));
++
++  gfx::Rect dip = HaikuPixelsToDipRect(gfx::Rect(0, 0, 1920, 1080), 1.5f);
++  EXPECT_EQ(1280, dip.width());
++  EXPECT_EQ(720, dip.height());
++
++  gfx::Rect screen(0, 0, 1920, 1080);
++  gfx::Rect deskbar(0, 0, 1920, 24);
++  gfx::Rect work = HaikuWorkAreaPx(screen, deskbar, false);
++  EXPECT_EQ(24, work.y());
++  EXPECT_EQ(1056, work.height());
++  EXPECT_TRUE(screen == HaikuWorkAreaPx(screen, deskbar, true));
++}
++
++TEST(HaikuM3Test, ImeEventTranslation) {
++  EXPECT_EQ(HaikuImeAction::kStart,
++            HaikuTranslateImeEvent(HN_WINDOW_EVENT_IME_STARTED, false, "",
++                                   false));
++  EXPECT_EQ(HaikuImeAction::kUpdate,
++            HaikuTranslateImeEvent(HN_WINDOW_EVENT_IME_CHANGED, false, "ni",
++                                   true));
++  EXPECT_EQ(HaikuImeAction::kCommit,
++            HaikuTranslateImeEvent(HN_WINDOW_EVENT_IME_CHANGED, true, "你",
++                                   true));
++  EXPECT_EQ(HaikuImeAction::kEnd,
++            HaikuTranslateImeEvent(HN_WINDOW_EVENT_IME_STOPPED, false, "",
++                                   true));
++  EXPECT_EQ(HaikuImeAction::kNone,
++            HaikuTranslateImeEvent(HN_WINDOW_EVENT_IME_CHANGED, false, "",
++                                   false));
++}
++
++TEST(HaikuM3Test, DropMimeKind) {
++  EXPECT_EQ(0, HaikuDropMimeKind("text/plain"));
++  EXPECT_EQ(1, HaikuDropMimeKind("text/html"));
++  EXPECT_EQ(2, HaikuDropMimeKind("text/x-url"));
++  EXPECT_EQ(2, HaikuDropMimeKind("application/x-vnd.Be-bookmark"));
++  EXPECT_EQ(3, HaikuDropMimeKind("refs"));
++  EXPECT_EQ(-1, HaikuDropMimeKind("application/octet-stream"));
++}
++
++TEST(HaikuM3Test, AbiVersion4Layout) {
++  EXPECT_EQ(4, HN_WINDOW_API_VERSION);
++  EXPECT_EQ(6, HN_API_VERSION);
++  EXPECT_GT(offsetof(hn_window_api, screen_watch),
++            offsetof(hn_window_api, window_create_ex));
++  EXPECT_GT(offsetof(hn_window_event, ime_opcode),
++            offsetof(hn_window_event, utf8));
++  EXPECT_EQ(HN_WINDOW_EVENT_V3_SIZE, offsetof(hn_window_event, ime_opcode));
++  hn_window_api old = {};
++  old.version = 3;
++  old.struct_size = offsetof(hn_window_api, clipboard_write);
++  EXPECT_FALSE(hn_window_api_has_v4(&old));
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index a9f1789eb37..1fa5612e734 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -164,7 +164,7 @@ typedef void (*hn_notify_click_fn)(void* ctx, const char* message_id);
+  * back into this API from the callback. The GPU process must not call any of
+  * these (they live in the browser, next to BApplication). */
+ 
+-#define HN_WINDOW_API_VERSION 3
++#define HN_WINDOW_API_VERSION 4
+ 
+ enum hn_window_event_kind {
+   HN_WINDOW_EVENT_BOUNDS = 1,
+@@ -178,8 +178,61 @@ enum hn_window_event_kind {
+   HN_WINDOW_EVENT_CAPTURE_LOST = 8,
+   /* window_id 0. Haiku asked the application to quit (shutdown or Deskbar). */
+   HN_WINDOW_EVENT_APP_QUIT = 9,
++  /* ---- version 4 (stage 11.4–11.6). Old kinds stay. window_id 0 for
++   * CLIPBOARD_CHANGED and SCREEN_CHANGED. ---- */
++  HN_WINDOW_EVENT_CLIPBOARD_CHANGED = 10,
++  HN_WINDOW_EVENT_DRAG_ENTER = 11,
++  HN_WINDOW_EVENT_DRAG_MOTION = 12,
++  HN_WINDOW_EVENT_DRAG_LEAVE = 13,
++  HN_WINDOW_EVENT_DRAG_DROP = 14,
++  HN_WINDOW_EVENT_DRAG_FINISHED = 15,
++  HN_WINDOW_EVENT_IME_STARTED = 16,
++  HN_WINDOW_EVENT_IME_CHANGED = 17,
++  HN_WINDOW_EVENT_IME_STOPPED = 18,
++  HN_WINDOW_EVENT_SCREEN_CHANGED = 19,
+ };
+ 
++/* One MIME payload. Pointers are valid only during the shim callback. */
++typedef struct hn_data_part {
++  const char* mime; /* UTF-8, NUL-terminated */
++  const uint8_t* bytes;
++  uint32_t length;
++} hn_data_part;
++
++/* Outgoing drag. All pointers are copied by the shim before return. */
++typedef struct hn_drag_offer {
++  uint32_t struct_size;
++  const hn_data_part* parts;
++  uint32_t part_count;
++  const char* const* paths; /* absolute UTF-8 file paths, or NULL */
++  uint32_t path_count;
++  const char* url;       /* UTF-8, or NULL */
++  const char* url_title; /* UTF-8, or NULL */
++  const uint8_t* image_bgra; /* not premultiplied, or NULL */
++  int32_t image_width;
++  int32_t image_height;
++  int32_t image_stride;
++  int32_t hotspot_x;
++  int32_t hotspot_y;
++} hn_drag_offer;
++
++/* One BScreen. Coordinates are Haiku screen pixels (Frame origin, not 0,0). */
++typedef struct hn_screen_info {
++  uint32_t struct_size;
++  int32_t index;
++  int32_t primary; /* 1 for the main screen */
++  int32_t x;
++  int32_t y;
++  int32_t width;
++  int32_t height;
++  int32_t work_x;
++  int32_t work_y;
++  int32_t work_width;
++  int32_t work_height;
++  float scale; /* be_plain_font->Size() / 12, or 1 */
++  int64_t refresh_interval_us;
++} hn_screen_info;
++
+ enum hn_platform_state {
+   HN_STATE_NORMAL = 0,
+   HN_STATE_MAXIMIZED = 1,
+@@ -268,8 +321,24 @@ typedef struct hn_window_event {
+   int32_t utf8_len;
+   int64_t when_us; /* system_time() microseconds, 0 if the message had none */
+   char utf8[16];   /* not necessarily NUL-terminated; use utf8_len */
++  /* ---- version 4. Appended. A reader checks struct_size before these.
++   * Pointers are valid only during the callback; Chromium copies them
++   * before returning to the shim. ---- */
++  int32_t ime_opcode;    /* B_INPUT_METHOD_* */
++  int32_t ime_confirmed; /* 1 when be:confirmed */
++  int32_t drag_result;   /* 1 dropped, 0 cancelled; DRAG_FINISHED */
++  uint32_t sequence;     /* clipboard SystemCount or screen generation */
++  const char* text;      /* IME be:string, UTF-8, or NULL */
++  uint32_t text_len;
++  const hn_data_part* parts;
++  uint32_t part_count;
++  const char* const* paths;
++  uint32_t path_count;
+ } hn_window_event;
+ 
++/* Size of the version-3 event. A version-4 reader still accepts this. */
++#define HN_WINDOW_EVENT_V3_SIZE offsetof(hn_window_event, ime_opcode)
++
+ typedef void (*hn_window_event_fn)(void* ctx, const hn_window_event* event);
+ 
+ typedef struct hn_window_api {
+@@ -355,6 +424,49 @@ typedef struct hn_window_api {
+    * window_create stays and still makes a normal top-level window. */
+   int (*window_create_ex)(uint32_t id, const struct hn_window_create_params* params,
+                           hn_window_event_fn cb, void* ctx);
++
++  /* ---- version 4 (stage 11.4–11.6). Appended; v3 callers stop at
++   * window_create_ex. Clipboard and screen calls require app_start.
++   * They must not be used by the Wayland backend. ---- */
++  /* Writes every part in one Lock/Clear/write/Commit. |bitmap_bgra| may be
++   * NULL; otherwise the shim also stores an archived BBitmap so Haiku apps
++   * that read image/bitmap can paste. Returns 0 on success. */
++  int (*clipboard_write)(const hn_data_part* parts, uint32_t part_count,
++                         const uint8_t* bitmap_bgra, int32_t bitmap_width,
++                         int32_t bitmap_height, int32_t bitmap_stride);
++  /* Copies one MIME into |out|. On entry |*inout_len| is the capacity of
++   * |out|. On success |*inout_len| is the byte count. If the buffer is too
++   * small, writes the needed size and returns 1. Missing type: returns 2. */
++  int (*clipboard_read)(const char* mime, uint8_t* out, uint32_t* inout_len);
++  /* NUL-separated MIME names. Same length protocol as clipboard_read. */
++  int (*clipboard_mimes)(char* out, uint32_t* inout_len);
++  /* If the clipboard has an archived bitmap and no image/png, copies BGRA
++   * (not premultiplied). Same length protocol. |*width| and |*height| receive
++   * the pixel size. Returns 2 if there is no bitmap. */
++  int (*clipboard_read_bitmap)(uint8_t* out, uint32_t* inout_len,
++                               int32_t* width, int32_t* height);
++  int (*clipboard_is_owner)(void); /* 1 if DataSource is this application */
++  uint32_t (*clipboard_sequence)(void); /* be_clipboard->SystemCount() */
++  /* StartWatching on be_app. CLIPBOARD_CHANGED events follow. 0 ok. */
++  int (*clipboard_watch)(void);
++
++  /* Starts BView::DragMessage. Returns 0 if the drag started. Completion is
++   * HN_WINDOW_EVENT_DRAG_FINISHED. */
++  int (*window_start_drag)(uint32_t id, const hn_drag_offer* offer);
++  void (*window_cancel_drag)(uint32_t id);
++  int (*window_update_drag_image)(uint32_t id, int32_t width, int32_t height,
++                                  int32_t hotspot_x, int32_t hotspot_y,
++                                  const uint8_t* bgra, int32_t stride_bytes);
++
++  /* Caret rectangle in Haiku screen pixels, used to answer
++   * B_INPUT_METHOD_LOCATION_REQUEST. */
++  void (*window_set_caret)(uint32_t id, int32_t x, int32_t y, int32_t width,
++                           int32_t height);
++
++  int (*screen_count)(void);
++  int (*screen_get)(int32_t index, hn_screen_info* out);
++  /* SCREEN_CHANGED on B_SCREEN_CHANGED, B_COLORS_UPDATED, B_FONTS_UPDATED. */
++  int (*screen_watch)(void);
+ } hn_window_api;
+ 
+ /* Values stored in hn_window_create_params::kind. */
+@@ -589,9 +701,9 @@ static inline int hn_has_window(const hn_api* api) {
+ }
+ 
+ /* The window group, or NULL if the hook is missing or the group is older than
+- * version 3. The native platform requires window_create_ex; a v2 shim makes
+- * --ozone-platform=haiku fail in InitializeUI instead of opening popups as
+- * titled top-level windows. Wayland does not call this. */
++ * version 3. A v2 shim makes --ozone-platform=haiku fail in InitializeUI
++ * instead of opening popups as titled top-level windows. Version 4 members
++ * are checked separately by hn_window_api_has_v4. Wayland does not call this. */
+ static inline const hn_window_api* hn_window_api_get(const hn_api* api) {
+   if (!hn_has_window(api))
+     return NULL;
+@@ -618,6 +730,20 @@ static inline const hn_window_api* hn_window_api_get(const hn_api* api) {
+   return w;
+ }
+ 
++/* 1 if |w| has the version-4 clipboard, drag, IME caret and screen members. */
++static inline int hn_window_api_has_v4(const hn_window_api* w) {
++  return w != NULL && w->version >= 4 &&
++         w->struct_size >= offsetof(hn_window_api, screen_watch) +
++                               sizeof(w->screen_watch) &&
++         w->clipboard_write != NULL && w->clipboard_read != NULL &&
++         w->clipboard_mimes != NULL && w->clipboard_read_bitmap != NULL &&
++         w->clipboard_is_owner != NULL && w->clipboard_sequence != NULL &&
++         w->clipboard_watch != NULL && w->window_start_drag != NULL &&
++         w->window_cancel_drag != NULL && w->window_update_drag_image != NULL &&
++         w->window_set_caret != NULL && w->screen_count != NULL &&
++         w->screen_get != NULL && w->screen_watch != NULL;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+diff --git a/ui/haiku_native/haiku_popup_unittest.cc b/ui/haiku_native/haiku_popup_unittest.cc
+index 433451fa4f4..1beecb09b73 100644
+--- a/ui/haiku_native/haiku_popup_unittest.cc
++++ b/ui/haiku_native/haiku_popup_unittest.cc
+@@ -133,7 +133,7 @@ TEST(HaikuPopupTest, OutsidePressDismissesCaptureUnlessClickIsOnSubmenu) {
+ }
+ 
+ TEST(HaikuPopupTest, WindowApiAndFileRequestStayBackwardCompatible) {
+-  EXPECT_EQ(3, HN_WINDOW_API_VERSION);
++  EXPECT_EQ(4, HN_WINDOW_API_VERSION);
+   EXPECT_EQ(6, HN_API_VERSION);
+   // A v1 request ends at parent_hint. parent_widget sits after that, so an
+   // old struct_size does not cover the new field.
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+index 8b4b3e547c5..3a06f8bef48 100644
+--- a/ui/ozone/platform/haiku/BUILD.gn
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -4,7 +4,11 @@
+ 
+ assert(is_haiku)
+ 
+-visibility = [ "//ui/ozone/*" ]
++visibility = [
++  "//ui/ozone/*",
++  # haiku_native_unittests constructs HaikuWindow and links the platform.
++  "//ui/haiku_native:*",
++]
+ 
+ source_set("haiku") {
+   sources = [
+@@ -12,10 +16,14 @@ source_set("haiku") {
+     "client_native_pixmap_factory_haiku.h",
+     "haiku_canvas_surface.cc",
+     "haiku_canvas_surface.h",
++    "haiku_clipboard.cc",
++    "haiku_clipboard.h",
+     "haiku_frame_gpu.cc",
+     "haiku_frame_gpu.h",
+     "haiku_frame_host.cc",
+     "haiku_frame_host.h",
++    "haiku_ime.cc",
++    "haiku_ime.h",
+     "haiku_input.cc",
+     "haiku_input.h",
+     "haiku_popup.cc",
+@@ -43,7 +51,12 @@ source_set("haiku") {
+     "//mojo/public/cpp/bindings",
+     "//skia",
+     "//ui/base",
++    "//ui/base/clipboard:clipboard_types",
++    "//ui/base/clipboard:file_info",
++    "//ui/base/dragdrop:types",
+     "//ui/base/ime",
++    "//ui/base/ime/linux",
++    "//ui/gfx/codec",
+     "//ui/display",
+     "//ui/events",
+     "//ui/events:dom_keycode_converter",
+diff --git a/ui/ozone/platform/haiku/DEPS b/ui/ozone/platform/haiku/DEPS
+index 691a7c7fb10..fca7b9184bf 100644
+--- a/ui/ozone/platform/haiku/DEPS
++++ b/ui/ozone/platform/haiku/DEPS
+@@ -2,4 +2,10 @@ include_rules = [
+   "+mojo/public",
+   "+skia/ext",
+   "+ui/haiku_native",
++  "+ui/gfx/codec",
++  "+third_party/skia",
++  "+ui/base/clipboard",
++  "+ui/base/dragdrop",
++  "+ui/base/ime",
++  "+url",
+ ]
+diff --git a/ui/ozone/platform/haiku/haiku_clipboard.cc b/ui/ozone/platform/haiku/haiku_clipboard.cc
+new file mode 100644
+index 00000000000..7d0e46566b3
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_clipboard.cc
+@@ -0,0 +1,252 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_clipboard.h"
++
++#include <algorithm>
++#include <cstring>
++#include <string_view>
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/logging.h"
++#include "base/memory/ref_counted_memory.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/codec/png_codec.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace ui {
++
++namespace {
++
++HaikuClipboard* g_clipboard = nullptr;
++
++const hn_window_api* V4() {
++  const hn_window_api* api = hn_window_api_get(haiku_native::GetApi());
++  if (!hn_window_api_has_v4(api))
++    return nullptr;
++  return api;
++}
++
++}  // namespace
++
++std::string HaikuClipboardMimeToNative(const std::string& mime) {
++  if (mime == "text/plain" || mime == "text/plain;charset=utf-8" ||
++      mime == "UTF8_STRING" || mime == "STRING" || mime == "TEXT") {
++    return "text/plain";
++  }
++  if (mime == "text/html" || mime == "text/html;charset=utf-8")
++    return "text/html";
++  return mime;
++}
++
++std::vector<std::string> HaikuClipboardMimeFromNative(const std::string& mime) {
++  if (mime == "text/plain")
++    return {"text/plain", "text/plain;charset=utf-8"};
++  if (mime == "text/html")
++    return {"text/html"};
++  if (mime == "image/png" || mime == "image/bitmap")
++    return {"image/png"};
++  return {mime};
++}
++
++HaikuClipboard::HaikuClipboard() {
++  g_clipboard = this;
++  if (const hn_window_api* api = V4()) {
++    last_sequence_ = api->clipboard_sequence();
++    api->clipboard_watch();
++  }
++}
++
++HaikuClipboard::~HaikuClipboard() {
++  if (g_clipboard == this)
++    g_clipboard = nullptr;
++}
++
++void HaikuClipboard::OfferClipboardData(ClipboardBuffer buffer,
++                                        const DataMap& data_map) {
++  if (buffer != ClipboardBuffer::kCopyPaste)
++    return;
++  const hn_window_api* api = V4();
++  if (!api)
++    return;
++
++  std::vector<std::string> mime_keep;
++  std::vector<std::vector<uint8_t>> byte_keep;
++  std::vector<uint8_t> png;
++  for (const auto& entry : data_map) {
++    if (!entry.second)
++      continue;
++    std::string native = HaikuClipboardMimeToNative(entry.first);
++    // One Haiku field per native name. Prefer the first Chrome alias.
++    if (std::find(mime_keep.begin(), mime_keep.end(), native) !=
++        mime_keep.end()) {
++      continue;
++    }
++    // SAFETY: RefCountedBytes owns |size| bytes at |data|.
++    base::span<const uint8_t> span = UNSAFE_TODO(
++        base::span(entry.second->data(), entry.second->size()));
++    mime_keep.push_back(native);
++    byte_keep.emplace_back(span.begin(), span.end());
++    if (native == "image/png")
++      png.assign(span.begin(), span.end());
++  }
++
++  std::vector<hn_data_part> parts;
++  parts.reserve(mime_keep.size());
++  for (size_t i = 0; i < mime_keep.size(); ++i) {
++    hn_data_part part = {};
++    part.mime = mime_keep[i].c_str();
++    part.bytes = byte_keep[i].data();
++    part.length = static_cast<uint32_t>(byte_keep[i].size());
++    parts.push_back(part);
++  }
++
++  std::vector<uint8_t> bgra;
++  int width = 0;
++  int height = 0;
++  int stride = 0;
++  if (!png.empty()) {
++    auto decoded = gfx::PNGCodec::Decode(base::span<const uint8_t>(png),
++                                         gfx::PNGCodec::FORMAT_BGRA);
++    if (decoded && decoded->width > 0 && decoded->height > 0) {
++      bgra = std::move(decoded->output);
++      width = decoded->width;
++      height = decoded->height;
++      stride = width * 4;
++    }
++  }
++
++  api->clipboard_write(parts.empty() ? nullptr : parts.data(),
++                       static_cast<uint32_t>(parts.size()),
++                       bgra.empty() ? nullptr : bgra.data(), width, height,
++                       stride);
++  last_sequence_ = api->clipboard_sequence();
++}
++
++void HaikuClipboard::RequestClipboardData(ClipboardBuffer buffer,
++                                          const std::string& mime_type,
++                                          RequestDataClosure callback) {
++  if (buffer != ClipboardBuffer::kCopyPaste) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  const hn_window_api* api = V4();
++  if (!api) {
++    std::move(callback).Run(nullptr);
++    return;
++  }
++  std::string native = HaikuClipboardMimeToNative(mime_type);
++  uint32_t len = 0;
++  int rc = api->clipboard_read(native.c_str(), nullptr, &len);
++  if (rc == 1 && len > 0) {
++    std::vector<uint8_t> bytes(len);
++    rc = api->clipboard_read(native.c_str(), bytes.data(), &len);
++    if (rc == 0) {
++      std::move(callback).Run(
++          base::MakeRefCounted<base::RefCountedBytes>(std::move(bytes)));
++      return;
++    }
++  }
++  if (native == "image/png") {
++    int32_t width = 0;
++    int32_t height = 0;
++    len = 0;
++    rc = api->clipboard_read_bitmap(nullptr, &len, &width, &height);
++    if (rc == 1 && len > 0 && width > 0 && height > 0) {
++      std::vector<uint8_t> bgra(len);
++      rc = api->clipboard_read_bitmap(bgra.data(), &len, &width, &height);
++      if (rc == 0) {
++        SkImageInfo info = SkImageInfo::Make(width, height, kBGRA_8888_SkColorType,
++                                             kUnpremul_SkAlphaType);
++        SkBitmap bitmap;
++        if (bitmap.installPixels(info, bgra.data(),
++                                 static_cast<size_t>(width) * 4)) {
++          if (auto png = gfx::PNGCodec::EncodeBGRASkBitmap(bitmap, false)) {
++            std::move(callback).Run(
++                base::MakeRefCounted<base::RefCountedBytes>(std::move(*png)));
++            return;
++          }
++        }
++      }
++    }
++  }
++  std::move(callback).Run(nullptr);
++}
++
++void HaikuClipboard::GetAvailableMimeTypes(ClipboardBuffer buffer,
++                                           GetMimeTypesClosure callback) {
++  std::vector<std::string> out;
++  if (buffer != ClipboardBuffer::kCopyPaste) {
++    std::move(callback).Run(out);
++    return;
++  }
++  const hn_window_api* api = V4();
++  if (!api) {
++    std::move(callback).Run(out);
++    return;
++  }
++  uint32_t len = 0;
++  int rc = api->clipboard_mimes(nullptr, &len);
++  if (rc == 1 && len > 0) {
++    std::vector<char> buf(len);
++    rc = api->clipboard_mimes(buf.data(), &len);
++    if (rc == 0) {
++      base::span<const char> chars = buf;
++      size_t i = 0;
++      while (i < len) {
++        size_t start = i;
++        while (i < len && chars[i] != '\0')
++          ++i;
++        if (i > start) {
++          base::span<const char> piece = chars.subspan(start, i - start);
++          std::string native(piece.begin(), piece.end());
++          for (const std::string& mime : HaikuClipboardMimeFromNative(native)) {
++            if (std::find(out.begin(), out.end(), mime) == out.end())
++              out.push_back(mime);
++          }
++        }
++        ++i;
++      }
++    }
++  }
++  std::move(callback).Run(out);
++}
++
++void HaikuClipboard::IsSelectionOwner(ClipboardBuffer buffer,
++                                      IsSelectionOwnerClosure callback) {
++  if (buffer != ClipboardBuffer::kCopyPaste) {
++    std::move(callback).Run(false);
++    return;
++  }
++  const hn_window_api* api = V4();
++  std::move(callback).Run(api && api->clipboard_is_owner() != 0);
++}
++
++void HaikuClipboard::SetClipboardDataChangedCallback(
++    ClipboardDataChangedCallback callback) {
++  callback_ = std::move(callback);
++}
++
++bool HaikuClipboard::IsSelectionBufferAvailable() const {
++  return false;
++}
++
++void HaikuClipboard::OnNativeChanged(uint32_t sequence) {
++  // Sequence 0 is a valid count, so "seen before" is tracked separately.
++  if (has_last_sequence_ && sequence == last_sequence_)
++    return;
++  last_sequence_ = sequence;
++  has_last_sequence_ = true;
++  if (callback_)
++    callback_.Run(ClipboardBuffer::kCopyPaste);
++}
++
++HaikuClipboard* GetHaikuClipboard() {
++  return g_clipboard;
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_clipboard.h b/ui/ozone/platform/haiku/haiku_clipboard.h
+new file mode 100644
+index 00000000000..c3e86df4a73
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_clipboard.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_CLIPBOARD_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_CLIPBOARD_H_
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "ui/ozone/public/platform_clipboard.h"
++
++namespace ui {
++
++// Chrome MIME name -> Haiku clipboard field name. text/plain;charset=utf-8
++// and the Linux aliases become text/plain. Unknown names pass through.
++std::string HaikuClipboardMimeToNative(const std::string& mime);
++
++// Haiku field name -> Chrome MIME names to advertise. text/plain becomes
++// text/plain and text/plain;charset=utf-8.
++std::vector<std::string> HaikuClipboardMimeFromNative(const std::string& mime);
++
++class HaikuClipboard : public PlatformClipboard {
++ public:
++  HaikuClipboard();
++  HaikuClipboard(const HaikuClipboard&) = delete;
++  HaikuClipboard& operator=(const HaikuClipboard&) = delete;
++  ~HaikuClipboard() override;
++
++  void OfferClipboardData(ClipboardBuffer buffer,
++                          const DataMap& data_map) override;
++  void RequestClipboardData(ClipboardBuffer buffer,
++                            const std::string& mime_type,
++                            RequestDataClosure callback) override;
++  void GetAvailableMimeTypes(ClipboardBuffer buffer,
++                             GetMimeTypesClosure callback) override;
++  void IsSelectionOwner(ClipboardBuffer buffer,
++                        IsSelectionOwnerClosure callback) override;
++  void SetClipboardDataChangedCallback(
++      ClipboardDataChangedCallback callback) override;
++  bool IsSelectionBufferAvailable() const override;
++
++  void OnNativeChanged(uint32_t sequence);
++  uint32_t last_sequence() const { return last_sequence_; }
++
++ private:
++  ClipboardDataChangedCallback callback_;
++  uint32_t last_sequence_ = 0;
++  bool has_last_sequence_ = true;
++  // last_sequence_ is the baseline from construction on, even without a shim.
++};
++
++HaikuClipboard* GetHaikuClipboard();
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_CLIPBOARD_H_
+diff --git a/ui/ozone/platform/haiku/haiku_ime.cc b/ui/ozone/platform/haiku/haiku_ime.cc
+new file mode 100644
+index 00000000000..497d9977e23
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_ime.cc
+@@ -0,0 +1,217 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_ime.h"
++
++#include <algorithm>
++#include <cmath>
++#include <map>
++
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "ui/base/ime/composition_text.h"
++#include "ui/base/ime/ime_text_span.h"
++#include "ui/events/event.h"
++#include "ui/gfx/range/range.h"
++#include "ui/ozone/platform/haiku/haiku_clipboard.h"
++#include "ui/ozone/platform/haiku/haiku_screen.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
++
++namespace ui {
++
++namespace {
++
++std::map<gfx::AcceleratedWidget, HaikuInputMethodContext*>& Contexts() {
++  static base::NoDestructor<
++      std::map<gfx::AcceleratedWidget, HaikuInputMethodContext*>>
++      contexts;
++  return *contexts;
++}
++HaikuScreen* g_screen = nullptr;
++HaikuWindowManager* g_manager = nullptr;
++
++}  // namespace
++
++HaikuImeAction HaikuTranslateImeEvent(int event_kind,
++                                      bool confirmed,
++                                      const std::string& text,
++                                      bool already_composing) {
++  if (event_kind == HN_WINDOW_EVENT_IME_STARTED)
++    return HaikuImeAction::kStart;
++  if (event_kind == HN_WINDOW_EVENT_IME_STOPPED)
++    return already_composing ? HaikuImeAction::kEnd : HaikuImeAction::kNone;
++  if (event_kind != HN_WINDOW_EVENT_IME_CHANGED)
++    return HaikuImeAction::kNone;
++  if (confirmed)
++    return HaikuImeAction::kCommit;
++  if (text.empty())
++    return already_composing ? HaikuImeAction::kEnd : HaikuImeAction::kNone;
++  return HaikuImeAction::kUpdate;
++}
++
++HaikuInputMethodContext::HaikuInputMethodContext(
++    LinuxInputMethodContextDelegate* delegate,
++    gfx::AcceleratedWidget widget)
++    : delegate_(delegate), widget_(widget) {
++  Contexts()[widget_] = this;
++}
++
++HaikuInputMethodContext::~HaikuInputMethodContext() {
++  auto it = Contexts().find(widget_);
++  if (it != Contexts().end() && it->second == this)
++    Contexts().erase(it);
++}
++
++bool HaikuInputMethodContext::DispatchKeyEvent(const ui::KeyEvent& key_event) {
++  // Normal typing stays on the key event. While a composition is open, a
++  // printable KeyDown would insert the same text the IME already delivered.
++  if (!composing_)
++    return false;
++  if (key_event.type() != EventType::kKeyPressed)
++    return false;
++  return key_event.GetDomKey().IsCharacter();
++}
++
++bool HaikuInputMethodContext::IsPeekKeyEvent(const ui::KeyEvent&) {
++  return false;
++}
++
++void HaikuInputMethodContext::SetCursorLocation(const gfx::Rect& rect) {
++  // |rect| is screen DIP. Scale is applied by the host; Haiku windows store
++  // pixels, and with the current single scale the numbers match when scale
++  // is 1. The shim wants Haiku screen pixels, so the window adds the origin.
++  if (!delegate_)
++    return;
++  // The caret is delivered to the focused window through the platform.
++  HaikuSetCaretForWidget(delegate_->GetClientWindowKey(), rect);
++}
++
++void HaikuInputMethodContext::SetSurroundingText(const std::u16string&,
++                                                 const gfx::Range&,
++                                                 const gfx::Range&,
++                                                 const gfx::Range&) {}
++
++void HaikuInputMethodContext::Reset() {
++  if (composing_ && delegate_)
++    delegate_->OnPreeditEnd();
++  composing_ = false;
++}
++
++void HaikuInputMethodContext::UpdateFocus(
++    bool has_client,
++    TextInputType,
++    const TextInputClientAttributes&,
++    TextInputClient::FocusReason) {
++  has_client_ = has_client;
++  if (!has_client)
++    Reset();
++}
++
++VirtualKeyboardController*
++HaikuInputMethodContext::GetVirtualKeyboardController() {
++  return nullptr;
++}
++
++void HaikuInputMethodContext::OnImeEvent(int event_kind,
++                                         const std::string& text,
++                                         bool confirmed) {
++  if (!delegate_ || !has_client_)
++    return;
++  HaikuImeAction action =
++      HaikuTranslateImeEvent(event_kind, confirmed, text, composing_);
++  switch (action) {
++    case HaikuImeAction::kStart:
++      if (!composing_) {
++        delegate_->OnPreeditStart();
++        composing_ = true;
++      }
++      break;
++    case HaikuImeAction::kUpdate: {
++      if (!composing_) {
++        delegate_->OnPreeditStart();
++        composing_ = true;
++      }
++      CompositionText composition;
++      composition.text = base::UTF8ToUTF16(text);
++      composition.selection = gfx::Range(composition.text.size());
++      if (!composition.text.empty()) {
++        composition.ime_text_spans.push_back(ImeTextSpan(
++            ImeTextSpan::Type::kComposition, 0, composition.text.size()));
++      }
++      delegate_->OnPreeditChanged(composition);
++      break;
++    }
++    case HaikuImeAction::kCommit:
++      delegate_->OnCommit(base::UTF8ToUTF16(text));
++      if (composing_) {
++        delegate_->OnPreeditEnd();
++        composing_ = false;
++      }
++      break;
++    case HaikuImeAction::kEnd:
++      delegate_->OnPreeditEnd();
++      composing_ = false;
++      break;
++    case HaikuImeAction::kNone:
++      break;
++  }
++}
++
++std::unique_ptr<LinuxInputMethodContext> CreateHaikuInputMethodContext(
++    LinuxInputMethodContextDelegate* delegate) {
++  gfx::AcceleratedWidget widget = gfx::kNullAcceleratedWidget;
++  if (delegate)
++    widget = delegate->GetClientWindowKey();
++  return std::make_unique<HaikuInputMethodContext>(delegate, widget);
++}
++
++void HaikuImeDispatch(gfx::AcceleratedWidget widget,
++                      int event_kind,
++                      const std::string& text,
++                      bool confirmed) {
++  auto it = Contexts().find(widget);
++  if (it == Contexts().end() || !it->second)
++    return;
++  it->second->OnImeEvent(event_kind, text, confirmed);
++}
++
++void HaikuSetScreenForEvents(HaikuScreen* screen) {
++  g_screen = screen;
++}
++
++void HaikuSetWindowManagerForEvents(HaikuWindowManager* manager) {
++  g_manager = manager;
++}
++
++void HaikuSetCaretForWidget(gfx::AcceleratedWidget widget,
++                            const gfx::Rect& caret_screen) {
++  if (!g_manager)
++    return;
++  gfx::Rect pixels = caret_screen;
++  if (g_screen) {
++    float scale = g_screen->device_scale();
++    if (scale > 0.f && scale != 1.f) {
++      pixels = gfx::Rect(
++          static_cast<int>(std::lround(caret_screen.x() * scale)),
++          static_cast<int>(std::lround(caret_screen.y() * scale)),
++          std::max(1, static_cast<int>(std::lround(caret_screen.width() * scale))),
++          std::max(1, static_cast<int>(
++                          std::lround(caret_screen.height() * scale))));
++    }
++  }
++  g_manager->SetCaret(widget, pixels);
++}
++
++void HaikuOnPlatformEvent(const hn_window_event& event) {
++  if (event.kind == HN_WINDOW_EVENT_CLIPBOARD_CHANGED) {
++    if (HaikuClipboard* clipboard = GetHaikuClipboard())
++      clipboard->OnNativeChanged(event.sequence);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_SCREEN_CHANGED && g_screen)
++    g_screen->ReloadFromShim();
++}
++
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_ime.h b/ui/ozone/platform/haiku/haiku_ime.h
+new file mode 100644
+index 00000000000..f269063bc67
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_ime.h
+@@ -0,0 +1,84 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_IME_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_IME_H_
++
++#include <memory>
++#include <string>
++
++#include "ui/base/ime/linux/linux_input_method_context.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace ui {
++
++class HaikuWindow;
++
++// Turns one Haiku input-method event into Chromium composition calls.
++// |confirmed| commits |text|; otherwise |text| is the preedit.
++enum class HaikuImeAction {
++  kNone,
++  kStart,
++  kUpdate,
++  kCommit,
++  kEnd,
++};
++
++HaikuImeAction HaikuTranslateImeEvent(int event_kind,
++                                      bool confirmed,
++                                      const std::string& text,
++                                      bool already_composing);
++
++class HaikuInputMethodContext : public LinuxInputMethodContext {
++ public:
++  HaikuInputMethodContext(LinuxInputMethodContextDelegate* delegate,
++                          gfx::AcceleratedWidget widget);
++  HaikuInputMethodContext(const HaikuInputMethodContext&) = delete;
++  HaikuInputMethodContext& operator=(const HaikuInputMethodContext&) = delete;
++  ~HaikuInputMethodContext() override;
++
++  bool DispatchKeyEvent(const ui::KeyEvent& key_event) override;
++  bool IsPeekKeyEvent(const ui::KeyEvent& key_event) override;
++  void SetCursorLocation(const gfx::Rect& rect) override;
++  void SetSurroundingText(const std::u16string& text,
++                          const gfx::Range& text_range,
++                          const gfx::Range& composition_range,
++                          const gfx::Range& selection_range) override;
++  void Reset() override;
++  void UpdateFocus(bool has_client,
++                   TextInputType old_type,
++                   const TextInputClientAttributes& new_client_attributes,
++                   TextInputClient::FocusReason reason) override;
++  VirtualKeyboardController* GetVirtualKeyboardController() override;
++
++  void OnImeEvent(int event_kind, const std::string& text, bool confirmed);
++  gfx::AcceleratedWidget widget() const { return widget_; }
++  bool composing() const { return composing_; }
++
++ private:
++  raw_ptr<LinuxInputMethodContextDelegate> delegate_;
++  gfx::AcceleratedWidget widget_;
++  bool composing_ = false;
++  bool has_client_ = false;
++};
++
++std::unique_ptr<LinuxInputMethodContext> CreateHaikuInputMethodContext(
++    LinuxInputMethodContextDelegate* delegate);
++
++void HaikuImeDispatch(gfx::AcceleratedWidget widget,
++                      int event_kind,
++                      const std::string& text,
++                      bool confirmed);
++
++void HaikuOnPlatformEvent(const hn_window_event& event);
++void HaikuSetCaretForWidget(gfx::AcceleratedWidget widget,
++                            const gfx::Rect& caret_screen);
++void HaikuSetScreenForEvents(class HaikuScreen* screen);
++void HaikuSetWindowManagerForEvents(class HaikuWindowManager* manager);
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_IME_H_
+diff --git a/ui/ozone/platform/haiku/haiku_screen.cc b/ui/ozone/platform/haiku/haiku_screen.cc
+index 5f6e4a76427..f10d725fdfb 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.cc
++++ b/ui/ozone/platform/haiku/haiku_screen.cc
+@@ -4,18 +4,24 @@
+ 
+ #include "ui/ozone/platform/haiku/haiku_screen.h"
+ 
++#include <algorithm>
++#include <cmath>
++
++#include "base/memory/raw_ptr.h"
+ #include "ui/display/display_observer.h"
+ #include "ui/gfx/display_color_spaces.h"
++#include "ui/gfx/geometry/point.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/haiku_native/haiku_native.h"
+ #include "ui/haiku_native/haiku_native_api.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
+ 
+ namespace ui {
+ 
+ namespace {
+ 
+-// Not display::kDefaultDisplayId (-2, "no display").
+-constexpr int64_t kHaikuDisplayId = 1;
++constexpr int64_t kHaikuDisplayIdBase = 1;
+ 
+ float RefreshHz(int64_t interval_us) {
+   if (interval_us <= 0)
+@@ -23,35 +29,172 @@ float RefreshHz(int64_t interval_us) {
+   return 1000000.0f / static_cast<float>(interval_us);
+ }
+ 
++int Dip(int pixels, float scale) {
++  if (scale <= 0.f)
++    scale = 1.f;
++  return static_cast<int>(std::lround(static_cast<float>(pixels) / scale));
++}
++
+ }  // namespace
+ 
++float HaikuScaleFromFontSize(float font_size) {
++  if (font_size <= 0.f)
++    return 1.0f;
++  return font_size / 12.0f;
++}
++
++gfx::Rect HaikuPixelsToDipRect(const gfx::Rect& pixels, float scale) {
++  return gfx::Rect(Dip(pixels.x(), scale), Dip(pixels.y(), scale),
++                   std::max(1, Dip(pixels.width(), scale)),
++                   std::max(1, Dip(pixels.height(), scale)));
++}
++
++gfx::Rect HaikuWorkAreaPx(const gfx::Rect& screen,
++                          const gfx::Rect& deskbar,
++                          bool deskbar_auto_hide) {
++  if (deskbar_auto_hide || deskbar.IsEmpty() || !screen.Intersects(deskbar))
++    return screen;
++  gfx::Rect overlap = screen;
++  overlap.Intersect(deskbar);
++  gfx::Rect work = screen;
++  const int dist_left = overlap.x() - screen.x();
++  const int dist_top = overlap.y() - screen.y();
++  const int dist_right = screen.right() - overlap.right();
++  const int dist_bottom = screen.bottom() - overlap.bottom();
++  const int nearest = std::min(std::min(dist_left, dist_right),
++                               std::min(dist_top, dist_bottom));
++  if (nearest == dist_top && overlap.width() >= overlap.height()) {
++    work.set_y(overlap.bottom());
++    work.set_height(screen.bottom() - work.y());
++  } else if (nearest == dist_bottom && overlap.width() >= overlap.height()) {
++    work.set_height(overlap.y() - screen.y());
++  } else if (nearest == dist_left) {
++    work.set_x(overlap.right());
++    work.set_width(screen.right() - work.x());
++  } else if (nearest == dist_right) {
++    work.set_width(overlap.x() - screen.x());
++  } else if (overlap.width() >= overlap.height()) {
++    work.set_y(overlap.bottom());
++    work.set_height(screen.bottom() - work.y());
++  } else {
++    work.set_x(overlap.right());
++    work.set_width(screen.right() - work.x());
++  }
++  if (work.width() < 1 || work.height() < 1)
++    return screen;
++  return work;
++}
++
+ HaikuScreen::HaikuScreen(const gfx::Rect& bounds_px,
+                          int64_t refresh_interval_us,
+                          gfx::Point screen_origin,
+                          bool query_cursor)
+     : screen_origin_(screen_origin), query_cursor_(query_cursor) {
+-  display_ = display::Display(kHaikuDisplayId);
+-  display_.set_bounds(bounds_px);
+-  // The Deskbar inset is phase 11.6. A maximized window can cover it until then.
+-  display_.set_work_area(bounds_px);
+-  display_.set_device_scale_factor(1.0f);
+-  display_.set_display_frequency(RefreshHz(refresh_interval_us));
+-  displays_.push_back(display_);
++  ApplyFallback(bounds_px, refresh_interval_us);
++  if (query_cursor_)
++    ReloadFromShim();
++  HaikuSetScreenForEvents(this);
+ }
+ 
+-HaikuScreen::~HaikuScreen() = default;
++HaikuScreen::~HaikuScreen() {
++  HaikuSetScreenForEvents(nullptr);
++}
++
++void HaikuScreen::ApplyFallback(const gfx::Rect& bounds_px,
++                                int64_t refresh_interval_us) {
++  displays_.clear();
++  display::Display display(kHaikuDisplayIdBase);
++  display.set_bounds(bounds_px);
++  display.set_work_area(bounds_px);
++  display.set_device_scale_factor(1.0f);
++  display.set_display_frequency(RefreshHz(refresh_interval_us));
++  displays_.push_back(display);
++  scale_ = 1.0f;
++}
++
++void HaikuScreen::ReloadFromShim() {
++  const hn_window_api* api = hn_window_api_get(haiku_native::GetApi());
++  if (!hn_window_api_has_v4(api))
++    return;
++  int count = api->screen_count();
++  if (count < 1)
++    return;
++  display::Display old_primary = GetPrimaryDisplay();
++  std::vector<display::Display> next;
++  float scale = 1.0f;
++  for (int i = 0; i < count; ++i) {
++    hn_screen_info info = {};
++    info.struct_size = sizeof(info);
++    if (api->screen_get(i, &info) != 0)
++      continue;
++    if (info.scale > 0.f)
++      scale = info.scale;
++    gfx::Rect frame_px(info.x - screen_origin_.x(), info.y - screen_origin_.y(),
++                       info.width, info.height);
++    gfx::Rect work_px(info.work_x - screen_origin_.x(),
++                      info.work_y - screen_origin_.y(), info.work_width,
++                      info.work_height);
++    display::Display display(kHaikuDisplayIdBase + i);
++    display.set_bounds(HaikuPixelsToDipRect(frame_px, scale));
++    display.set_work_area(HaikuPixelsToDipRect(work_px, scale));
++    display.set_device_scale_factor(scale);
++    display.set_display_frequency(RefreshHz(info.refresh_interval_us));
++    if (info.primary)
++      next.insert(next.begin(), display);
++    else
++      next.push_back(display);
++  }
++  if (next.empty())
++    return;
++  displays_ = std::move(next);
++  scale_ = scale;
++  NotifyChanged(old_primary);
++}
++
++void HaikuScreen::NotifyChanged(const display::Display& old_primary) {
++  if (displays_.empty())
++    return;
++  const display::Display& primary = displays_.front();
++  uint32_t metrics = 0;
++  if (old_primary.bounds() != primary.bounds())
++    metrics |= display::DisplayObserver::DISPLAY_METRIC_BOUNDS;
++  if (old_primary.work_area() != primary.work_area())
++    metrics |= display::DisplayObserver::DISPLAY_METRIC_WORK_AREA;
++  if (old_primary.device_scale_factor() != primary.device_scale_factor())
++    metrics |= display::DisplayObserver::DISPLAY_METRIC_DEVICE_SCALE_FACTOR;
++  if (metrics == 0)
++    return;
++  observers_.Notify(&display::DisplayObserver::OnDisplayMetricsChanged, primary,
++                    metrics);
++}
+ 
+ const std::vector<display::Display>& HaikuScreen::GetAllDisplays() const {
+   return displays_;
+ }
+ 
+ display::Display HaikuScreen::GetPrimaryDisplay() const {
+-  return display_;
++  if (displays_.empty())
++    return display::Display();
++  return displays_.front();
++}
++
++display::Display HaikuScreen::DisplayForPointPx(
++    const gfx::Point& point_px) const {
++  gfx::Point dip(Dip(point_px.x(), scale_), Dip(point_px.y(), scale_));
++  for (const display::Display& display : displays_) {
++    if (display.bounds().Contains(dip))
++      return display;
++  }
++  return GetDisplayNearestPoint(dip);
+ }
+ 
+ display::Display HaikuScreen::GetDisplayForAcceleratedWidget(
+-    gfx::AcceleratedWidget) const {
+-  return display_;
++    gfx::AcceleratedWidget widget) const {
++  if (window_manager_) {
++    if (HaikuWindow* window = window_manager_->Find(widget))
++      return DisplayForPointPx(window->GetBoundsInPixels().CenterPoint());
++  }
++  return GetPrimaryDisplay();
+ }
+ 
+ gfx::Point HaikuScreen::GetCursorScreenPoint() const {
+@@ -63,20 +206,63 @@ gfx::Point HaikuScreen::GetCursorScreenPoint() const {
+   int32_t x = 0;
+   int32_t y = 0;
+   api->screen_cursor_position(&x, &y);
+-  return gfx::Point(x - screen_origin_.x(), y - screen_origin_.y());
++  return gfx::Point(Dip(x - screen_origin_.x(), scale_),
++                    Dip(y - screen_origin_.y(), scale_));
+ }
+ 
+ gfx::AcceleratedWidget HaikuScreen::GetAcceleratedWidgetAtScreenPoint(
+-    const gfx::Point&) const {
++    const gfx::Point& point) const {
++  if (!window_manager_)
++    return gfx::kNullAcceleratedWidget;
++  gfx::Point px(static_cast<int>(std::lround(point.x() * scale_)),
++                static_cast<int>(std::lround(point.y() * scale_)));
++  if (HaikuWindow* window = window_manager_->WindowAtScreenPx(px))
++    return window->widget();
+   return gfx::kNullAcceleratedWidget;
+ }
+ 
+-display::Display HaikuScreen::GetDisplayNearestPoint(const gfx::Point&) const {
+-  return display_;
++display::Display HaikuScreen::GetDisplayNearestPoint(
++    const gfx::Point& point) const {
++  if (displays_.empty())
++    return display::Display();
++  const display::Display* best = &displays_.front();
++  int best_dist = -1;
++  for (const display::Display& display : displays_) {
++    if (display.bounds().Contains(point))
++      return display;
++    gfx::Point clamped = point;
++    clamped.SetToMax(display.bounds().origin());
++    clamped.SetToMin(gfx::Point(display.bounds().right() - 1,
++                                display.bounds().bottom() - 1));
++    int dx = point.x() - clamped.x();
++    int dy = point.y() - clamped.y();
++    int dist = dx * dx + dy * dy;
++    if (best_dist < 0 || dist < best_dist) {
++      best_dist = dist;
++      best = &display;
++    }
++  }
++  return *best;
+ }
+ 
+-display::Display HaikuScreen::GetDisplayMatching(const gfx::Rect&) const {
+-  return display_;
++display::Display HaikuScreen::GetDisplayMatching(
++    const gfx::Rect& match_rect) const {
++  if (displays_.empty())
++    return display::Display();
++  const display::Display* best = &displays_.front();
++  int best_area = -1;
++  for (const display::Display& display : displays_) {
++    gfx::Rect overlap = display.bounds();
++    overlap.Intersect(match_rect);
++    int area = overlap.width() * overlap.height();
++    if (area > best_area) {
++      best_area = area;
++      best = &display;
++    }
++  }
++  if (best_area <= 0)
++    return GetDisplayNearestPoint(match_rect.CenterPoint());
++  return *best;
+ }
+ 
+ void HaikuScreen::AddObserver(display::DisplayObserver* observer) {
+diff --git a/ui/ozone/platform/haiku/haiku_screen.h b/ui/ozone/platform/haiku/haiku_screen.h
+index 5c87d0579ab..5bae52775d5 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.h
++++ b/ui/ozone/platform/haiku/haiku_screen.h
+@@ -10,14 +10,26 @@
+ #include "base/observer_list.h"
+ #include "ui/display/display.h"
+ #include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/haiku_native/haiku_native_api.h"
+ #include "ui/ozone/public/platform_screen.h"
+ 
+ namespace ui {
+ 
+-// One display, scale 1. Bounds are in Chrome screen space: the origin is
+-// (0, 0), not BScreen::Frame's origin. The window manager adds that origin
+-// back when it talks to the shim. Work area is the full frame; the Deskbar
+-// is not subtracted (phase 11.6).
++class HaikuWindowManager;
++
++// device_scale_factor = font_size / 12. A non-positive size yields 1.
++float HaikuScaleFromFontSize(float font_size);
++
++// Display bounds in DIP: pixel size divided by |scale|, origin unchanged.
++gfx::Rect HaikuPixelsToDipRect(const gfx::Rect& pixels, float scale);
++
++// Subtracts |deskbar| from |screen| when they overlap and the Deskbar is not
++// auto-hiding. All rectangles are pixels in the same space.
++gfx::Rect HaikuWorkAreaPx(const gfx::Rect& screen,
++                          const gfx::Rect& deskbar,
++                          bool deskbar_auto_hide);
++
+ class HaikuScreen : public PlatformScreen {
+  public:
+   // |query_cursor| is false in the GPU process, which must not dlopen the shim.
+@@ -31,6 +43,13 @@ class HaikuScreen : public PlatformScreen {
+ 
+   ~HaikuScreen() override;
+ 
++  void set_window_manager(HaikuWindowManager* manager) {
++    window_manager_ = manager;
++  }
++
++  void ReloadFromShim();
++  float device_scale() const { return scale_; }
++
+   const std::vector<display::Display>& GetAllDisplays() const override;
+   display::Display GetPrimaryDisplay() const override;
+   display::Display GetDisplayForAcceleratedWidget(
+@@ -45,10 +64,15 @@ class HaikuScreen : public PlatformScreen {
+   void RemoveObserver(display::DisplayObserver* observer) override;
+ 
+  private:
+-  display::Display display_;
++  void ApplyFallback(const gfx::Rect& bounds_px, int64_t refresh_interval_us);
++  void NotifyChanged(const display::Display& old_primary);
++  display::Display DisplayForPointPx(const gfx::Point& point_px) const;
++
+   std::vector<display::Display> displays_;
+   gfx::Point screen_origin_;
++  float scale_ = 1.0f;
+   bool query_cursor_ = false;
++  raw_ptr<HaikuWindowManager> window_manager_ = nullptr;
+   base::ObserverList<display::DisplayObserver, /*check_empty=*/false>
+       observers_;
+ };
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 4030b5a2885..4409b94e80a 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -5,17 +5,28 @@
+ #include "ui/ozone/platform/haiku/haiku_window.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
++#include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/run_loop.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
++#include "ui/base/clipboard/file_info.h"
++#include "ui/base/cursor/cursor.h"
+ #include "ui/base/cursor/platform_cursor.h"
++#include "ui/base/dragdrop/drag_drop_types.h"
++#include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
++#include "ui/base/dragdrop/os_exchange_data.h"
++#include "ui/base/dragdrop/os_exchange_data_provider.h"
+ #include "ui/events/event.h"
+ #include "ui/events/event_constants.h"
+ #include "ui/gfx/geometry/point.h"
+@@ -23,9 +34,12 @@
+ #include "ui/gfx/geometry/vector2d.h"
+ #include "ui/haiku_native/haiku_native.h"
+ #include "ui/ozone/common/bitmap_cursor.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
+ #include "ui/ozone/platform/haiku/haiku_input.h"
+ #include "ui/ozone/platform/haiku/haiku_popup.h"
++#include "ui/platform_window/wm/wm_drop_handler.h"
+ #include "ui/platform_window/wm/wm_move_resize_handler.h"
++#include "url/gurl.h"
+ 
+ namespace ui {
+ 
+@@ -56,6 +70,41 @@ gfx::Rect DefaultBounds(const gfx::Size& screen) {
+ 
+ }  // namespace
+ 
++int HaikuDropMimeKind(const std::string& mime) {
++  if (mime == "text/plain")
++    return 0;
++  if (mime == "text/html")
++    return 1;
++  if (mime == "text/x-url" || mime == "application/x-vnd.Be-bookmark" ||
++      mime == "META:url") {
++    return 2;
++  }
++  if (mime == "refs")
++    return 3;
++  return -1;
++}
++
++gfx::Rect HaikuChooseInitialBounds(const gfx::Rect& requested_px,
++                                   bool transient,
++                                   const gfx::Size& screen_px,
++                                   bool* picked_default) {
++  if (picked_default)
++    *picked_default = false;
++  gfx::Rect bounds = requested_px;
++  if (!bounds.IsEmpty())
++    return bounds;
++  if (transient) {
++    if (bounds.width() < 1 || bounds.height() < 1) {
++      bounds.set_size(gfx::Size(std::max(1, bounds.width()),
++                                std::max(1, bounds.height())));
++    }
++    return bounds;
++  }
++  if (picked_default)
++    *picked_default = true;
++  return DefaultBounds(screen_px);
++}
++
+ HaikuWindowManager::HaikuWindowManager(gfx::Point screen_origin,
+                                        gfx::Size screen_size)
+     : screen_origin_(screen_origin), screen_size_(screen_size) {
+@@ -88,6 +137,25 @@ HaikuWindow* HaikuWindowManager::Find(gfx::AcceleratedWidget id) const {
+   return it == windows_.end() ? nullptr : it->second.get();
+ }
+ 
++HaikuWindow* HaikuWindowManager::WindowAtScreenPx(
++    const gfx::Point& point_px) const {
++  HaikuWindow* found = nullptr;
++  for (const auto& entry : windows_) {
++    HaikuWindow* window = entry.second;
++    if (window && window->IsVisible() &&
++        window->GetBoundsInPixels().Contains(point_px)) {
++      found = window;
++    }
++  }
++  return found;
++}
++
++void HaikuWindowManager::SetCaret(gfx::AcceleratedWidget widget,
++                                  const gfx::Rect& caret_screen) {
++  if (HaikuWindow* window = Find(widget))
++    window->SetCaretScreenPx(caret_screen);
++}
++
+ void HaikuWindowManager::SetCaptureWindow(HaikuWindow* window) {
+   if (capture_ == window)
+     return;
+@@ -152,18 +220,71 @@ void HaikuWindowManager::OnWindowActivation(HaikuWindow* window, bool active) {
+ 
+ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+   // Window thread, BWindow lock held. Copy and post; do not call the shim.
+-  if (!ctx || !event || event->struct_size < sizeof(hn_window_event))
++  // Version 3 events end at utf8[16]. Version 4 appends pointers that die
++  // when the callback returns, so they are copied here.
++  if (!ctx || !event || event->struct_size < HN_WINDOW_EVENT_V3_SIZE)
+     return;
+   auto* target = static_cast<EventTarget*>(ctx);
+   if (!target->runner)
+     return;
+-  hn_window_event copy = *event;
++  hn_window_event copy = {};
++  const size_t n = std::min(static_cast<size_t>(event->struct_size),
++                            sizeof(hn_window_event));
++  // SAFETY: |event| is the shim's stack object, valid for this callback, and
++  // |n| is at most sizeof(hn_window_event).
++  UNSAFE_TODO(memcpy(&copy, event, n));
++  copy.struct_size = static_cast<uint32_t>(n);
++  copy.text = nullptr;
++  copy.parts = nullptr;
++  copy.paths = nullptr;
++  std::string text;
++  std::vector<std::pair<std::string, std::vector<uint8_t>>> parts;
++  std::vector<std::string> paths;
++  if (event->struct_size >= sizeof(hn_window_event)) {
++    if (event->text && event->text_len > 0) {
++      // SAFETY: the shim keeps |text| alive for the callback.
++      base::span<const char> chars =
++          UNSAFE_TODO(base::span(event->text, event->text_len));
++      text.assign(chars.begin(), chars.end());
++    }
++    if (event->parts) {
++      parts.reserve(event->part_count);
++      // SAFETY: |parts| has |part_count| entries for the callback.
++      base::span<const hn_data_part> incoming =
++          UNSAFE_TODO(base::span(event->parts, event->part_count));
++      for (const hn_data_part& part : incoming) {
++        std::string mime = part.mime ? part.mime : "";
++        std::vector<uint8_t> bytes;
++        if (part.bytes && part.length > 0) {
++          // SAFETY: |bytes| has |length| bytes for the callback.
++          base::span<const uint8_t> payload =
++              UNSAFE_TODO(base::span(part.bytes, part.length));
++          bytes.assign(payload.begin(), payload.end());
++        }
++        parts.emplace_back(std::move(mime), std::move(bytes));
++      }
++    }
++    if (event->paths) {
++      // SAFETY: |paths| has |path_count| C strings for the callback.
++      base::span<const char* const> incoming =
++          UNSAFE_TODO(base::span(event->paths, event->path_count));
++      for (const char* path : incoming) {
++        if (path)
++          paths.emplace_back(path);
++      }
++    }
++  }
+   target->runner->PostTask(
+-      FROM_HERE,
+-      base::BindOnce(&HaikuWindowManager::Dispatch, target->weak, copy));
++      FROM_HERE, base::BindOnce(&HaikuWindowManager::Dispatch, target->weak,
++                                copy, std::move(text), std::move(parts),
++                                std::move(paths)));
+ }
+ 
+-void HaikuWindowManager::Dispatch(hn_window_event event) {
++void HaikuWindowManager::Dispatch(
++    hn_window_event event,
++    std::string text,
++    std::vector<std::pair<std::string, std::vector<uint8_t>>> parts,
++    std::vector<std::string> paths) {
+   DCHECK(event_target_.runner->BelongsToCurrentThread());
+   if (event.kind == HN_WINDOW_EVENT_APP_QUIT) {
+     std::vector<HaikuWindow*> windows;
+@@ -172,10 +293,15 @@ void HaikuWindowManager::Dispatch(hn_window_event event) {
+       windows.push_back(entry.second);
+     for (HaikuWindow* window : windows) {
+       if (Find(window->widget()) == window)
+-        window->OnShimEvent(event);
++        window->OnShimEvent(event, text, parts, paths);
+     }
+     return;
+   }
++  if (event.kind == HN_WINDOW_EVENT_CLIPBOARD_CHANGED ||
++      event.kind == HN_WINDOW_EVENT_SCREEN_CHANGED) {
++    HaikuOnPlatformEvent(event);
++    return;
++  }
+   HaikuWindow* window = Find(event.window_id);
+   if (!window)
+     return;
+@@ -194,7 +320,7 @@ void HaikuWindowManager::Dispatch(hn_window_event event) {
+   window = Find(event.window_id);
+   if (!window)
+     return;
+-  window->OnShimEvent(event);
++  window->OnShimEvent(event, text, parts, paths);
+ }
+ 
+ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+@@ -218,20 +344,10 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+   title_ = std::u16string(u"Chromium");
+ 
+   bool picked_default = false;
+-  bounds_px_ = delegate_->ConvertRectToPixels(properties.bounds);
+-  if (bounds_px_.IsEmpty()) {
+-    if (IsTransient() || window_kind_ == HN_WINDOW_POPUP) {
+-      // Keep the requested origin. A popup with an empty size still needs a
+-      // 1x1 BWindow; the delegate keeps the size Chromium asked for until the
+-      // shim reports the frame Haiku applied.
+-      if (bounds_px_.width() < 1 || bounds_px_.height() < 1)
+-        bounds_px_.set_size(gfx::Size(std::max(1, bounds_px_.width()),
+-                                      std::max(1, bounds_px_.height())));
+-    } else {
+-      bounds_px_ = DefaultBounds(manager->screen_size());
+-      picked_default = true;
+-    }
+-  }
++  bounds_px_ = HaikuChooseInitialBounds(
++      delegate_->ConvertRectToPixels(properties.bounds),
++      IsTransient() || window_kind_ == HN_WINDOW_POPUP, manager->screen_size(),
++      &picked_default);
+ 
+   manager->Register(widget_, this);
+   manager->TrackWindow(this);
+@@ -262,10 +378,15 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+   }
+ 
+   // The delegate may re-enter the window from this call. Registration and the
+-  // BWindow already exist.
++  // BWindow already exist. Do not call OnBoundsChanged here:
++  // WindowTreeHostPlatform::CreateAndSetPlatformWindow has not stored
++  // platform_window_ yet, and OnBoundsChanged reads the compositor.
+   delegate_->OnAcceleratedWidgetAvailable(widget_);
+-  if (picked_default)
+-    delegate_->OnBoundsChanged({false});
++  if (picked_default) {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&HaikuWindow::NotifyDefaultBounds,
++                                  weak_factory_.GetWeakPtr()));
++  }
+   z_order_ = properties.z_order;
+   // Menus already float as a subset. B_FLOATING_ALL would drop AddToSubset.
+   if (api && z_order_ != ZOrderLevel::kNormal && !IsTransient() &&
+@@ -273,9 +394,13 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+     api->window_set_floating(widget_, 1);
+   }
+   SetWmMoveResizeHandler(this, this);
++  SetWmDragHandler(this, this);
++  SetWmMoveLoopHandler(this, this);
+ }
+ 
+ HaikuWindow::~HaikuWindow() {
++  SetWmMoveLoopHandler(this, nullptr);
++  SetWmDragHandler(this, nullptr);
+   SetWmMoveResizeHandler(this, nullptr);
+   if (HaikuWindowManager* manager = manager_.get()) {
+     manager->DismissTransientChildren(widget_);
+@@ -310,7 +435,15 @@ int HaikuWindow::PresentPixels(const uint8_t* pixels,
+                              damage.height());
+ }
+ 
+-void HaikuWindow::OnShimEvent(const hn_window_event& event) {
++void HaikuWindow::NotifyDefaultBounds() {
++  delegate_->OnBoundsChanged({false});
++}
++
++void HaikuWindow::OnShimEvent(
++    const hn_window_event& event,
++    const std::string& text,
++    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts,
++    const std::vector<std::string>& paths) {
+   if (event.kind == HN_WINDOW_EVENT_CLOSE_REQUEST ||
+       event.kind == HN_WINDOW_EVENT_APP_QUIT) {
+     // Chrome closes the window; the destructor calls window_destroy.
+@@ -345,6 +478,20 @@ void HaikuWindow::OnShimEvent(const hn_window_event& event) {
+     ForceReleaseCapture(true);
+     return;
+   }
++  if (event.kind == HN_WINDOW_EVENT_DRAG_ENTER ||
++      event.kind == HN_WINDOW_EVENT_DRAG_MOTION ||
++      event.kind == HN_WINDOW_EVENT_DRAG_LEAVE ||
++      event.kind == HN_WINDOW_EVENT_DRAG_DROP ||
++      event.kind == HN_WINDOW_EVENT_DRAG_FINISHED) {
++    HandleDragEvent(event, parts, paths);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_IME_STARTED ||
++      event.kind == HN_WINDOW_EVENT_IME_CHANGED ||
++      event.kind == HN_WINDOW_EVENT_IME_STOPPED) {
++    HandleImeEvent(event, text);
++    return;
++  }
+   if (event.kind != HN_WINDOW_EVENT_BOUNDS)
+     return;
+   gfx::Rect reported(event.x - screen_origin_.x(),
+@@ -672,6 +819,9 @@ void HaikuWindow::DispatchKey(const hn_window_event& event) {
+       event.active ? EventType::kKeyPressed : EventType::kKeyReleased;
+   KeyEvent key_event(type, key_code, code, flags, key, EventTime(event),
+                      /*is_char=*/false);
++  // While a Haiku input method is composing, a plain KeyDown of the same
++  // text would insert the character twice. InputMethodAuraLinux still sees
++  // the key; the context reports it handled.
+   delegate_->DispatchEvent(&key_event);
+ }
+ 
+@@ -705,6 +855,17 @@ void HaikuWindow::DispatchPointer(const hn_window_event& event) {
+   delegate_->DispatchEvent(&mouse);
+   if (type == EventType::kMouseEntered)
+     delegate_->OnCursorUpdate();
++  if (move_loop_active_) {
++    if (type == EventType::kMouseReleased &&
++        (changed & EF_LEFT_MOUSE_BUTTON)) {
++      EndMoveLoop();
++    } else if (type == EventType::kMouseMoved ||
++               type == EventType::kMouseDragged) {
++      gfx::Point screen(bounds_px_.x() + event.x - move_loop_offset_.x(),
++                        bounds_px_.y() + event.y - move_loop_offset_.y());
++      SetBoundsInPixels(gfx::Rect(screen, bounds_px_.size()));
++    }
++  }
+ }
+ 
+ void HaikuWindow::DispatchWheel(const hn_window_event& event) {
+@@ -913,4 +1074,286 @@ void HaikuWindow::ApplyCursor(scoped_refptr<PlatformCursor> platform_cursor) {
+   api->window_set_cursor(widget_, id);
+ }
+ 
++bool HaikuWindow::IsClientControlledWindowMovementSupported() const {
++  return true;
++}
++
++void HaikuWindow::SetCaretScreenPx(const gfx::Rect& caret_screen_px) {
++  const hn_window_api* api = WindowApi();
++  if (!api || !hn_window_api_has_v4(api) || !api->window_set_caret)
++    return;
++  api->window_set_caret(widget_,
++                        caret_screen_px.x() + screen_origin_.x(),
++                        caret_screen_px.y() + screen_origin_.y(),
++                        caret_screen_px.width(), caret_screen_px.height());
++}
++
++namespace {
++
++void ReadBitmapBgra(const gfx::ImageSkia& image,
++                    std::vector<uint8_t>* pixels,
++                    int* width,
++                    int* height,
++                    int* stride) {
++  *width = 0;
++  *height = 0;
++  *stride = 0;
++  pixels->clear();
++  if (image.isNull())
++    return;
++  const SkBitmap* bitmap = image.bitmap();
++  if (!bitmap || bitmap->isNull() || bitmap->width() < 1 ||
++      bitmap->height() < 1) {
++    return;
++  }
++  SkImageInfo info =
++      SkImageInfo::Make(bitmap->width(), bitmap->height(),
++                        kBGRA_8888_SkColorType, kUnpremul_SkAlphaType);
++  pixels->resize(static_cast<size_t>(info.minRowBytes()) * info.height());
++  if (pixels->empty() ||
++      !bitmap->readPixels(info, pixels->data(), info.minRowBytes(), 0, 0)) {
++    pixels->clear();
++    return;
++  }
++  *width = bitmap->width();
++  *height = bitmap->height();
++  *stride = static_cast<int>(info.minRowBytes());
++}
++
++}  // namespace
++
++bool HaikuWindow::StartDrag(const OSExchangeData& data,
++                            int operations,
++                            mojom::DragEventSource source,
++                            gfx::NativeCursor cursor,
++                            bool can_grab_pointer,
++                            base::OnceClosure drag_started_callback,
++                            DragFinishedCallback drag_finished_callback,
++                            LocationDelegate* location_delegate) {
++  (void)operations;
++  (void)source;
++  (void)cursor;
++  (void)can_grab_pointer;
++  const hn_window_api* api = WindowApi();
++  if (!api || !hn_window_api_has_v4(api) || !shim_created_ || drag_active_)
++    return false;
++
++  std::vector<std::string> mime_keep;
++  std::vector<std::vector<uint8_t>> byte_keep;
++  std::vector<hn_data_part> parts;
++  auto add_part = [&](const std::string& mime, std::vector<uint8_t> bytes) {
++    mime_keep.push_back(mime);
++    byte_keep.push_back(std::move(bytes));
++  };
++  if (std::optional<std::u16string> text = data.GetString()) {
++    std::string utf8 = base::UTF16ToUTF8(*text);
++    add_part("text/plain",
++             std::vector<uint8_t>(utf8.begin(), utf8.end()));
++  }
++  if (std::optional<OSExchangeDataProvider::HtmlInfo> html = data.GetHtml()) {
++    std::string utf8 = base::UTF16ToUTF8(html->html);
++    add_part("text/html",
++             std::vector<uint8_t>(utf8.begin(), utf8.end()));
++  }
++  std::string url;
++  std::string url_title;
++  std::vector<ui::ClipboardUrlInfo> urls =
++      data.GetURLs(FilenameToURLPolicy::CONVERT_FILENAMES);
++  if (!urls.empty()) {
++    url = urls[0].url.spec();
++    url_title = base::UTF16ToUTF8(urls[0].title);
++  }
++  std::vector<std::string> path_keep;
++  std::vector<const char*> path_ptrs;
++  if (std::optional<std::vector<FileInfo>> files = data.GetFilenames()) {
++    for (const FileInfo& file : *files)
++      path_keep.push_back(file.path.value());
++  }
++  for (const std::string& path : path_keep)
++    path_ptrs.push_back(path.c_str());
++
++  std::vector<uint8_t> image;
++  int image_w = 0;
++  int image_h = 0;
++  int image_stride = 0;
++  ReadBitmapBgra(data.provider().GetDragImage(), &image, &image_w, &image_h,
++                 &image_stride);
++  gfx::Vector2d hotspot = data.provider().GetDragImageOffset();
++
++  for (size_t i = 0; i < mime_keep.size(); ++i) {
++    hn_data_part part = {};
++    part.mime = mime_keep[i].c_str();
++    part.bytes = byte_keep[i].data();
++    part.length = static_cast<uint32_t>(byte_keep[i].size());
++    parts.push_back(part);
++  }
++
++  hn_drag_offer offer = {};
++  offer.struct_size = sizeof(offer);
++  offer.parts = parts.empty() ? nullptr : parts.data();
++  offer.part_count = static_cast<uint32_t>(parts.size());
++  offer.paths = path_ptrs.empty() ? nullptr : path_ptrs.data();
++  offer.path_count = static_cast<uint32_t>(path_ptrs.size());
++  offer.url = url.empty() ? nullptr : url.c_str();
++  offer.url_title = url_title.empty() ? nullptr : url_title.c_str();
++  offer.image_bgra = image.empty() ? nullptr : image.data();
++  offer.image_width = image_w;
++  offer.image_height = image_h;
++  offer.image_stride = image_stride;
++  offer.hotspot_x = hotspot.x();
++  offer.hotspot_y = hotspot.y();
++
++  drag_active_ = true;
++  drag_dropped_ = false;
++  drag_started_callback_ = std::move(drag_started_callback);
++  drag_finished_callback_ = std::move(drag_finished_callback);
++  drag_location_delegate_ = location_delegate;
++
++  if (api->window_start_drag(widget_, &offer) != 0) {
++    drag_active_ = false;
++    drag_started_callback_.Reset();
++    drag_finished_callback_.Reset();
++    drag_location_delegate_ = nullptr;
++    return false;
++  }
++  if (drag_started_callback_)
++    std::move(drag_started_callback_).Run();
++
++  base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
++  // DRAG_FINISHED calls FinishDrag, which quits this loop.
++  move_loop_quit_ = loop.QuitClosure();
++  loop.Run();
++  move_loop_quit_.Reset();
++
++  bool dropped = drag_dropped_;
++  drag_active_ = false;
++  drag_location_delegate_ = nullptr;
++  if (drag_finished_callback_) {
++    std::move(drag_finished_callback_)
++        .Run(dropped ? mojom::DragOperation::kCopy
++                     : mojom::DragOperation::kNone);
++  }
++  return dropped;
++}
++
++void HaikuWindow::CancelDrag() {
++  if (const hn_window_api* api = WindowApi()) {
++    if (hn_window_api_has_v4(api) && api->window_cancel_drag)
++      api->window_cancel_drag(widget_);
++  }
++  FinishDrag(false);
++}
++
++void HaikuWindow::UpdateDragImage(const gfx::ImageSkia& image,
++                                  const gfx::Vector2d& offset) {
++  const hn_window_api* api = WindowApi();
++  if (!api || !hn_window_api_has_v4(api) || !api->window_update_drag_image)
++    return;
++  std::vector<uint8_t> pixels;
++  int width = 0;
++  int height = 0;
++  int stride = 0;
++  ReadBitmapBgra(image, &pixels, &width, &height, &stride);
++  api->window_update_drag_image(widget_, width, height, offset.x(), offset.y(),
++                                pixels.empty() ? nullptr : pixels.data(),
++                                stride);
++}
++
++void HaikuWindow::FinishDrag(bool dropped) {
++  if (!drag_active_)
++    return;
++  drag_dropped_ = dropped;
++  if (move_loop_quit_)
++    std::move(move_loop_quit_).Run();
++}
++
++bool HaikuWindow::RunMoveLoop(const gfx::Vector2d& drag_offset) {
++  if (move_loop_active_)
++    return false;
++  move_loop_active_ = true;
++  move_loop_offset_ = drag_offset;
++  SetCapture();
++  base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
++  move_loop_quit_ = loop.QuitClosure();
++  loop.Run();
++  move_loop_quit_.Reset();
++  bool finished = move_loop_active_;
++  move_loop_active_ = false;
++  ReleaseCapture();
++  return finished;
++}
++
++void HaikuWindow::EndMoveLoop() {
++  if (!move_loop_active_)
++    return;
++  move_loop_active_ = false;
++  if (move_loop_quit_)
++    std::move(move_loop_quit_).Run();
++}
++
++void HaikuWindow::HandleDragEvent(
++    const hn_window_event& event,
++    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts,
++    const std::vector<std::string>& paths) {
++  if (event.kind == HN_WINDOW_EVENT_DRAG_FINISHED) {
++    FinishDrag(event.drag_result != 0);
++    return;
++  }
++  WmDropHandler* drop = GetWmDropHandler(*this);
++  if (!drop)
++    return;
++  gfx::PointF point(event.x, event.y);
++  int modifiers = HaikuModifiersToEventFlags(event.modifiers);
++  int operations = DragDropTypes::DRAG_COPY | DragDropTypes::DRAG_MOVE |
++                   DragDropTypes::DRAG_LINK;
++  if (event.kind == HN_WINDOW_EVENT_DRAG_ENTER) {
++    drop->OnDragEnter(point, operations, modifiers);
++    auto data = std::make_unique<OSExchangeData>();
++    for (const auto& part : parts) {
++      if (part.first == "text/plain") {
++        data->SetString(base::UTF8ToUTF16(std::string(
++            reinterpret_cast<const char*>(part.second.data()),
++            part.second.size())));
++      } else if (part.first == "text/html") {
++        data->SetHtml(base::UTF8ToUTF16(std::string(
++                          reinterpret_cast<const char*>(part.second.data()),
++                          part.second.size())),
++                      GURL());
++      } else if (part.first == "text/x-url" ||
++                 part.first == "application/x-vnd.Be-bookmark") {
++        std::string url(reinterpret_cast<const char*>(part.second.data()),
++                        part.second.size());
++        data->SetURL(GURL(url), base::UTF8ToUTF16(url));
++      }
++    }
++    if (!paths.empty()) {
++      std::vector<FileInfo> files;
++      for (const std::string& path : paths)
++        files.emplace_back(base::FilePath(path), base::FilePath());
++      data->SetFilenames(files);
++    }
++    drop->OnDragDataAvailable(std::move(data));
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_DRAG_MOTION) {
++    drop->OnDragMotion(point, operations, modifiers);
++    if (drag_location_delegate_) {
++      gfx::Point screen(bounds_px_.x() + event.x, bounds_px_.y() + event.y);
++      drag_location_delegate_->OnDragLocationChanged(screen);
++    }
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_DRAG_DROP) {
++    drop->OnDragDrop(modifiers);
++    return;
++  }
++  if (event.kind == HN_WINDOW_EVENT_DRAG_LEAVE)
++    drop->OnDragLeave();
++}
++
++void HaikuWindow::HandleImeEvent(const hn_window_event& event,
++                                 const std::string& text) {
++  HaikuImeDispatch(widget_, event.kind, text, event.ime_confirmed != 0);
++}
++
+ }  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 84801c6aaf3..48f11de24f4 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -7,13 +7,19 @@
+ 
+ #include <map>
+ #include <string>
++#include <utility>
++#include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "ui/base/cursor/platform_cursor.h"
++#include "ui/base/dragdrop/mojom/drag_drop_types.mojom-forward.h"
+ #include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/vector2d.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -23,6 +29,9 @@
+ #include "ui/platform_window/platform_window.h"
+ #include "ui/platform_window/platform_window_delegate.h"
+ #include "ui/platform_window/platform_window_init_properties.h"
++#include "ui/platform_window/wm/wm_drag_handler.h"
++#include "ui/platform_window/wm/wm_drop_handler.h"
++#include "ui/platform_window/wm/wm_move_loop_handler.h"
+ #include "ui/platform_window/wm/wm_move_resize_handler.h"
+ 
+ namespace ui {
+@@ -47,6 +56,8 @@ class HaikuWindowManager {
+   void Register(gfx::AcceleratedWidget id, HaikuWindow* window);
+   void Unregister(gfx::AcceleratedWidget id);
+   HaikuWindow* Find(gfx::AcceleratedWidget id) const;
++  HaikuWindow* WindowAtScreenPx(const gfx::Point& point_px) const;
++  void SetCaret(gfx::AcceleratedWidget widget, const gfx::Rect& caret_screen);
+ 
+   // Moves capture to |window|. The previous owner gets OnLostCapture.
+   void SetCaptureWindow(HaikuWindow* window);
+@@ -76,7 +87,10 @@ class HaikuWindowManager {
+     scoped_refptr<base::SingleThreadTaskRunner> runner;
+   };
+ 
+-  void Dispatch(hn_window_event event);
++  void Dispatch(hn_window_event event,
++                std::string text,
++                std::vector<std::pair<std::string, std::vector<uint8_t>>> parts,
++                std::vector<std::string> paths);
+ 
+   gfx::Point screen_origin_;
+   gfx::Size screen_size_;
+@@ -94,7 +108,22 @@ class HaikuWindowManager {
+ // and window state go through the window API. WmMoveResizeHandler drives
+ // borderless move/resize; the default frame of a normal window is still
+ // Haiku's titled window.
+-class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
++// Empty initial bounds of a normal window become the default frame.
++// Transient windows keep the requested origin and grow a zero size to 1x1.
++// Pure so the unit test can check the choice without a BWindow.
++gfx::Rect HaikuChooseInitialBounds(const gfx::Rect& requested_px,
++                                   bool transient,
++                                   const gfx::Size& screen_px,
++                                   bool* picked_default);
++
++// Native drop field -> Chrome payload kind. 0 text, 1 html, 2 url, 3 file,
++// -1 ignored. Used by the drop path and the unit test.
++int HaikuDropMimeKind(const std::string& mime);
++
++class HaikuWindow : public PlatformWindow,
++                    public WmMoveResizeHandler,
++                    public WmDragHandler,
++                    public WmMoveLoopHandler {
+  public:
+   HaikuWindow(PlatformWindowDelegate* delegate,
+               PlatformWindowInitProperties properties,
+@@ -114,7 +143,11 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+                     int32_t stride_bytes,
+                     const gfx::Rect& damage);
+ 
+-  void OnShimEvent(const hn_window_event& event);
++  void OnShimEvent(
++      const hn_window_event& event,
++      const std::string& text,
++      const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts,
++      const std::vector<std::string>& paths);
+ 
+   // PlatformWindow:
+   void Show(bool inactive) override;
+@@ -157,6 +190,26 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+       int hittest,
+       const gfx::Point& pointer_location_in_px) override;
+ 
++  // WmDragHandler:
++  bool StartDrag(const OSExchangeData& data,
++                 int operations,
++                 mojom::DragEventSource source,
++                 gfx::NativeCursor cursor,
++                 bool can_grab_pointer,
++                 base::OnceClosure drag_started_callback,
++                 DragFinishedCallback drag_finished_callback,
++                 LocationDelegate* location_delegate) override;
++  void CancelDrag() override;
++  void UpdateDragImage(const gfx::ImageSkia& image,
++                       const gfx::Vector2d& offset) override;
++
++  // WmMoveLoopHandler. Tab tear-off: Views asks for a nested move loop when
++  // IsClientControlledWindowMovementSupported() is true (the default).
++  bool RunMoveLoop(const gfx::Vector2d& drag_offset) override;
++  void EndMoveLoop() override;
++
++  bool IsClientControlledWindowMovementSupported() const override;
++
+   // Another window took capture, or the shim reported it lost.
+   void ForceReleaseCapture(bool from_shim);
+ 
+@@ -167,7 +220,17 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+   void RequestClose();
+   void NoteParentGone();
+ 
++  void SetCaretScreenPx(const gfx::Rect& caret_screen_px);
++  bool ime_composing() const { return ime_composing_; }
++  void set_ime_composing(bool composing) { ime_composing_ = composing; }
++
+  private:
++  void NotifyDefaultBounds();
++  void FinishDrag(bool dropped);
++  void HandleDragEvent(const hn_window_event& event,
++                       const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts,
++                       const std::vector<std::string>& paths);
++  void HandleImeEvent(const hn_window_event& event, const std::string& text);
+   const hn_window_api* WindowApi() const;
+   void PushTitleToShim();
+   void DispatchKey(const hn_window_event& event);
+@@ -193,6 +256,16 @@ class HaikuWindow : public PlatformWindow, public WmMoveResizeHandler {
+   gfx::AcceleratedWidget parent_widget_ = gfx::kNullAcceleratedWidget;
+   PlatformWindowState state_ = PlatformWindowState::kNormal;
+   ZOrderLevel z_order_ = ZOrderLevel::kNormal;
++  bool ime_composing_ = false;
++  bool drag_active_ = false;
++  bool drag_dropped_ = false;
++  bool move_loop_active_ = false;
++  gfx::Vector2d move_loop_offset_;
++  base::OnceClosure drag_started_callback_;
++  WmDragHandler::DragFinishedCallback drag_finished_callback_;
++  raw_ptr<WmDragHandler::LocationDelegate> drag_location_delegate_ = nullptr;
++  base::OnceClosure move_loop_quit_;
++  base::WeakPtrFactory<HaikuWindow> weak_factory_{this};
+ };
+ 
+ }  // namespace ui
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.cc b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+index 8383c1e3ce3..2af83bd48f2 100644
+--- a/ui/ozone/platform/haiku/ozone_platform_haiku.cc
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+@@ -9,12 +9,15 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "ui/base/ime/input_method_minimal.h"
++#include "ui/base/ime/linux/input_method_auralinux.h"
++#include "ui/base/ime/linux/linux_input_method_context_factory.h"
+ #include "ui/display/types/native_display_delegate.h"
+ #include "ui/events/devices/device_data_manager.h"
+ #include "ui/events/event.h"
+@@ -27,8 +30,10 @@
+ #include "ui/haiku_native/haiku_native.h"
+ #include "ui/ozone/common/bitmap_cursor_factory.h"
+ #include "ui/ozone/common/stub_overlay_manager.h"
++#include "ui/ozone/platform/haiku/haiku_clipboard.h"
+ #include "ui/ozone/platform/haiku/haiku_frame_gpu.h"
+ #include "ui/ozone/platform/haiku/haiku_frame_host.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
+ #include "ui/ozone/platform/haiku/haiku_screen.h"
+ #include "ui/ozone/platform/haiku/haiku_surface_factory.h"
+ #include "ui/ozone/platform/haiku/haiku_window.h"
+@@ -151,17 +156,32 @@ class OzonePlatformHaiku : public OzonePlatform {
+   std::unique_ptr<PlatformScreen> CreateScreen() override {
+     // app_started_ is true only after the browser's InitializeUI. The GPU
+     // process constructs a screen too and must not call the shim.
+-    return std::make_unique<HaikuScreen>(screen_bounds_, refresh_interval_us_,
+-                                         screen_origin_, app_started_);
++    auto screen = std::make_unique<HaikuScreen>(
++        screen_bounds_, refresh_interval_us_, screen_origin_, app_started_);
++    screen->set_window_manager(window_manager_.get());
++    screen_ = screen.get();
++    return screen;
+   }
+ 
+-  void InitScreen(PlatformScreen* screen) override { (void)screen; }
++  void InitScreen(PlatformScreen* screen) override {
++    screen_ = static_cast<HaikuScreen*>(screen);
++    if (screen_)
++      screen_->set_window_manager(window_manager_.get());
++  }
++
++  PlatformClipboard* GetPlatformClipboard() override {
++    return clipboard_.get();
++  }
+ 
+   std::unique_ptr<InputMethod> CreateInputMethod(
+       ImeKeyEventDispatcher* dispatcher,
+-      gfx::AcceleratedWidget) override {
+-    // IME is phase 11.5. Printable text, including Cyrillic, is already on the
+-    // key event as a DomKey so the minimal input method can insert it.
++      gfx::AcceleratedWidget widget) override {
++    const hn_window_api* api = hn_window_api_get(haiku_native::GetApi());
++    if (hn_window_api_has_v4(api)) {
++      return std::make_unique<InputMethodAuraLinux>(dispatcher, widget);
++    }
++    // Older shim: printable text, including Cyrillic, is already on the key
++    // event as a DomKey so the minimal input method can insert it.
+     return std::make_unique<InputMethodMinimal>(dispatcher);
+   }
+ 
+@@ -177,7 +197,8 @@ class OzonePlatformHaiku : public OzonePlatform {
+       properties->set_parent_for_non_top_level_windows = true;
+       // Default is true, which would make Views skip its own drag image and
+       // hide the missing 11.4 path.
+-      properties->platform_shows_drag_image = false;
++      // app_server shows the BBitmap passed to DragMessage.
++      properties->platform_shows_drag_image = true;
+       properties->app_modal_dialogs_use_event_blocker = false;
+       properties->supports_global_screen_coordinates = true;
+       // BWindow::Show cannot map a window without activating it, and
+@@ -215,6 +236,13 @@ class OzonePlatformHaiku : public OzonePlatform {
+              "missing or older. Launch without that flag still uses Wayland.";
+       return false;
+     }
++    if (!hn_window_api_has_v4(api)) {
++      LOG(ERROR)
++          << "Haiku native platform needs window API version 4 (clipboard, "
++             "drag, IME, screen). The loaded shim is older. Launch without "
++             "--ozone-platform=haiku still uses Wayland.";
++      return false;
++    }
+     int started = api->app_start();
+     if (started == 1) {
+       LOG(ERROR)
+@@ -244,6 +272,14 @@ class OzonePlatformHaiku : public OzonePlatform {
+ 
+     window_manager_ = std::make_unique<HaikuWindowManager>(
+         screen_origin_, screen_bounds_.size());
++    HaikuSetWindowManagerForEvents(window_manager_.get());
++    clipboard_ = std::make_unique<HaikuClipboard>();
++    api->screen_watch();
++    GetInputMethodContextFactoryForOzone() = base::BindRepeating(
++        [](LinuxInputMethodContextDelegate* delegate)
++            -> std::unique_ptr<LinuxInputMethodContext> {
++          return CreateHaikuInputMethodContext(delegate);
++        });
+     frame_host_ = std::make_unique<HaikuFrameHost>(window_manager_.get());
+     connector_ = std::make_unique<HaikuFrameConnector>(frame_host_.get(),
+                                                        refresh_interval_us_);
+@@ -288,6 +324,9 @@ class OzonePlatformHaiku : public OzonePlatform {
+     if (!app_started_)
+       return;
+     app_started_ = false;
++    clipboard_.reset();
++    HaikuSetWindowManagerForEvents(nullptr);
++    screen_ = nullptr;
+     if (const hn_window_api* api = hn_window_api_get(haiku_native::GetApi()))
+       api->app_stop();
+   }
+@@ -309,6 +348,8 @@ class OzonePlatformHaiku : public OzonePlatform {
+   std::unique_ptr<HaikuFrameHost> frame_host_;
+   std::unique_ptr<HaikuFrameConnector> connector_;
+   std::unique_ptr<HaikuWindowManager> window_manager_;
++  std::unique_ptr<HaikuClipboard> clipboard_;
++  raw_ptr<HaikuScreen> screen_ = nullptr;
+ };
+ 
+ }  // namespace
+-- 
+2.53.0
+

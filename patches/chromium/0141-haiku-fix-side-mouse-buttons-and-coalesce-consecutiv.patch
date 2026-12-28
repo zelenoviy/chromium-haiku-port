@@ -1,0 +1,248 @@
+From e53d737068a39af212d36cd6b595b05e7ea848ba Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 28 Dec 2026 21:41:08 +0700
+Subject: [PATCH] haiku: fix side mouse buttons and coalesce consecutive mouse
+ moves
+
+- Swap B_MOUSE_BUTTON(4) and B_MOUSE_BUTTON(5) mapping in HaikuButtonBitToEventFlag
+  so button 4 is Back and button 5 is Forward, matching Haiku TabView.
+- Coalesce consecutive mouse-move events in HaikuWindow to reduce event queue
+  overhead during rapid pointer motion (idea inspired by KansoOS Chromium port).
+---
+ ui/haiku_native/haiku_input_unittest.cc | 10 ++-
+ ui/ozone/platform/haiku/haiku_input.cc  |  4 +-
+ ui/ozone/platform/haiku/haiku_input.h   |  4 +-
+ ui/ozone/platform/haiku/haiku_window.cc | 89 +++++++++++++++++++++++++
+ ui/ozone/platform/haiku/haiku_window.h  | 12 ++++
+ 5 files changed, 112 insertions(+), 7 deletions(-)
+
+diff --git a/ui/haiku_native/haiku_input_unittest.cc b/ui/haiku_native/haiku_input_unittest.cc
+index e5485c71ff..de433dddd8 100644
+--- a/ui/haiku_native/haiku_input_unittest.cc
++++ b/ui/haiku_native/haiku_input_unittest.cc
+@@ -52,14 +52,18 @@ TEST(HaikuInputTest, WheelSignMatchesWaylandClient) {
+   EXPECT_EQ(HaikuWheelDeltaToOffset(0.f), 0);
+ }
+ 
+-TEST(HaikuInputTest, MouseButtonsFollowHaikuSeat) {
++TEST(HaikuInputTest, MouseButtonsFollowHaikuTabView) {
+   EXPECT_EQ(HaikuButtonBitToEventFlag(0), EF_LEFT_MOUSE_BUTTON);
+   EXPECT_EQ(HaikuButtonBitToEventFlag(1), EF_RIGHT_MOUSE_BUTTON);
+   EXPECT_EQ(HaikuButtonBitToEventFlag(2), EF_MIDDLE_MOUSE_BUTTON);
+-  EXPECT_EQ(HaikuButtonBitToEventFlag(3), EF_FORWARD_MOUSE_BUTTON);
+-  EXPECT_EQ(HaikuButtonBitToEventFlag(4), EF_BACK_MOUSE_BUTTON);
++  // Haiku: B_MOUSE_BUTTON(n) = 1 << (n-1). TabView.cpp treats
++  // B_MOUSE_BUTTON(4) as back and B_MOUSE_BUTTON(5) as forward.
++  EXPECT_EQ(HaikuButtonBitToEventFlag(3), EF_BACK_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonBitToEventFlag(4), EF_FORWARD_MOUSE_BUTTON);
+   EXPECT_EQ(HaikuButtonsToEventFlags(0x1 | 0x4),
+             EF_LEFT_MOUSE_BUTTON | EF_MIDDLE_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonsToEventFlags(0x08), EF_BACK_MOUSE_BUTTON);
++  EXPECT_EQ(HaikuButtonsToEventFlags(0x10), EF_FORWARD_MOUSE_BUTTON);
+ }
+ 
+ }  // namespace
+diff --git a/ui/ozone/platform/haiku/haiku_input.cc b/ui/ozone/platform/haiku/haiku_input.cc
+index c051e54b43..ebe39e31b0 100644
+--- a/ui/ozone/platform/haiku/haiku_input.cc
++++ b/ui/ozone/platform/haiku/haiku_input.cc
+@@ -319,9 +319,9 @@ int HaikuButtonBitToEventFlag(int bit_index) {
+     case 2:
+       return EF_MIDDLE_MOUSE_BUTTON;
+     case 3:
+-      return EF_FORWARD_MOUSE_BUTTON;
+-    case 4:
+       return EF_BACK_MOUSE_BUTTON;
++    case 4:
++      return EF_FORWARD_MOUSE_BUTTON;
+     default:
+       return 0;
+   }
+diff --git a/ui/ozone/platform/haiku/haiku_input.h b/ui/ozone/platform/haiku/haiku_input.h
+index 19a8e17688..6997b68afb 100644
+--- a/ui/ozone/platform/haiku/haiku_input.h
++++ b/ui/ozone/platform/haiku/haiku_input.h
+@@ -36,8 +36,8 @@ DomKey HaikuDomKey(DomCode code, base::span<const uint8_t> bytes);
+ int HaikuModifiersToEventFlags(int32_t haiku_modifiers);
+ 
+ // One Haiku button bit index (0 = B_PRIMARY_MOUSE_BUTTON). 0 if unknown.
+-// Bit 3 (B_MOUSE_BUTTON(4)) is forward and bit 4 (B_MOUSE_BUTTON(5)) is back,
+-// matching HaikuSeat::FromHaikuMouseBtnCode.
++// Bit 3 (B_MOUSE_BUTTON(4), 0x08) is back and bit 4 (B_MOUSE_BUTTON(5), 0x10)
++// is forward, matching Haiku TabView.cpp.
+ int HaikuButtonBitToEventFlag(int bit_index);
+ 
+ // Every bit in |haiku_buttons| as Chromium mouse-button flags.
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 451406db62..bcfe0429a2 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <mutex>
+ #include <optional>
+ #include <utility>
+ #include <vector>
+@@ -49,6 +50,21 @@ namespace {
+ constexpr int kDefaultWidth = 1024;
+ constexpr int kDefaultHeight = 768;
+ 
++// B_INSIDE_VIEW. Plain hover is a POINTER move with no buttons held and no
++// button change. Enter/leave, drags, and presses stay uncoalesced.
++constexpr int32_t kHaikuInsideView = 1;
++
++bool IsPlainHoverMove(const hn_window_event& event) {
++  return event.kind == HN_WINDOW_EVENT_POINTER && event.changed_buttons == 0 &&
++         event.buttons == 0 && event.transit == kHaikuInsideView;
++}
++
++bool CanCoalesceHoverMoves(const hn_window_event& a,
++                           const hn_window_event& b) {
++  return a.window_id == b.window_id && a.buttons == b.buttons &&
++         a.modifiers == b.modifiers && a.transit == b.transit;
++}
++
+ gfx::Rect DefaultBounds(const gfx::Size& screen) {
+   int w = kDefaultWidth;
+   int h = kDefaultHeight;
+@@ -160,12 +176,22 @@ void HaikuWindowManager::RaiseInStacking(gfx::AcceleratedWidget id) {
+ }
+ 
+ void HaikuWindowManager::Unregister(gfx::AcceleratedWidget id) {
++  DiscardPendingPointerMoves(id);
+   auto it = windows_.find(id);
+   if (it != windows_.end())
+     windows_.erase(it);
+   std::erase(stacking_, id);
+ }
+ 
++void HaikuWindowManager::DiscardPendingPointerMoves(
++    gfx::AcceleratedWidget id) {
++  std::lock_guard<std::mutex> lock(event_target_.pointer_mutex);
++  std::erase_if(event_target_.pending_pointer_moves,
++                [id](const hn_window_event& event) {
++                  return event.window_id == static_cast<uint32_t>(id);
++                });
++}
++
+ HaikuWindow* HaikuWindowManager::Find(gfx::AcceleratedWidget id) const {
+   auto it = windows_.find(id);
+   return it == windows_.end() ? nullptr : it->second.get();
+@@ -333,12 +359,75 @@ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+       }
+     }
+   }
++  // Coalesce consecutive plain hover moves: keep the latest position per
++  // run of matching moves and post one flush. Any other event first posts
++  // the pending moves so order is preserved. Moves of different windows,
++  // or moves whose modifiers differ, are not merged. Buttons-held and
++  // drag moves are left uncoalesced. The idea of coalescing consecutive
++  // mouse moves comes from KansoOS (AiLang-Author/Kanso-App-Store,
++  // Unfinished/chromium/).
++  const bool plain_hover = IsPlainHoverMove(copy) && text.empty() &&
++                           parts.empty() && paths.empty();
++  if (plain_hover) {
++    uint64_t generation = 0;
++    bool post_flush = false;
++    {
++      std::lock_guard<std::mutex> lock(target->pointer_mutex);
++      if (!target->pending_pointer_moves.empty() &&
++          CanCoalesceHoverMoves(target->pending_pointer_moves.back(), copy)) {
++        target->pending_pointer_moves.back() = copy;
++      } else {
++        target->pending_pointer_moves.push_back(copy);
++      }
++      if (!target->pointer_flush_posted) {
++        target->pointer_flush_posted = true;
++        generation = target->pointer_generation;
++        post_flush = true;
++      }
++    }
++    if (post_flush) {
++      target->runner->PostTask(
++          FROM_HERE,
++          base::BindOnce(&HaikuWindowManager::FlushPendingPointerMoves,
++                         target->weak, generation));
++    }
++    return;
++  }
++  std::vector<hn_window_event> pending_moves;
++  {
++    std::lock_guard<std::mutex> lock(target->pointer_mutex);
++    pending_moves.swap(target->pending_pointer_moves);
++    target->pointer_flush_posted = false;
++    target->pointer_generation++;
++  }
++  for (const hn_window_event& move : pending_moves) {
++    target->runner->PostTask(
++        FROM_HERE,
++        base::BindOnce(&HaikuWindowManager::Dispatch, target->weak, move,
++                       std::string(),
++                       std::vector<std::pair<std::string, std::vector<uint8_t>>>(),
++                       std::vector<std::string>()));
++  }
+   target->runner->PostTask(
+       FROM_HERE, base::BindOnce(&HaikuWindowManager::Dispatch, target->weak,
+                                 copy, std::move(text), std::move(parts),
+                                 std::move(paths)));
+ }
+ 
++void HaikuWindowManager::FlushPendingPointerMoves(uint64_t generation) {
++  DCHECK(event_target_.runner->BelongsToCurrentThread());
++  std::vector<hn_window_event> pending;
++  {
++    std::lock_guard<std::mutex> lock(event_target_.pointer_mutex);
++    if (generation != event_target_.pointer_generation)
++      return;
++    pending.swap(event_target_.pending_pointer_moves);
++    event_target_.pointer_flush_posted = false;
++  }
++  for (const hn_window_event& move : pending)
++    Dispatch(move, std::string(), {}, {});
++}
++
+ void HaikuWindowManager::Dispatch(
+     hn_window_event event,
+     std::string text,
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 50a48effcb..acb8d8a426 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -5,7 +5,10 @@
+ #ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
+ #define UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
+ 
++#include <stdint.h>
++
+ #include <map>
++#include <mutex>
+ #include <set>
+ #include <optional>
+ #include <string>
+@@ -102,12 +105,21 @@ class HaikuWindowManager {
+   struct EventTarget {
+     base::WeakPtr<HaikuWindowManager> weak;
+     scoped_refptr<base::SingleThreadTaskRunner> runner;
++    // Latest pending plain hover moves, window thread <-> UI thread.
++    // The idea of coalescing consecutive mouse moves comes from KansoOS
++    // (AiLang-Author/Kanso-App-Store, Unfinished/chromium/).
++    std::mutex pointer_mutex;
++    std::vector<hn_window_event> pending_pointer_moves;
++    bool pointer_flush_posted = false;
++    uint64_t pointer_generation = 0;
+   };
+ 
+   void Dispatch(hn_window_event event,
+                 std::string text,
+                 std::vector<std::pair<std::string, std::vector<uint8_t>>> parts,
+                 std::vector<std::string> paths);
++  void FlushPendingPointerMoves(uint64_t generation);
++  void DiscardPendingPointerMoves(gfx::AcceleratedWidget id);
+ 
+   gfx::Point screen_origin_;
+   gfx::Size screen_size_;
+-- 
+2.98.0
+

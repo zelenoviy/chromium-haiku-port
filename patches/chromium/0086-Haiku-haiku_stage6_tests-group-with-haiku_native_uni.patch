@@ -1,0 +1,27 @@
+From 80a2a60cf69c7004a54b4bed17d3dc3905ed5b2b Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 00:57:35 +0700
+Subject: [PATCH 086/129] Haiku: haiku_stage6_tests group with
+ haiku_native_unittests (stage 6.2a)
+
+---
+ tools/haiku_stage6/BUILD.gn | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/tools/haiku_stage6/BUILD.gn b/tools/haiku_stage6/BUILD.gn
+index c2feb445b30..e1f3230869a 100644
+--- a/tools/haiku_stage6/BUILD.gn
++++ b/tools/haiku_stage6/BUILD.gn
+@@ -7,3 +7,9 @@
+ group("haiku_stage6") {
+   deps = [ "//chrome" ]
+ }
++
++# Unit tests of the Haiku-native pieces (stage 6.2), built on request.
++group("haiku_stage6_tests") {
++  testonly = true
++  deps = [ "//ui/haiku_native:haiku_native_unittests" ]
++}
+-- 
+2.53.0
+

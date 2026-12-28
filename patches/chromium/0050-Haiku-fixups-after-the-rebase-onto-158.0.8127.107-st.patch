@@ -1,0 +1,40 @@
+From 0857d8033a75a061c7ea3c2a3c60feea41be4171 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 09:58:53 +0700
+Subject: [PATCH 050/129] Haiku: fixups after the rebase onto 158.0.8127.107
+ (step 5.0)
+
+* navigator_base.cc: kLinuxX86_64 (new upstream constant) is also defined
+  for Haiku, which returns it for the frozen Linux platform token.
+* third_party/libjpeg_turbo: gitlink to the haiku-port-158 commit (same
+  content as the 154 one; the 158 pin did not move, so the cherry-pick kept
+  the old commit id).
+---
+ .../blink/renderer/core/execution_context/navigator_base.cc    | 3 ++-
+ third_party/libjpeg_turbo                                      | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 3aabe49ad67..22d155074bb 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -31,7 +31,8 @@ namespace blink {
+ 
+ namespace {
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
++    BUILDFLAG(IS_HAIKU)
+ constexpr char kLinuxX86_64[] = "Linux x86_64";
+ #endif
+ 
+diff --git a/third_party/libjpeg_turbo b/third_party/libjpeg_turbo
+index 1ce63c97311..cc35051ded0 160000
+--- a/third_party/libjpeg_turbo
++++ b/third_party/libjpeg_turbo
+@@ -1 +1 @@
+-Subproject commit 1ce63c973111ff4f061f3b089d272547b28139c9
++Subproject commit cc35051ded0fa011da313d8a3890b6aacabf96bf
+-- 
+2.53.0
+

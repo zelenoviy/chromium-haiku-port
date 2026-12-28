@@ -1,0 +1,357 @@
+From 6f51f90ea26c69bf357ee939feb235491a81c567 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 13:54:14 +0700
+Subject: [PATCH 053/129] Haiku: GN for Ozone-Wayland on x512's in-process
+ server (step 5.2)
+
+- //tools/haiku_stage5 root: content_shell + stage-3 tests with Ozone-Wayland
+  (//tools/haiku_stage4 stays headless for regressions).
+- ui/ozone/platform/wayland, ui/linux, ui/gfx/linux, ui/base/ime/linux:
+  allow is_haiku. Haiku drops libsync (no sync_file fences) and the D-Bus
+  portal clipboard helper (code under BUILDFLAG(IS_LINUX)).
+- third_party/wayland: Haiku requires the system libwayland (x512 fork,
+  1.21.90; every libwayland symbol Chromium calls is exported); the host
+  toolchain keeps the bundled sources for wayland_scanner.
+- build/config/linux/libdrm: Haiku gets the bundled headers only
+  (DRM_FORMAT_* constants), no libdrm library.
+- pkg_config.gni: haiku_pkg_config arg, used only when current_os is
+  Haiku (the Linux host toolchains keep pkg-config).
+- nogncheck on IS_LINUX-only includes of ui/linux headers, which gn check
+  now sees because ui/linux is in the Haiku graph.
+Linux: gn gen gives byte-identical ninja files (out/linux-ref args).
+
+Informed by FreeBSD ports www/chromium: the map of their Wayland patches (no
+  libsync, sync fences or dmabuf).
+---
+ build/config/linux/libdrm/BUILD.gn            | 21 ++++++++++++++++--
+ build/config/linux/pkg_config.gni             | 16 ++++++++++++--
+ .../render_widget_host_view_aura.cc           |  4 ++--
+ third_party/wayland/BUILD.gn                  | 22 +++++++++++++++++--
+ tools/haiku_stage5/BUILD.gn                   | 15 +++++++++++++
+ ui/base/clipboard/clipboard.cc                |  2 +-
+ ui/base/ime/init/input_method_initializer.cc  |  4 ++--
+ ui/base/ime/linux/BUILD.gn                    |  2 +-
+ ui/gfx/font_render_params_linux.cc            |  2 +-
+ ui/gfx/linux/BUILD.gn                         |  2 +-
+ ui/gfx/platform_font_skia.cc                  |  2 +-
+ ui/linux/BUILD.gn                             |  2 +-
+ ui/ozone/platform/wayland/BUILD.gn            | 13 ++++++++++-
+ ui/views/controls/textfield/textfield.cc      |  4 ++--
+ ui/views/widget/widget.cc                     |  2 +-
+ 15 files changed, 93 insertions(+), 20 deletions(-)
+ create mode 100644 tools/haiku_stage5/BUILD.gn
+
+diff --git a/build/config/linux/libdrm/BUILD.gn b/build/config/linux/libdrm/BUILD.gn
+index 421ae5d1a94..ad606d7db67 100644
+--- a/build/config/linux/libdrm/BUILD.gn
++++ b/build/config/linux/libdrm/BUILD.gn
+@@ -5,7 +5,7 @@ import("//build/config/cast.gni")
+ import("//build/config/chromeos/args.gni")
+ import("//build/config/linux/pkg_config.gni")
+ 
+-assert(is_linux || is_chromeos)
++assert(is_linux || is_chromeos || is_haiku)
+ 
+ declare_args() {
+   # Controls whether the build should use the version of libdrm library shipped
+@@ -14,7 +14,24 @@ declare_args() {
+   use_system_libdrm = is_chromeos_device
+ }
+ 
+-if (use_system_libdrm) {
++if (is_haiku) {
++  # Haiku has no DRM. Ozone-Wayland only needs the bundled headers (DRM_FORMAT_*
++  # fourcc constants, ADR-0016 D3); the libdrm library itself is not built and
++  # the code that would call it (dmabuf, drm_syncobj, wl_drm) is left out on
++  # Haiku.
++  config("libdrm_headers_haiku") {
++    defines = [ "typeof(x)=__typeof__(x)" ]
++    include_dirs = [
++      "//third_party/libdrm/src",
++      "//third_party/libdrm/src/include",
++      "//third_party/libdrm/src/include/drm",
++    ]
++  }
++
++  group("libdrm") {
++    public_configs = [ ":libdrm_headers_haiku" ]
++  }
++} else if (use_system_libdrm) {
+   assert(!is_linux, "System libdrm is not supported in linux")
+ 
+   pkg_config("libdrm_config") {
+diff --git a/build/config/linux/pkg_config.gni b/build/config/linux/pkg_config.gni
+index d637bd04af5..54ca2fe3a73 100644
+--- a/build/config/linux/pkg_config.gni
++++ b/build/config/linux/pkg_config.gni
+@@ -38,6 +38,12 @@ declare_args() {
+   # A optional pkg-config wrapper to use for tools built on the host.
+   host_pkg_config = ""
+ 
++  # Haiku: pkg-config wrapper for the Haiku sysroot, used only by toolchains
++  # whose current_os is Haiku (the Linux host toolchains keep pkg-config).
++  # The Haiku .pc files use prefix=/packages/<pkg>/.self; the wrapper maps
++  # the prefix into the sysroot (haiku-port tools/haiku-pkg-config).
++  haiku_pkg_config = ""
++
+   # CrOS systemroots place pkgconfig files at <systemroot>/usr/share/pkgconfig
+   # and one of <systemroot>/usr/lib/pkgconfig or
+   # <systemroot>/usr/lib64/pkgconfig depending on whether the systemroot is for
+@@ -62,8 +68,9 @@ common_pkg_config_args = []
+ # Chrome OS uses custom pkg_config wrappers that require absolute paths as
+ # inputs.
+ # See https://chromium-review.googlesource.com/c/chromium/src/+/6506002
++_use_haiku_pkg_config = is_haiku && haiku_pkg_config != ""
+ _pkg_config_requires_abs_path =
+-    pkg_config != "" ||
++    pkg_config != "" || _use_haiku_pkg_config ||
+     (current_toolchain == host_toolchain && host_pkg_config != "")
+ 
+ # Chrome-adjacent repos might be using different sysroot versions (e.g. ANGLE).
+@@ -91,7 +98,12 @@ if (sysroot != "") {
+   ]
+ }
+ 
+-if (pkg_config != "") {
++if (_use_haiku_pkg_config) {
++  pkg_config_args += [
++    "-p",
++    haiku_pkg_config,
++  ]
++} else if (pkg_config != "") {
+   pkg_config_args += [
+     "-p",
+     pkg_config,
+diff --git a/content/browser/renderer_host/render_widget_host_view_aura.cc b/content/browser/renderer_host/render_widget_host_view_aura.cc
+index 3b1710d3f3a..909ac17ba7b 100644
+--- a/content/browser/renderer_host/render_widget_host_view_aura.cc
++++ b/content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -139,9 +139,9 @@
+ 
+ #if BUILDFLAG(IS_LINUX)
+ #include "ui/accessibility/platform/browser_accessibility_auralinux.h"
+-#include "ui/base/ime/linux/text_edit_command_auralinux.h"
++#include "ui/base/ime/linux/text_edit_command_auralinux.h"  // nogncheck: IS_LINUX only
+ #include "ui/base/ime/text_input_flags.h"
+-#include "ui/linux/linux_ui.h"
++#include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+diff --git a/third_party/wayland/BUILD.gn b/third_party/wayland/BUILD.gn
+index f6c0c1e3948..82c71a8aae4 100644
+--- a/third_party/wayland/BUILD.gn
++++ b/third_party/wayland/BUILD.gn
+@@ -7,9 +7,20 @@ import("//third_party/wayland/features.gni")
+ import("//third_party/wayland/wayland_protocol.gni")
+ import("//tools/generate_stubs/rules.gni")
+ 
+-assert(is_linux || is_chromeos || target_os == "linux")
++assert(is_linux || is_chromeos || target_os == "linux" || is_haiku)
+ 
+-if (!use_system_libwayland) {
++# Haiku: only the system libwayland works there. It is x512's fork, whose
++# wl_display_connect() starts the in-process server instead of opening a
++# socket (ADR-0016 D2); the bundled copy would try a Unix socket.
++assert(!is_haiku || use_system_libwayland,
++       "Haiku needs use_system_libwayland = true (x512 libwayland)")
++
++# Haiku cross builds: the host toolchain only needs wayland_scanner, so it
++# keeps the bundled sources; the system (sysroot) libwayland is Haiku's.
++_use_bundled_libwayland =
++    !use_system_libwayland || (target_os == "haiku" && current_os != "haiku")
++
++if (_use_bundled_libwayland) {
+   wayland_protocol("wayland_protocol_c") {
+     sources = [ "src/protocol/wayland.xml" ]
+     generator_type = "protocol-marshalling"
+@@ -295,6 +306,13 @@ if (!use_system_libwayland) {
+ } else {
+   # use_system_libwayland
+   import("wayland_version.gni")
++  if (is_haiku) {
++    # x512's libwayland fork reports 1.21.90. Every libwayland function that
++    # Chromium's Wayland code and the bundled scanner's generated code call
++    # (wl_proxy_marshal_flags, prepare_read_queue, create_wrapper, ...) is
++    # exported by it (checked with llvm-nm, stage 5.2), so accept that version.
++    wayland_version = "1.21.90"
++  }
+ 
+   pkg_config("wayland_server_config") {
+     packages = [ "wayland-server" ]
+diff --git a/tools/haiku_stage5/BUILD.gn b/tools/haiku_stage5/BUILD.gn
+new file mode 100644
+index 00000000000..690d1f9fd74
+--- /dev/null
++++ b/tools/haiku_stage5/BUILD.gn
+@@ -0,0 +1,15 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Root group for the Haiku stage 5 build: content_shell with Ozone-Wayland
++# (x512's in-process server, ADR-0016) plus the stage-3 test group.
++# gn gen --root-target=//tools/haiku_stage5 --root-pattern=//tools/haiku_stage5
++# //tools/haiku_stage4 (headless only) stays for regression builds.
++group("haiku_stage5") {
++  testonly = true
++  deps = [
++    "//content/shell:content_shell",
++    "//tools/haiku_stage3",
++  ]
++}
+diff --git a/ui/base/clipboard/clipboard.cc b/ui/base/clipboard/clipboard.cc
+index f7e94725b92..7bbc5209a21 100644
+--- a/ui/base/clipboard/clipboard.cc
++++ b/ui/base/clipboard/clipboard.cc
+@@ -29,7 +29,7 @@
+ #include "url/gurl.h"
+ 
+ #if BUILDFLAG(IS_LINUX)
+-#include "ui/linux/linux_ui.h"
++#include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
+ 
+ namespace ui {
+diff --git a/ui/base/ime/init/input_method_initializer.cc b/ui/base/ime/init/input_method_initializer.cc
+index ce9d6fe8673..90bd22b2758 100644
+--- a/ui/base/ime/init/input_method_initializer.cc
++++ b/ui/base/ime/init/input_method_initializer.cc
+@@ -10,8 +10,8 @@
+ #include "build/build_config.h"
+ 
+ #if defined(USE_AURA) && BUILDFLAG(IS_LINUX)
+-#include "ui/base/ime/linux/fake_input_method_context.h"
+-#include "ui/base/ime/linux/linux_input_method_context_factory.h"
++#include "ui/base/ime/linux/fake_input_method_context.h"  // nogncheck: IS_LINUX only
++#include "ui/base/ime/linux/linux_input_method_context_factory.h"  // nogncheck: IS_LINUX only
+ #elif BUILDFLAG(IS_WIN)
+ #include "ui/base/ime/init/input_method_factory.h"
+ #include "ui/base/ime/win/tsf_bridge.h"
+diff --git a/ui/base/ime/linux/BUILD.gn b/ui/base/ime/linux/BUILD.gn
+index aa6e9f2437a..6886742796d 100644
+--- a/ui/base/ime/linux/BUILD.gn
++++ b/ui/base/ime/linux/BUILD.gn
+@@ -4,7 +4,7 @@
+ 
+ import("//build/config/linux/pangocairo/pangocairo.gni")
+ 
+-assert(is_linux)
++assert(is_linux || is_haiku)  # Haiku: needed by Ozone-Wayland (stage 5)
+ 
+ component("linux") {
+   output_name = "ui_base_ime_linux"
+diff --git a/ui/gfx/font_render_params_linux.cc b/ui/gfx/font_render_params_linux.cc
+index 84d1d860614..9bf5a0b81e1 100644
+--- a/ui/gfx/font_render_params_linux.cc
++++ b/ui/gfx/font_render_params_linux.cc
+@@ -25,7 +25,7 @@
+ #include "ui/gfx/switches.h"
+ 
+ #if BUILDFLAG(IS_LINUX)
+-#include "ui/linux/linux_ui.h"
++#include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
+ 
+ // Define this for builds in which older FontConfig headers are included.
+diff --git a/ui/gfx/linux/BUILD.gn b/ui/gfx/linux/BUILD.gn
+index 142b78b458a..dd216a96ee7 100644
+--- a/ui/gfx/linux/BUILD.gn
++++ b/ui/gfx/linux/BUILD.gn
+@@ -5,7 +5,7 @@
+ import("//build/config/ozone.gni")
+ import("//build/config/ui.gni")
+ 
+-assert(is_linux || is_chromeos)
++assert(is_linux || is_chromeos || is_haiku)  # Haiku: needed by Ozone-Wayland (stage 5)
+ 
+ source_set("drm") {
+   sources = [
+diff --git a/ui/gfx/platform_font_skia.cc b/ui/gfx/platform_font_skia.cc
+index b898676103a..fb031aa009c 100644
+--- a/ui/gfx/platform_font_skia.cc
++++ b/ui/gfx/platform_font_skia.cc
+@@ -30,7 +30,7 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_LINUX)
+-#include "ui/linux/linux_ui.h"
++#include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
+ 
+ namespace gfx {
+diff --git a/ui/linux/BUILD.gn b/ui/linux/BUILD.gn
+index d189afddfd7..cbb36061930 100644
+--- a/ui/linux/BUILD.gn
++++ b/ui/linux/BUILD.gn
+@@ -6,7 +6,7 @@ import("//build/config/features.gni")
+ import("//build/config/linux/gtk/gtk.gni")
+ import("//ui/qt/qt.gni")
+ 
+-assert(is_linux)
++assert(is_linux || is_haiku)  # Haiku: needed by Ozone-Wayland (stage 5)
+ 
+ component("linux_ui") {
+   defines = [ "IS_LINUX_UI_IMPL" ]
+diff --git a/ui/ozone/platform/wayland/BUILD.gn b/ui/ozone/platform/wayland/BUILD.gn
+index 1872235b7d0..13caf2d1b66 100644
+--- a/ui/ozone/platform/wayland/BUILD.gn
++++ b/ui/ozone/platform/wayland/BUILD.gn
+@@ -9,7 +9,8 @@ import("//gpu/vulkan/features.gni")
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ import("//ui/ozone/platform/wayland/wayland.gni")
+ 
+-assert(is_linux)
++# Haiku: Ozone-Wayland over x512's in-process server (stage 5, ADR-0016).
++assert(is_linux || is_haiku)
+ 
+ source_set("common") {
+   sources = [
+@@ -324,6 +325,16 @@ source_set("wayland") {
+     "//ui/platform_window/wm",
+   ]
+ 
++  if (is_haiku) {
++    # No sync_file fences on Haiku (software path, ADR-0016 D3; FreeBSD drops
++    # libsync too), and no portal file transfer for clipboard/DnD (Linux +
++    # D-Bus; that code is under BUILDFLAG(IS_LINUX)).
++    deps -= [
++      "//third_party/libsync",
++      "//ui/base/clipboard:clipboard_util_linux",
++    ]
++  }
++
+   if (use_dbus) {
+     sources += [
+       "host/org_gnome_mutter_idle_monitor.cc",
+diff --git a/ui/views/controls/textfield/textfield.cc b/ui/views/controls/textfield/textfield.cc
+index a50e5768c28..8409ad95c22 100644
+--- a/ui/views/controls/textfield/textfield.cc
++++ b/ui/views/controls/textfield/textfield.cc
+@@ -91,8 +91,8 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_LINUX)
+-#include "ui/base/ime/linux/text_edit_command_auralinux.h"
+-#include "ui/linux/linux_ui.h"
++#include "ui/base/ime/linux/text_edit_command_auralinux.h"  // nogncheck: IS_LINUX only
++#include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
+diff --git a/ui/views/widget/widget.cc b/ui/views/widget/widget.cc
+index ffeaab73573..5784f655620 100644
+--- a/ui/views/widget/widget.cc
++++ b/ui/views/widget/widget.cc
+@@ -74,7 +74,7 @@
+ #include "ui/wm/core/window_properties.h"
+ 
+ #if BUILDFLAG(IS_LINUX)
+-#include "ui/linux/linux_ui.h"
++#include "ui/linux/linux_ui.h"  // nogncheck: IS_LINUX only
+ #endif
+ 
+ #if BUILDFLAG(IS_OZONE)
+-- 
+2.53.0
+

@@ -1,0 +1,340 @@
+From 4b6dad55432c6fe3d20f433ddb87f23b18b0c04e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 03:31:15 +0700
+Subject: [PATCH 15/16] wp_cursor_shape_v1: show Haiku system cursors for named
+ cursor shapes
+
+Chromium prefers wp_cursor_shape_manager_v1 (binds version 1) over
+cursor bitmaps: for a CSS cursor it sends a shape name, and the server
+shows the cursor. Without it Chromium loads an XCursor theme through
+libwayland-cursor; Haiku has none, so the built-in fallback set (13
+names) made pointer, help, not-allowed, cell and the resize arrows show
+an arrow or a watch.
+
+Each shape maps to a Haiku BCursorID (pointer = FOLLOW_LINK, text =
+I_BEAM, the eight resize directions, grab/grabbing, copy, alias =
+CREATE_LINK, zoom in/out, ...). Shapes without their own Haiku cursor
+take the closest one: wait = PROGRESS, cell = CROSS_HAIR, col/row
+resize = EAST_WEST/NORTH_SOUTH, all-scroll = MOVE; version 2 adds
+dnd_ask (CONTEXT_MENU) and all_resize (MOVE). Unknown shapes are the
+invalid_shape protocol error. As with wl_pointer.set_cursor, the cursor
+is set on be_app for the whole application.
+
+wl_pointer.set_cursor and a shape now replace each other: only the
+cursor surface of the latest set_cursor applies its commits, so a late
+commit of an old cursor surface no longer overrides a shape.
+
+The tablet protocol C code is built only for zwp_tablet_tool_v2_interface,
+which cursor-shape-v1 refers to; there is no tablet global.
+---
+ HaikuCursorShape.cpp | 140 +++++++++++++++++++++++++++++++++++++++++++
+ HaikuCursorShape.h   |  10 ++++
+ HaikuSeat.cpp        |  33 +++++++++-
+ HaikuSeat.h          |   5 ++
+ WaylandServer.cpp    |   2 +
+ meson.build          |   5 ++
+ 6 files changed, 194 insertions(+), 1 deletion(-)
+ create mode 100644 HaikuCursorShape.cpp
+ create mode 100644 HaikuCursorShape.h
+
+diff --git a/HaikuCursorShape.cpp b/HaikuCursorShape.cpp
+new file mode 100644
+index 0000000..2a89556
+--- /dev/null
++++ b/HaikuCursorShape.cpp
+@@ -0,0 +1,140 @@
++// wp_cursor_shape_v1: the client names a cursor shape (CSS cursor names) and the server shows the
++// matching Haiku system cursor (B_CURSOR_ID_*). No XCursor theme and no cursor bitmaps from the
++// client are needed. Like wl_pointer.set_cursor, the cursor is set for the whole application
++// (be_app), so it shows over this client's windows.
++#include "HaikuCursorShape.h"
++#include "CursorShapeV1.h"
++#include "HaikuSeat.h"
++
++#include <AutoDeleter.h>
++#include <Cursor.h>
++
++extern const struct wl_interface wp_cursor_shape_manager_v1_interface;
++
++
++enum {
++	// Version 2 only adds the dnd_ask and all_resize shapes.
++	CURSOR_SHAPE_VERSION = 2,
++};
++
++
++class HaikuCursorShapeManager: public WpCursorShapeManagerV1 {
++protected:
++	virtual ~HaikuCursorShapeManager() = default;
++
++public:
++	void HandleGetPointer(uint32_t id, struct wl_resource *pointer) final;
++	void HandleGetTabletToolV2(uint32_t id, struct wl_resource *tabletTool) final;
++};
++
++class HaikuCursorShapeDevice: public WpCursorShapeDeviceV1 {
++protected:
++	virtual ~HaikuCursorShapeDevice() = default;
++
++public:
++	void HandleSetShape(uint32_t serial, uint32_t shape) final;
++};
++
++
++static bool CursorIdForShape(uint32_t shape, uint32_t version, BCursorID &id)
++{
++	switch (shape) {
++		case WpCursorShapeDeviceV1::shapeDefault: id = B_CURSOR_ID_SYSTEM_DEFAULT; return true;
++		case WpCursorShapeDeviceV1::shapeContextMenu: id = B_CURSOR_ID_CONTEXT_MENU; return true;
++		case WpCursorShapeDeviceV1::shapeHelp: id = B_CURSOR_ID_HELP; return true;
++		case WpCursorShapeDeviceV1::shapePointer: id = B_CURSOR_ID_FOLLOW_LINK; return true;
++		case WpCursorShapeDeviceV1::shapeProgress: id = B_CURSOR_ID_PROGRESS; return true;
++		// Haiku has no separate busy cursor: progress is the only "please wait" cursor.
++		case WpCursorShapeDeviceV1::shapeWait: id = B_CURSOR_ID_PROGRESS; return true;
++		case WpCursorShapeDeviceV1::shapeCell: id = B_CURSOR_ID_CROSS_HAIR; return true;
++		case WpCursorShapeDeviceV1::shapeCrosshair: id = B_CURSOR_ID_CROSS_HAIR; return true;
++		case WpCursorShapeDeviceV1::shapeText: id = B_CURSOR_ID_I_BEAM; return true;
++		case WpCursorShapeDeviceV1::shapeVerticalText: id = B_CURSOR_ID_I_BEAM_HORIZONTAL; return true;
++		case WpCursorShapeDeviceV1::shapeAlias: id = B_CURSOR_ID_CREATE_LINK; return true;
++		case WpCursorShapeDeviceV1::shapeCopy: id = B_CURSOR_ID_COPY; return true;
++		case WpCursorShapeDeviceV1::shapeMove: id = B_CURSOR_ID_MOVE; return true;
++		case WpCursorShapeDeviceV1::shapeNoDrop: id = B_CURSOR_ID_NOT_ALLOWED; return true;
++		case WpCursorShapeDeviceV1::shapeNotAllowed: id = B_CURSOR_ID_NOT_ALLOWED; return true;
++		case WpCursorShapeDeviceV1::shapeGrab: id = B_CURSOR_ID_GRAB; return true;
++		case WpCursorShapeDeviceV1::shapeGrabbing: id = B_CURSOR_ID_GRABBING; return true;
++		case WpCursorShapeDeviceV1::shapeEResize: id = B_CURSOR_ID_RESIZE_EAST; return true;
++		case WpCursorShapeDeviceV1::shapeNResize: id = B_CURSOR_ID_RESIZE_NORTH; return true;
++		case WpCursorShapeDeviceV1::shapeNeResize: id = B_CURSOR_ID_RESIZE_NORTH_EAST; return true;
++		case WpCursorShapeDeviceV1::shapeNwResize: id = B_CURSOR_ID_RESIZE_NORTH_WEST; return true;
++		case WpCursorShapeDeviceV1::shapeSResize: id = B_CURSOR_ID_RESIZE_SOUTH; return true;
++		case WpCursorShapeDeviceV1::shapeSeResize: id = B_CURSOR_ID_RESIZE_SOUTH_EAST; return true;
++		case WpCursorShapeDeviceV1::shapeSwResize: id = B_CURSOR_ID_RESIZE_SOUTH_WEST; return true;
++		case WpCursorShapeDeviceV1::shapeWResize: id = B_CURSOR_ID_RESIZE_WEST; return true;
++		case WpCursorShapeDeviceV1::shapeEwResize: id = B_CURSOR_ID_RESIZE_EAST_WEST; return true;
++		case WpCursorShapeDeviceV1::shapeNsResize: id = B_CURSOR_ID_RESIZE_NORTH_SOUTH; return true;
++		case WpCursorShapeDeviceV1::shapeNeswResize: id = B_CURSOR_ID_RESIZE_NORTH_EAST_SOUTH_WEST; return true;
++		case WpCursorShapeDeviceV1::shapeNwseResize: id = B_CURSOR_ID_RESIZE_NORTH_WEST_SOUTH_EAST; return true;
++		// Column and row resize (table borders, split views) have no own Haiku cursor.
++		case WpCursorShapeDeviceV1::shapeColResize: id = B_CURSOR_ID_RESIZE_EAST_WEST; return true;
++		case WpCursorShapeDeviceV1::shapeRowResize: id = B_CURSOR_ID_RESIZE_NORTH_SOUTH; return true;
++		case WpCursorShapeDeviceV1::shapeAllScroll: id = B_CURSOR_ID_MOVE; return true;
++		case WpCursorShapeDeviceV1::shapeZoomIn: id = B_CURSOR_ID_ZOOM_IN; return true;
++		case WpCursorShapeDeviceV1::shapeZoomOut: id = B_CURSOR_ID_ZOOM_OUT; return true;
++		default: break;
++	}
++	if (version >= 2) {
++		switch (shape) {
++			case WpCursorShapeDeviceV1::shapeDndAsk: id = B_CURSOR_ID_CONTEXT_MENU; return true;
++			case WpCursorShapeDeviceV1::shapeAllResize: id = B_CURSOR_ID_MOVE; return true;
++			default: break;
++		}
++	}
++	return false;
++}
++
++
++HaikuCursorShapeManagerGlobal *HaikuCursorShapeManagerGlobal::Create(struct wl_display *display)
++{
++	ObjectDeleter<HaikuCursorShapeManagerGlobal> global(new(std::nothrow) HaikuCursorShapeManagerGlobal());
++	if (!global.IsSet()) return NULL;
++	if (!global->Init(display, &wp_cursor_shape_manager_v1_interface, CURSOR_SHAPE_VERSION)) return NULL;
++	return global.Detach();
++}
++
++void HaikuCursorShapeManagerGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32_t id)
++{
++	HaikuCursorShapeManager *manager = new(std::nothrow) HaikuCursorShapeManager();
++	if (manager == NULL) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	if (!manager->Init(wl_client, version, id)) {
++		return;
++	}
++}
++
++
++void HaikuCursorShapeManager::HandleGetPointer(uint32_t id, struct wl_resource *pointer)
++{
++	HaikuCursorShapeDevice *device = new(std::nothrow) HaikuCursorShapeDevice();
++	if (device == NULL) {
++		wl_client_post_no_memory(Client());
++		return;
++	}
++	if (!device->Init(Client(), Version(), id)) {
++		return;
++	}
++}
++
++// No tablet support (no zwp_tablet_manager_v2 global), so a client has no tablet tools to pass here.
++// The device is still created so the request does not fail; its shapes act like the pointer's.
++void HaikuCursorShapeManager::HandleGetTabletToolV2(uint32_t id, struct wl_resource *tabletTool)
++{
++	HandleGetPointer(id, NULL);
++}
++
++
++void HaikuCursorShapeDevice::HandleSetShape(uint32_t serial, uint32_t shape)
++{
++	BCursorID cursorId;
++	if (!CursorIdForShape(shape, Version(), cursorId)) {
++		wl_resource_post_error(ToResource(), errorInvalidShape, "unknown cursor shape %u", shape);
++		return;
++	}
++	HaikuSetAppCursorShape(cursorId);
++}
+diff --git a/HaikuCursorShape.h b/HaikuCursorShape.h
+new file mode 100644
+index 0000000..621837c
+--- /dev/null
++++ b/HaikuCursorShape.h
+@@ -0,0 +1,10 @@
++#pragma once
++#include "WlGlobal.h"
++
++
++class HaikuCursorShapeManagerGlobal: public WlGlocal {
++public:
++	static HaikuCursorShapeManagerGlobal *Create(struct wl_display *display);
++	virtual ~HaikuCursorShapeManagerGlobal() = default;
++	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
++};
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index 7798973..7ab7d2b 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -223,18 +223,47 @@ static void HideAppCursor()
+ 		be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
+ }
+ 
++class SurfaceCursorHook;
++
++// The cursor surface of the latest wl_pointer.set_cursor. Commits of an older cursor surface, or of
++// any cursor surface after a wp_cursor_shape_v1 shape was set, do not change the cursor.
++static SurfaceCursorHook *sActiveCursorHook = NULL;
++
+ class SurfaceCursorHook: public HaikuSurface::Hook {
+ private:
+ 	BCursor *fCursor = NULL;
+ 
+ public:
+ 	BPoint fHotspot;
+-	virtual ~SurfaceCursorHook() { delete fCursor; }
++	virtual ~SurfaceCursorHook();
+ 	void HandleCommit() final;
+ };
+ 
++SurfaceCursorHook::~SurfaceCursorHook()
++{
++	if (sActiveCursorHook == this)
++		sActiveCursorHook = NULL;
++	delete fCursor;
++}
++
++void HaikuSetAppCursorShape(BCursorID id)
++{
++	static BCursor *shapeCursors[B_CURSOR_ID_CREATE_LINK + 1] = {};
++	sActiveCursorHook = NULL;
++	if (id < B_CURSOR_ID_SYSTEM_DEFAULT || id > B_CURSOR_ID_CREATE_LINK)
++		id = B_CURSOR_ID_SYSTEM_DEFAULT;
++	if (shapeCursors[id] == NULL)
++		shapeCursors[id] = new(std::nothrow) BCursor(id);
++	if (shapeCursors[id] != NULL)
++		AppKitPtrs::LockedPtr(be_app)->SetCursor(shapeCursors[id]);
++	else
++		be_app->SetCursor(B_CURSOR_SYSTEM_DEFAULT, true);
++}
++
+ void SurfaceCursorHook::HandleCommit()
+ {
++	if (sActiveCursorHook != this)
++		return;
+ 	delete fCursor;
+ 	fCursor = NULL;
+ 	BBitmap *bitmap = Base()->Bitmap();
+@@ -263,10 +292,12 @@ void HaikuPointer::HandleSetCursor(uint32_t serial, struct wl_resource *_surface
+ 		SurfaceCursorHook *hook = new SurfaceCursorHook();
+ 		hook->fHotspot = BPoint(hotspot_x, hotspot_y);
+ 		surface->SetHook(hook);
++		sActiveCursorHook = hook;
+ 		// A fresh cursor surface has no buffer yet: its first commit will apply the cursor.
+ 		if (surface->Bitmap() != NULL)
+ 			hook->HandleCommit();
+ 	} else {
++		sActiveCursorHook = NULL;
+ 		HideAppCursor();
+ 	}
+ }
+diff --git a/HaikuSeat.h b/HaikuSeat.h
+index 180cf7a..1cbe9cc 100644
+--- a/HaikuSeat.h
++++ b/HaikuSeat.h
+@@ -5,6 +5,7 @@
+ #include "HaikuTextInput.h"
+ #include <SupportDefs.h>
+ #include <Point.h>
++#include <Cursor.h>
+ #include <Locker.h>
+ #include <util/DoublyLinkedList.h>
+ 
+@@ -141,3 +142,7 @@ public:
+ 
+ 
+ HaikuSeatGlobal *HaikuGetSeat(struct wl_client *wl_client);
++
++// Show a Haiku system cursor over this application's windows (wp_cursor_shape_v1). It replaces a
++// cursor set from a surface with wl_pointer.set_cursor until the next set_cursor.
++void HaikuSetAppCursorShape(BCursorID id);
+diff --git a/WaylandServer.cpp b/WaylandServer.cpp
+index e9d1413..72399ad 100644
+--- a/WaylandServer.cpp
++++ b/WaylandServer.cpp
+@@ -14,6 +14,7 @@
+ #include "HaikuServerDecoration.h"
+ #include "HaikuXdgActivation.h"
+ #include "HaikuXdgToplevelDrag.h"
++#include "HaikuCursorShape.h"
+ #include "WaylandEnv.h"
+ 
+ #include <wayland-server-core.h>
+@@ -165,6 +166,7 @@ extern "C" _EXPORT int wl_ips_client_connected(void **clientOut, void *clientDis
+ 		Assert(HaikuServerDecorationManagerGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuXdgActivationGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuXdgToplevelDragGlobal::Create(sDisplay) != NULL);
++		Assert(HaikuCursorShapeManagerGlobal::Create(sDisplay) != NULL);
+ 	}
+ 	fprintf(stderr, "display: %p\n", sDisplay);
+ 	struct wl_client *client = wl_client_create_ips(sDisplay, clientDisplay, display_enqueue);
+diff --git a/meson.build b/meson.build
+index 1adc8a8..3ab765b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -30,6 +30,9 @@ protocols = {
+ 	'activation-v1': wl_protocol_dir / 'staging/xdg-activation/xdg-activation-v1.xml',
+ 	'xdg-toplevel-drag-v1': wl_protocol_dir / 'staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml',
+ 	'text-input-unstable-v3': wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml',
++	'cursor-shape-v1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
++	# only for zwp_tablet_tool_v2_interface, which cursor-shape-v1 refers to
++	'tablet-unstable-v2': wl_protocol_dir / 'unstable/tablet/tablet-unstable-v2.xml',
+ 	'server-decoration': 'protocols/server-decoration.xml',
+ }
+ 
+@@ -75,6 +78,7 @@ protocols_cpp = {
+ 	'XdgActivationV1': wl_protocol_dir / 'staging/xdg-activation/xdg-activation-v1.xml',
+ 	'XdgToplevelDragV1': wl_protocol_dir / 'staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml',
+ 	'TextInputUnstableV3': wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml',
++	'CursorShapeV1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	'ServerDecoration': 'protocols/server-decoration.xml',
+ }
+ 
+@@ -113,6 +117,7 @@ shared_library('wayland-server-inproc',
+ 		'HaikuXdgPopup.cpp',
+ 		'HaikuXdgActivation.cpp',
+ 		'HaikuXdgToplevelDrag.cpp',
++		'HaikuCursorShape.cpp',
+ 		'HaikuServerDecoration.cpp',
+ 		'HaikuOutput.cpp',
+ 		'HaikuSeat.cpp',
+-- 
+2.53.0
+

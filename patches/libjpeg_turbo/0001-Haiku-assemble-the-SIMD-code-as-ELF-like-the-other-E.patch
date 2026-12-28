@@ -1,0 +1,28 @@
+From d9ba360ae99ad890b17b2b10e70ff4ee0b518208 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:14 +0700
+Subject: [PATCH] Haiku: assemble the SIMD code as ELF like the other ELF
+ systems (step 4.2)
+
+(cherry picked from commit 1ce63c973111ff4f061f3b089d272547b28139c9)
+---
+ BUILD.gn | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/BUILD.gn b/BUILD.gn
+index b423384..a235b25 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -162,7 +162,8 @@ if (current_cpu == "x86" || current_cpu == "x64") {
+       }
+     } else if (is_mac || is_ios) {
+       defines += [ "MACHO" ]
+-    } else if (is_linux || is_android || is_fuchsia || is_chromeos) {
++    } else if (is_linux || is_android || is_fuchsia || is_chromeos ||
++               is_haiku) {
+       defines += [ "ELF" ]
+     }
+   }
+-- 
+2.53.0
+

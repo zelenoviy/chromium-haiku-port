@@ -1,0 +1,287 @@
+From 41068cb335ba3d951395b95a939dee9977278608 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 19:20:33 +0700
+Subject: [PATCH 061/129] Haiku: include Haiku in desktop feature flags that
+ //chrome asserts (supervised users, DICE, WebUI NTP/history, enterprise,
+ screen AI, on-device translation)
+
+Reviewed patch; gn-work/stage6/regen-gn-edits.sh in haiku-port is only a rebase helper to re-derive and diff it.
+---
+ chrome/browser/payments/browser_binding/BUILD.gn      |  2 +-
+ chrome/common/features.gni                            |  4 ++--
+ chrome/services/speech/buildflags/buildflags.gni      |  2 +-
+ components/compose/features.gni                       |  2 +-
+ components/enterprise/buildflags/buildflags.gni       | 11 ++++++-----
+ .../metrics/structured/buildflags/buildflags.gni      |  4 ++--
+ .../on_device_translation/buildflags/features.gni     |  2 +-
+ components/payments/content/browser_binding/BUILD.gn  |  2 +-
+ components/signin/features.gni                        |  4 ++--
+ components/supervised_user/buildflags.gni             |  3 ++-
+ device/bluetooth/emulation/buildflags.gni             |  2 +-
+ device/vr/buildflags/buildflags.gni                   |  4 ++--
+ services/on_device_model/on_device_model.gni          |  2 +-
+ services/screen_ai/buildflags/features.gni            |  2 +-
+ services/webnn/features.gni                           |  4 ++--
+ ui/webui/webui_features.gni                           |  4 ++--
+ 16 files changed, 28 insertions(+), 26 deletions(-)
+
+diff --git a/chrome/browser/payments/browser_binding/BUILD.gn b/chrome/browser/payments/browser_binding/BUILD.gn
+index fda43e740cd..c2da379954b 100644
+--- a/chrome/browser/payments/browser_binding/BUILD.gn
++++ b/chrome/browser/payments/browser_binding/BUILD.gn
+@@ -2,7 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-is_desktop = is_mac || is_win || is_linux || is_chromeos
++is_desktop = is_mac || is_win || is_linux || is_haiku || is_chromeos
+ 
+ source_set("browser_bound_key_deleter") {
+   sources = [
+diff --git a/chrome/common/features.gni b/chrome/common/features.gni
+index 586c16444c3..3a5d93dd7c0 100644
+--- a/chrome/common/features.gni
++++ b/chrome/common/features.gni
+@@ -41,14 +41,14 @@ declare_args() {
+   # supported on all desktop platforms, as opposed to the v1 UI which is only
+   # supported on platforms using NSS (Linux and CrOS).
+   chrome_root_store_cert_management_ui =
+-      is_win || is_mac || is_linux || is_chromeos
++      is_win || is_mac || is_linux || is_chromeos || is_haiku
+ 
+   # Enables support for background apps.
+   enable_background_contents = !is_android
+   enable_background_mode = !is_android && !is_chromeos
+ 
+   # Enables usage of notifications via Chrome's MessageCenter.
+-  enable_chrome_notifications = is_mac || is_win || is_linux
++  enable_chrome_notifications = is_mac || is_win || is_linux || is_haiku
+ 
+   # Skips unmigrated actor files in the build on Android. This is temporary, and
+   # will eventually be removed once migration is done. Adding this flag likely
+diff --git a/chrome/services/speech/buildflags/buildflags.gni b/chrome/services/speech/buildflags/buildflags.gni
+index 5d4b3e4188a..56172850aad 100644
+--- a/chrome/services/speech/buildflags/buildflags.gni
++++ b/chrome/services/speech/buildflags/buildflags.gni
+@@ -11,7 +11,7 @@ import("//build/config/chrome_build.gni")
+ declare_args() {
+   # Whether the browser provides a speech recognition service
+   # (//media/mojo/mojom/speech_recognition_service.mojom) to the renderer.
+-  enable_speech_service = is_chromeos || is_linux || is_mac || is_win
++  enable_speech_service = is_chromeos || is_linux || is_haiku || is_mac || is_win
+ }
+ 
+ declare_args() {
+diff --git a/components/compose/features.gni b/components/compose/features.gni
+index a646cb40e64..901cadbb6e8 100644
+--- a/components/compose/features.gni
++++ b/components/compose/features.gni
+@@ -4,5 +4,5 @@
+ 
+ declare_args() {
+   # Whether Compose is enabled in the build.
+-  enable_compose = is_mac || is_win || is_linux || is_chromeos
++  enable_compose = is_mac || is_win || is_linux || is_haiku || is_chromeos
+ }
+diff --git a/components/enterprise/buildflags/buildflags.gni b/components/enterprise/buildflags/buildflags.gni
+index dbdd8b262f2..21ff7600411 100644
+--- a/components/enterprise/buildflags/buildflags.gni
++++ b/components/enterprise/buildflags/buildflags.gni
+@@ -10,15 +10,15 @@ declare_args() {
+   # Indicates support for content analysis against a cloud agent for Enterprise
+   # Connector policies.
+   enterprise_cloud_content_analysis =
+-      is_win || is_mac || is_linux || is_chromeos || is_ios
++      is_win || is_mac || is_linux || is_haiku || is_chromeos || is_ios
+ 
+   # Indicates support for content analysis against a cloud agent for Enterprise
+   # Connector policies.
+-  enterprise_local_content_analysis = is_win || is_mac || is_linux
++  enterprise_local_content_analysis = is_win || is_mac || is_linux || is_haiku
+ 
+   # Indicates support for Data Control rules.
+   enterprise_data_controls =
+-      is_win || is_mac || is_linux || is_chromeos || is_android || is_ios
++      is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android || is_ios
+ 
+   # Indicates support for watermark.
+   enterprise_watermark =
+@@ -28,11 +28,12 @@ declare_args() {
+ 
+   # Support on all platforms except for iOS since it uses `WKWebView` cache.
+   enterprise_cache_encryption =
+-      is_win || is_mac || is_linux || is_chromeos || is_android
++      is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android
+ 
+   # Indicates support for Enterprise Proxy policy and service.
+   enterprise_proxy =
+-      is_win || is_mac || is_linux || is_chromeos || is_android || is_ios
++      is_win || is_mac || is_linux || is_haiku || is_chromeos || is_android ||
++      is_ios
+ 
+   # Indicates support for external CDP process attribution in enterprise
+   # security event reporting.
+diff --git a/components/metrics/structured/buildflags/buildflags.gni b/components/metrics/structured/buildflags/buildflags.gni
+index 0f491fea0da..2b743d1fb03 100644
+--- a/components/metrics/structured/buildflags/buildflags.gni
++++ b/components/metrics/structured/buildflags/buildflags.gni
+@@ -3,6 +3,6 @@
+ # found in the LICENSE file.
+ 
+ declare_args() {
+-  structured_metrics_enabled = is_win || is_mac || is_linux || is_chromeos
+-  structured_metrics_debug_enabled = is_win || is_mac || is_linux || is_chromeos
++  structured_metrics_enabled = is_win || is_mac || is_linux || is_haiku || is_chromeos
++  structured_metrics_debug_enabled = is_win || is_mac || is_linux || is_haiku || is_chromeos
+ }
+diff --git a/components/on_device_translation/buildflags/features.gni b/components/on_device_translation/buildflags/features.gni
+index ce4ecffcbf0..a220708dcfc 100644
+--- a/components/on_device_translation/buildflags/features.gni
++++ b/components/on_device_translation/buildflags/features.gni
+@@ -5,5 +5,5 @@
+ declare_args() {
+   # On Device Translation is still not supported on other platforms.
+   # TODO(crbug.com/364795294): Support other platforms.
+-  enable_on_device_translation = is_mac || is_win || is_linux || is_chromeos
++  enable_on_device_translation = is_mac || is_win || is_linux || is_haiku || is_chromeos
+ }
+diff --git a/components/payments/content/browser_binding/BUILD.gn b/components/payments/content/browser_binding/BUILD.gn
+index c3c95940780..7f6a987ba98 100644
+--- a/components/payments/content/browser_binding/BUILD.gn
++++ b/components/payments/content/browser_binding/BUILD.gn
+@@ -2,7 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-is_desktop = is_mac || is_win || is_linux || is_chromeos || is_fuchsia
++is_desktop = is_mac || is_win || is_linux || is_haiku || is_chromeos || is_fuchsia
+ 
+ source_set("browser_binding") {
+   visibility = [
+diff --git a/components/signin/features.gni b/components/signin/features.gni
+index cbd5ae23847..8d52c54886a 100644
+--- a/components/signin/features.gni
++++ b/components/signin/features.gni
+@@ -6,11 +6,11 @@ import("//build/config/chrome_build.gni")
+ 
+ declare_args() {
+   # Compile time flag for Bound Session Credentials.
+-  enable_bound_session_credentials = is_linux || is_mac || is_win
++  enable_bound_session_credentials = is_linux || is_haiku || is_mac || is_win
+ }
+ 
+ # Dice is supported on the platform (but not necessarily enabled).
+-enable_dice_support = is_linux || is_mac || is_win || is_fuchsia
++enable_dice_support = is_linux || is_mac || is_win || is_fuchsia || is_haiku
+ 
+ # Mirror is enabled and other account consistency mechanisms are not available.
+ enable_mirror = is_android || is_chromeos || is_ios
+diff --git a/components/supervised_user/buildflags.gni b/components/supervised_user/buildflags.gni
+index 7bb1f5758b0..a38fb0df768 100644
+--- a/components/supervised_user/buildflags.gni
++++ b/components/supervised_user/buildflags.gni
+@@ -6,5 +6,6 @@ declare_args() {
+   # Enables supervision for Family Link users.
+   enable_supervised_users =
+       # Platforms which fully support supervision features:
+-      is_android || is_chromeos || is_ios || is_linux || is_mac || is_win
++      is_android || is_chromeos || is_ios || is_linux || is_haiku || is_mac || is_win ||
++      is_haiku
+ }
+diff --git a/device/bluetooth/emulation/buildflags.gni b/device/bluetooth/emulation/buildflags.gni
+index 0878c765fdc..cc6b335e939 100644
+--- a/device/bluetooth/emulation/buildflags.gni
++++ b/device/bluetooth/emulation/buildflags.gni
+@@ -5,4 +5,4 @@
+ # Bluetooth Device Emulation is currently not enabled on
+ # binary size constrained platforms.
+ 
+-enable_bluetooth_emulation = is_win || is_mac || is_linux || is_chromeos
++enable_bluetooth_emulation = is_win || is_mac || is_linux || is_haiku || is_chromeos
+diff --git a/device/vr/buildflags/buildflags.gni b/device/vr/buildflags/buildflags.gni
+index c12254a63c4..b365f11bffe 100644
+--- a/device/vr/buildflags/buildflags.gni
++++ b/device/vr/buildflags/buildflags.gni
+@@ -27,7 +27,7 @@ declare_args() {
+   # VR UI thread, and the first glCreateShader() dereferences a null
+   # gl::g_current_gl_context. The WebXR data path is unaffected -- it uses
+   # gpu::gles2::GLES2Interface directly, not these bindings.
+-  use_command_buffer = is_win || is_linux
++  use_command_buffer = is_win || is_linux || is_haiku
+ 
+   # To build with OpenXR support, the OpenXR Loader needs to be pulled to
+   # third_party/openxr.
+@@ -42,7 +42,7 @@ declare_args() {
+ # Android. They share the polling-for-availability and context-provider plumbing
+ # in //content/services/isolated_xr_device, so it is guarded on this rather than
+ # repeating (is_win || is_linux) at every site.
+-is_desktop_openxr = is_win || is_linux
++is_desktop_openxr = is_win || is_linux || is_haiku
+ 
+ declare_args() {
+   # Enable VR device support whenever VR device SDK(s) are supported.
+diff --git a/services/on_device_model/on_device_model.gni b/services/on_device_model/on_device_model.gni
+index 142e8008cbd..6a8127d7e83 100644
+--- a/services/on_device_model/on_device_model.gni
++++ b/services/on_device_model/on_device_model.gni
+@@ -14,7 +14,7 @@ declare_args() {
+ declare_args() {
+   # The on device model service is only enabled on a subset of platforms.
+   # Exclude it on other platforms due to binary size.
+-  use_on_device_model_service = is_win || is_mac || is_linux || is_ios || is_cbx
++  use_on_device_model_service = is_win || is_mac || is_linux || is_haiku || is_ios || is_cbx
+ }
+ 
+ declare_args() {
+diff --git a/services/screen_ai/buildflags/features.gni b/services/screen_ai/buildflags/features.gni
+index 86d9949cd8e..138bbda1fdb 100644
+--- a/services/screen_ai/buildflags/features.gni
++++ b/services/screen_ai/buildflags/features.gni
+@@ -6,7 +6,7 @@ import("//build/config/sanitizers/sanitizers.gni")
+ 
+ declare_args() {
+   # Screen AI service is only supported on desktop platforms.
+-  enable_screen_ai_service = is_linux || is_mac || is_chromeos || is_win
++  enable_screen_ai_service = is_linux || is_haiku || is_mac || is_chromeos || is_win
+ 
+   # Screen AI library is not available for browser tests on ChromeOS. Tast tests
+   # cover library's OCR functionality on ChromeOS.
+diff --git a/services/webnn/features.gni b/services/webnn/features.gni
+index 8f3c3956b73..af7a6e22bb5 100644
+--- a/services/webnn/features.gni
++++ b/services/webnn/features.gni
+@@ -9,10 +9,10 @@ assert(use_blink)
+ 
+ declare_args() {
+   # TFLite is used as a fallback option on Apple and Windows.
+-  webnn_use_tflite = is_android || is_chromeos || is_linux || is_apple || is_win
++  webnn_use_tflite = is_android || is_chromeos || is_linux || is_haiku || is_apple || is_win
+ 
+   # LiteRT matches TFLite.
+-  webnn_use_litert = is_android || is_chromeos || is_linux || is_apple || is_win
++  webnn_use_litert = is_android || is_chromeos || is_linux || is_haiku || is_apple || is_win
+ 
+   # Enable the GPU delegate provided by the Optimization Guide library.
+   webnn_use_chrome_ml_api = enable_ml_internal
+diff --git a/ui/webui/webui_features.gni b/ui/webui/webui_features.gni
+index c3999ccac46..feb90549327 100644
+--- a/ui/webui/webui_features.gni
++++ b/ui/webui/webui_features.gni
+@@ -54,12 +54,12 @@ if (enable_cast_receiver || is_cast_android || is_castos) {
+ 
+     # Enable the WebUI version of the History page.
+     enable_webui_history =
+-        target_os == "win" || target_os == "mac" || target_os == "linux" ||
++        target_os == "win" || target_os == "mac" || target_os == "linux" || target_os == "haiku" ||
+         target_os == "chromeos" || is_desktop_android
+ 
+     # Enable the WebUI version of the New Tab Page.
+     enable_webui_ntp =
+-        target_os == "win" || target_os == "mac" || target_os == "linux" ||
++        target_os == "win" || target_os == "mac" || target_os == "linux" || target_os == "haiku" ||
+         target_os == "chromeos" || is_desktop_android
+   }
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,254 @@
+From 197031fb012ce3bc7f99e8a23f1a7997da3b7492 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 14:09:58 +0700
+Subject: [PATCH 012/129] Haiku: MessagePumpEpoll runs on its poll() path
+ (ADR-0010)
+
+Haiku has neither epoll nor eventfd. epoll_types_haiku.h provides the
+epoll_event type, the EPOLL* bits and a no-op epoll_ctl(); the pump never
+creates an epoll instance on Haiku and always waits with poll() on its own
+pollfd vector. Wake-ups go through a non-blocking pipe, drained fully in
+HandleWakeUp(). MessagePumpForUI is MessagePumpEpoll until Ozone/Haiku.
+(use_epoll for is_haiku is set in base/BUILD.gn in the next commit.)
+
+(cherry picked from commit b20fbec6fd5d3d09ff49cc3df38df807f5d2d750)
+---
+ base/message_loop/epoll_types_haiku.h   | 48 +++++++++++++++++++++++++
+ base/message_loop/message_pump_epoll.cc | 46 +++++++++++++++++++++++-
+ base/message_loop/message_pump_epoll.h  | 13 +++++++
+ base/message_loop/message_pump_for_ui.h |  6 ++--
+ 4 files changed, 110 insertions(+), 3 deletions(-)
+ create mode 100644 base/message_loop/epoll_types_haiku.h
+
+diff --git a/base/message_loop/epoll_types_haiku.h b/base/message_loop/epoll_types_haiku.h
+new file mode 100644
+index 00000000000..715caffeb5a
+--- /dev/null
++++ b/base/message_loop/epoll_types_haiku.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_MESSAGE_LOOP_EPOLL_TYPES_HAIKU_H_
++#define BASE_MESSAGE_LOOP_EPOLL_TYPES_HAIKU_H_
++
++// Haiku has neither epoll nor eventfd. MessagePumpEpoll always waits with
++// poll() there (its GetEventsPoll() path) and uses epoll_event only as an
++// in-process record of interest and readiness. This header supplies that type,
++// the flag bits, and an epoll_ctl() that does nothing: the interest list the
++// pump actually waits on is its own pollfd vector.
++
++#include <cstdint>
++
++typedef union epoll_data {
++  void* ptr;
++  int fd;
++  uint32_t u32;
++  uint64_t u64;
++} epoll_data_t;
++
++struct epoll_event {
++  uint32_t events;
++  epoll_data_t data;
++};
++
++// Same bit values as Linux; they never leave the process.
++inline constexpr uint32_t EPOLLIN = 0x001;
++inline constexpr uint32_t EPOLLPRI = 0x002;
++inline constexpr uint32_t EPOLLOUT = 0x004;
++inline constexpr uint32_t EPOLLERR = 0x008;
++inline constexpr uint32_t EPOLLHUP = 0x010;
++inline constexpr uint32_t EPOLLRDHUP = 0x2000;
++inline constexpr uint32_t EPOLLONESHOT = 1u << 30;
++
++inline constexpr int EPOLL_CTL_ADD = 1;
++inline constexpr int EPOLL_CTL_DEL = 2;
++inline constexpr int EPOLL_CTL_MOD = 3;
++
++inline int epoll_ctl(int /*epfd*/,
++                     int /*op*/,
++                     int /*fd*/,
++                     struct epoll_event* /*event*/) {
++  return 0;
++}
++
++#endif  // BASE_MESSAGE_LOOP_EPOLL_TYPES_HAIKU_H_
+diff --git a/base/message_loop/message_pump_epoll.cc b/base/message_loop/message_pump_epoll.cc
+index eb45299d036..e2c959b397c 100644
+--- a/base/message_loop/message_pump_epoll.cc
++++ b/base/message_loop/message_pump_epoll.cc
+@@ -4,7 +4,14 @@
+ 
+ #include "base/message_loop/message_pump_epoll.h"
+ 
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_HAIKU)
++#include <fcntl.h>
++#include <unistd.h>
++#else
+ #include <sys/eventfd.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -41,7 +48,10 @@ std::atomic_bool g_use_batched_version = false;
+ std::atomic_bool g_use_poll = false;
+ 
+ constexpr std::pair<uint32_t, short int> kEpollToPollEvents[] = {
+-    {EPOLLIN, POLLIN},   {EPOLLOUT, POLLOUT}, {EPOLLRDHUP, POLLRDHUP},
++    {EPOLLIN, POLLIN},   {EPOLLOUT, POLLOUT},
++#if defined(POLLRDHUP)
++    {EPOLLRDHUP, POLLRDHUP},
++#endif
+     {EPOLLPRI, POLLPRI}, {EPOLLERR, POLLERR}, {EPOLLHUP, POLLHUP}};
+ 
+ void SetEventsForPoll(const uint32_t epoll_events, struct pollfd* poll_entry) {
+@@ -135,10 +145,18 @@ class MessagePumpEpoll::Interest : public RefCounted<Interest> {
+ };
+ 
+ MessagePumpEpoll::MessagePumpEpoll() {
++#if BUILDFLAG(IS_HAIKU)
++  // No epoll instance: Haiku always waits with poll() on `pollfds_`.
++  int wake_pipe[2];
++  PCHECK(pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
++  wake_event_.reset(wake_pipe[0]);
++  wake_write_.reset(wake_pipe[1]);
++#else
+   epoll_.reset(epoll_create1(/*flags=*/0));
+   PCHECK(epoll_.is_valid());
+ 
+   wake_event_.reset(eventfd(0, EFD_NONBLOCK));
++#endif
+   PCHECK(wake_event_.is_valid());
+ 
+   epoll_event wake{.events = EPOLLIN, .data = {.ptr = &wake_event_}};
+@@ -300,7 +318,12 @@ void MessagePumpEpoll::Quit() {
+ 
+ void MessagePumpEpoll::ScheduleWork() {
+   const uint64_t value = 1;
++#if BUILDFLAG(IS_HAIKU)
++  // A full pipe (EAGAIN) is already readable, which is all a wake-up needs.
++  ssize_t n = HANDLE_EINTR(write(wake_write_.get(), &value, sizeof(value)));
++#else
+   ssize_t n = HANDLE_EINTR(write(wake_event_.get(), &value, sizeof(value)));
++#endif
+ 
+   // EAGAIN here implies that the write() would overflow of the event counter,
+   // which is a condition we can safely ignore. It implies that the event
+@@ -428,8 +451,10 @@ bool MessagePumpEpoll::WaitForEpollEvents(TimeDelta timeout) {
+       timeout.is_max() ? -1
+                        : saturated_cast<int>(timeout.InMillisecondsRoundedUp());
+ 
++#if !BUILDFLAG(IS_HAIKU)
+   // Used in the "epoll" code path.
+   epoll_event epoll_events[16];
++#endif
+   // Used in the "poll" code path.
+   std::vector<epoll_event> poll_events;
+   // Will refer to `events` or `events_vector` depending on which
+@@ -440,6 +465,13 @@ bool MessagePumpEpoll::WaitForEpollEvents(TimeDelta timeout) {
+   // to iterate through the list of watched fds. This value is pretty arbitrary,
+   // the internet suggests that under 1000 fds that epoll isn't noticeably
+   // faster than poll but this isn't easy to empirically measure.
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku has no epoll: poll() is the only way to wait.
++  if (!GetEventsPoll(epoll_timeout, &poll_events)) {
++    return false;
++  }
++  ready_events = span(poll_events).first(poll_events.size());
++#else
+   bool use_poll =
+       g_use_poll.load(std::memory_order_relaxed) && entries_.size() < 500;
+ 
+@@ -462,6 +494,7 @@ bool MessagePumpEpoll::WaitForEpollEvents(TimeDelta timeout) {
+     ready_events =
+         span(epoll_events).first(base::checked_cast<size_t>(epoll_result));
+   }
++#endif  // BUILDFLAG(IS_HAIKU)
+ 
+   if (!ready_events.empty()) {
+     MessagePumpWakeupCounter::GetForCurrentThread().RecordWakeup();
+@@ -660,9 +693,20 @@ void MessagePumpEpoll::HandleEvent(int fd,
+ void MessagePumpEpoll::HandleWakeUp() {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   BeginNativeWorkBatch();
++#if BUILDFLAG(IS_HAIKU)
++  // Unlike an eventfd counter, the pipe keeps one word per ScheduleWork():
++  // drain it, or the next poll() returns at once.
++  uint64_t values[64];
++  ssize_t n;
++  do {
++    n = HANDLE_EINTR(read(wake_event_.get(), values, sizeof(values)));
++  } while (n == static_cast<ssize_t>(sizeof(values)));
++  DPCHECK(n >= 0 || errno == EAGAIN);
++#else
+   uint64_t value;
+   ssize_t n = HANDLE_EINTR(read(wake_event_.get(), &value, sizeof(value)));
+   DPCHECK(n == sizeof(value));
++#endif
+ }
+ 
+ void MessagePumpEpoll::BeginNativeWorkBatch() {
+diff --git a/base/message_loop/message_pump_epoll.h b/base/message_loop/message_pump_epoll.h
+index 88b26a61457..0f9bd2ac1c5 100644
+--- a/base/message_loop/message_pump_epoll.h
++++ b/base/message_loop/message_pump_epoll.h
+@@ -6,7 +6,14 @@
+ #define BASE_MESSAGE_LOOP_MESSAGE_PUMP_EPOLL_H_
+ 
+ #include <poll.h>
++
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_HAIKU)
++#include "base/message_loop/epoll_types_haiku.h"
++#else
+ #include <sys/epoll.h>
++#endif
+ 
+ #include <cstdint>
+ #include <map>
+@@ -234,8 +241,14 @@ class BASE_EXPORT MessagePumpEpoll : public MessagePump,
+   ScopedFD epoll_;
+ 
+   // An eventfd object used to wake the pump's thread when scheduling new work.
++  // On Haiku, which has no eventfd, the read end of a non-blocking pipe.
+   ScopedFD wake_event_;
+ 
++#if BUILDFLAG(IS_HAIKU)
++  // Write end of the wake-up pipe.
++  ScopedFD wake_write_;
++#endif
++
+   // Tracks when we should next record periodic metrics.
+   base::TimeTicks next_metrics_time_;
+ 
+diff --git a/base/message_loop/message_pump_for_ui.h b/base/message_loop/message_pump_for_ui.h
+index e421d752018..90aed03dc34 100644
+--- a/base/message_loop/message_pump_for_ui.h
++++ b/base/message_loop/message_pump_for_ui.h
+@@ -20,7 +20,8 @@
+ // No MessagePumpForUI, see below.
+ #elif defined(USE_GLIB)
+ #include "base/message_loop/message_pump_glib.h"
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_BSD)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_BSD) || \
++    BUILDFLAG(IS_HAIKU)
+ #include "base/message_loop/message_pump_epoll.h"
+ #elif BUILDFLAG(IS_FUCHSIA)
+ #include "base/message_loop/message_pump_fuchsia.h"
+@@ -43,7 +44,8 @@ using MessagePumpForUI = MessagePump;
+ // TODO(abarth): Figure out if we need this.
+ #elif defined(USE_GLIB)
+ using MessagePumpForUI = MessagePumpGlib;
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_BSD)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_BSD) || \
++    BUILDFLAG(IS_HAIKU)
+ using MessagePumpForUI = MessagePumpEpoll;
+ #elif BUILDFLAG(IS_FUCHSIA)
+ using MessagePumpForUI = MessagePumpFuchsia;
+-- 
+2.53.0
+

@@ -1,0 +1,273 @@
+From 72c9847598ba3e5efb3edd5136cff5e6b717a653 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:26:46 +0700
+Subject: [PATCH 067/129] Haiku: chrome/ platform branches (stage 6.1 round 1)
+
+Per-file fixes for #error / missing platform branches the bulk list rule does not cover:
+- enterprise_signin_service.h, intranet_redirect_detector.h: negated desktop lists include Haiku.
+- webrtc_log_uploader: product Chrome_Haiku.
+- profile_network_context_service: no platform client cert store yet, wrap ClientCertStoreEmpty
+  (like Android); deferred.md "Client certificates (platform store)".
+- version_history_client: Haiku follows the linux release train.
+- Firefox importer: no password import (no NSS decryptor; like Mac); deferred.md
+  "Firefox password import (NSS decryptor)".
+- Media Router discovery: Haiku link-level addresses are sockaddr_dl/AF_LINK with IFT_ETHER and
+  IFF_LINK (no net/if_arp.h, netpacket, IFF_RUNNING); Wi-Fi SSID postponed in
+  discovery_network_list_wifi_haiku.cc (deferred.md "Media Router Wi-Fi SSID").
+  FreeBSD uses sockaddr_dl but still compares sdl_type with ARPHRD_ETHER (1), which never equals
+  IFT_ETHER (6); we compare with IFT_ETHER.
+
+Informed by FreeBSD ports www/chromium: sockaddr_dl handling.
+---
+ .../signin/enterprise_signin_service.h        |  2 +-
+ chrome/browser/intranet_redirect_detector.h   |  2 +-
+ .../browser/media/router/discovery/BUILD.gn   |  6 ++++-
+ .../discovery/discovery_network_list_posix.cc | 24 ++++++++++++++++---
+ .../discovery_network_list_wifi_haiku.cc      | 21 ++++++++++++++++
+ .../media/webrtc/webrtc_log_uploader.cc       |  2 ++
+ .../net/profile_network_context_service.cc    |  8 ++++++-
+ .../version_history_client.cc                 |  4 ++++
+ chrome/utility/BUILD.gn                       |  4 +++-
+ chrome/utility/importer/firefox_importer.cc   |  6 ++---
+ chrome/utility/importer/firefox_importer.h    |  2 +-
+ 11 files changed, 69 insertions(+), 12 deletions(-)
+ create mode 100644 chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc
+
+diff --git a/chrome/browser/enterprise/signin/enterprise_signin_service.h b/chrome/browser/enterprise/signin/enterprise_signin_service.h
+index e29e3073536..7c3dec5c0c2 100644
+--- a/chrome/browser/enterprise/signin/enterprise_signin_service.h
++++ b/chrome/browser/enterprise/signin/enterprise_signin_service.h
+@@ -9,7 +9,7 @@
+ 
+ #include "build/build_config.h"
+ 
+-#if !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
++#if !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
+ #error EnterpriseSigninService should only be built on desktop platforms.
+ #endif  // !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
+ 
+diff --git a/chrome/browser/intranet_redirect_detector.h b/chrome/browser/intranet_redirect_detector.h
+index 343a1e8501b..3676828c99f 100644
+--- a/chrome/browser/intranet_redirect_detector.h
++++ b/chrome/browser/intranet_redirect_detector.h
+@@ -25,7 +25,7 @@ class SimpleURLLoader;
+ 
+ class PrefRegistrySimple;
+ 
+-#if !(BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
++#if !(BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || \
+       BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID))
+ #error \
+     "IntranetRedirectDetector should only be built on Desktop platforms " \
+diff --git a/chrome/browser/media/router/discovery/BUILD.gn b/chrome/browser/media/router/discovery/BUILD.gn
+index cc7103a7848..09f08886965 100644
+--- a/chrome/browser/media/router/discovery/BUILD.gn
++++ b/chrome/browser/media/router/discovery/BUILD.gn
+@@ -81,10 +81,14 @@ static_library("discovery") {
+     "//third_party/openscreen/src/cast/common/channel/proto:channel_proto",
+   ]
+ 
+-  if (is_linux || is_haiku || is_chromeos) {
++  if (is_linux || is_chromeos) {
+     sources += [ "discovery_network_list_wifi_linux.cc" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "discovery_network_list_wifi_haiku.cc" ]
++  }
++
+   if (is_chromeos) {
+     deps += [ "//chromeos/ash/components/network" ]
+   }
+diff --git a/chrome/browser/media/router/discovery/discovery_network_list_posix.cc b/chrome/browser/media/router/discovery/discovery_network_list_posix.cc
+index ef9b8dd325f..015179b6090 100644
+--- a/chrome/browser/media/router/discovery/discovery_network_list_posix.cc
++++ b/chrome/browser/media/router/discovery/discovery_network_list_posix.cc
+@@ -6,7 +6,6 @@
+ 
+ #include <ifaddrs.h>
+ #include <net/if.h>
+-#include <net/if_arp.h>
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+@@ -24,7 +23,14 @@
+ #include "chrome/browser/media/router/discovery/discovery_network_list_wifi.h"
+ #endif
+ 
+-#if !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_HAIKU)
++#include <net/if_arp.h>
++#endif
++
++#if BUILDFLAG(IS_HAIKU)
++#include <net/if_dl.h>
++#include <net/if_types.h>
++#elif !BUILDFLAG(IS_MAC)
+ #include <netpacket/packet.h>
+ #else
+ #include <net/if_dl.h>
+@@ -33,7 +39,19 @@
+ namespace media_router {
+ namespace {
+ 
+-#if !BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_HAIKU)
++// Haiku reports link-level entries as sockaddr_dl (AF_LINK); sdl_type holds
++// an IFT_* interface type, and Wi-Fi devices are IFT_ETHER too.
++#define AF_PACKET AF_LINK
++using sll = struct sockaddr_dl;
++#define SOCKET_ARP_TYPE(s) ((s)->sdl_type)
++#define SOCKET_ADDRESS_LEN(s) ((s)->sdl_alen)
++#define SOCKET_ADDRESS(s) (LLADDR(s))
++#define ARPHRD_ETHER IFT_ETHER
++#define ARPHRD_IEEE802 IFT_ETHER
++// Haiku has no IFF_RUNNING; IFF_LINK ("has link") is the equivalent.
++#define IFF_RUNNING IFF_LINK
++#elif !BUILDFLAG(IS_MAC)
+ using sll = struct sockaddr_ll;
+ #define SOCKET_ARP_TYPE(s) ((s)->sll_hatype)
+ #define SOCKET_ADDRESS_LEN(s) ((s)->sll_halen)
+diff --git a/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc b/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc
+new file mode 100644
+index 00000000000..167d4d65a9f
+--- /dev/null
++++ b/chrome/browser/media/router/discovery/discovery_network_list_wifi_haiku.cc
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "chrome/browser/media/router/discovery/discovery_network_list_wifi.h"
++
++namespace media_router {
++
++// Haiku: Wi-Fi SSID lookup is postponed (the port's docs/deferred.md "Media
++// Router Wi-Fi SSID"); the native way is BNetworkDevice::GetNextAssociatedNetwork
++// (libbnetapi). Without it the network id falls back to the MAC address, as
++// for wired interfaces.
++std::optional<std::string> MaybeGetWifiSSID(std::string_view if_name) {
++  return std::nullopt;
++}
++
++}  // namespace media_router
+diff --git a/chrome/browser/media/webrtc/webrtc_log_uploader.cc b/chrome/browser/media/webrtc/webrtc_log_uploader.cc
+index 6a0a901571b..13d86fa783f 100644
+--- a/chrome/browser/media/webrtc/webrtc_log_uploader.cc
++++ b/chrome/browser/media/webrtc/webrtc_log_uploader.cc
+@@ -104,6 +104,8 @@ std::string GetLogUploadProduct(WebRtcLogUploadSite site) {
+ #else
+   const char product[] = "Chrome_Linux_ASan";
+ #endif
++#elif BUILDFLAG(IS_HAIKU)
++  const char product[] = "Chrome_Haiku";
+ #elif BUILDFLAG(IS_ANDROID)
+   const char product[] = "Chrome_Android";
+ #elif BUILDFLAG(IS_CHROMEOS)
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index d86b4539a6e..0a2bb4bace3 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -133,7 +133,7 @@
+ #include "net/ssl/client_cert_store_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
+ #include "net/ssl/client_cert_store_empty.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+@@ -1299,6 +1299,12 @@ ProfileNetworkContextService::CreateClientCertStore() {
+ #elif BUILDFLAG(IS_MAC)
+   return GetWrappedCertStore(profile_,
+                              std::make_unique<net::ClientCertStoreMac>());
++#elif BUILDFLAG(IS_HAIKU)
++  // Haiku has no platform client certificate store yet (postponed, see the
++  // port's docs/deferred.md "Client certificates (platform store)"); profile
++  // and browser level stores still work through the wrapper.
++  return GetWrappedCertStore(profile_,
++                             std::make_unique<net::ClientCertStoreEmpty>());
+ #elif BUILDFLAG(IS_ANDROID)
+   // On Android client we don't use a platform client cert store, but we still
+   // need to use Chrome profile and browser level stores, so we wrap the empty
+diff --git a/chrome/browser/upgrade_detector/version_history_client.cc b/chrome/browser/upgrade_detector/version_history_client.cc
+index 158183a9453..9b1bcd442a8 100644
+--- a/chrome/browser/upgrade_detector/version_history_client.cc
++++ b/chrome/browser/upgrade_detector/version_history_client.cc
+@@ -190,6 +190,10 @@ GURL GetVersionReleasesUrl(base::Version version) {
+ #define CURRENT_PLATFORM "mac"
+ #endif
+ 
++#elif BUILDFLAG(IS_HAIKU)
++// Haiku builds track the Linux desktop release train (VersionHistory has no
++// "haiku" platform).
++#define CURRENT_PLATFORM "linux"
+ #elif BUILDFLAG(IS_CHROMEOS)
+ 
+ #define CURRENT_PLATFORM "chromeos"
+diff --git a/chrome/utility/BUILD.gn b/chrome/utility/BUILD.gn
+index ff74e13a65a..79e849a1ed7 100644
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -117,7 +117,9 @@ static_library("utility") {
+         "importer/safari_importer.mm",
+       ]
+     }
+-    if (!is_mac && !is_chromeos) {
++    if (!is_mac && !is_chromeos && !is_haiku) {
++      # Haiku: no NSS yet, Firefox password import postponed (docs/deferred.md
++      # "Firefox password import (NSS decryptor)").
+       # NSS decryptor is not needed on ChromeOS. Additionally, it depends on
+       # system NSS that is unavailable on MacOS/Fuchsia.
+       sources += [
+diff --git a/chrome/utility/importer/firefox_importer.cc b/chrome/utility/importer/firefox_importer.cc
+index 3bfda2481a0..b695cdf4904 100644
+--- a/chrome/utility/importer/firefox_importer.cc
++++ b/chrome/utility/importer/firefox_importer.cc
+@@ -32,7 +32,7 @@
+ #include "sql/statement.h"
+ #include "url/gurl.h"
+ 
+-#if !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
+ #include "chrome/utility/importer/nss_decryptor.h"
+ #endif  // !BUILDFLAG(IS_MAC)
+ 
+@@ -154,7 +154,7 @@ void FirefoxImporter::StartImport(
+ }
+ 
+ void FirefoxImporter::ImportRemainingItems() {
+-#if !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
+   if ((items_ & user_data_importer::PASSWORDS) && !cancelled()) {
+     bridge_->NotifyItemStarted(user_data_importer::PASSWORDS);
+     ImportPasswords();
+@@ -454,7 +454,7 @@ void FirefoxImporter::OnDefaultBookmarksParsed(
+   ImportRemainingItems();
+ }
+ 
+-#if !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
+ void FirefoxImporter::ImportPasswords() {
+   // Initializes NSS3.
+   NSSDecryptor decryptor;
+diff --git a/chrome/utility/importer/firefox_importer.h b/chrome/utility/importer/firefox_importer.h
+index 838c01f39bf..41b3d04a799 100644
+--- a/chrome/utility/importer/firefox_importer.h
++++ b/chrome/utility/importer/firefox_importer.h
+@@ -76,7 +76,7 @@ class FirefoxImporter : public Importer {
+   void ImportBookmarks();
+   void ImportRemainingItems();
+ 
+-#if !BUILDFLAG(IS_MAC)
++#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
+   void ImportPasswords();
+ #endif
+   void ImportHistory();
+-- 
+2.53.0
+

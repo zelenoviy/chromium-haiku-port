@@ -1,0 +1,21 @@
+From 8eaab2af2877cc06c6bda14d82df496de0a630c0 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 18:06:39 +0700
+Subject: [PATCH 023/129] Haiku: point v8 at its haiku-port branch (local
+ gitlink)
+
+(cherry picked from commit 81aef1f1a1d4c95cd8531d74ec0d16c4a8b740a5)
+---
+ v8 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/v8 b/v8
+index ac27cdef9f6..4e187aa324f 160000
+--- a/v8
++++ b/v8
+@@ -1 +1 @@
+-Subproject commit ac27cdef9f6b34eb0df0842974001cc4fcca4dbc
++Subproject commit 4e187aa324f1f0d1c46f710bf979ff38add88606
+-- 
+2.53.0
+

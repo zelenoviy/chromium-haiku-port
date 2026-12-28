@@ -1,0 +1,25 @@
+From 3a5afbcdac0f6d241448a6d4312671cf24ecd82c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:14:32 +0700
+Subject: [PATCH 024/129] Haiku: v8_unittests in //tools/haiku_stage3; v8 at
+ trap handler + MADV_FREE commit
+
+(cherry picked from commit 611be7178a8246a597de9c49a23f46139c938d77)
+---
+ tools/haiku_stage3/BUILD.gn | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+index f71caea4b40..7ddcc360564 100644
+--- a/tools/haiku_stage3/BUILD.gn
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -14,5 +14,6 @@ group("haiku_stage3") {
+     "//sql:sql_unittests",
+     "//third_party/boringssl:boringssl_ssl_tests",
+     "//v8:d8",
++    "//v8/test/unittests:v8_unittests",
+   ]
+ }
+-- 
+2.53.0
+

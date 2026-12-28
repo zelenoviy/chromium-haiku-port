@@ -1,0 +1,1415 @@
+From 202381aef0adb2c64f3a7e4e82648682d26474fb Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 17:47:01 +0700
+Subject: [PATCH 124/129] haiku-native(11.8): window state, bounds and
+ activation applied synchronously, UI-controls test screen on Haiku; add M4
+ files missed by 11.7
+
+---
+ .../ui/views/test/view_event_test_base.cc     |   8 +-
+ chrome/test/base/in_process_browser_test.cc   |   2 +-
+ chrome/test/base/in_process_browser_test.h    |   2 +-
+ ui/haiku_native/BUILD.gn                      |   1 +
+ ui/haiku_native/haiku_m4_unittest.cc          | 298 ++++++++++++
+ ui/haiku_native/haiku_m4b_unittest.cc         | 449 ++++++++++++++++++
+ .../haiku/haiku_ui_controls_test_helper.cc    |   1 +
+ .../haiku/haiku_ui_controls_test_helper.h     |  54 +++
+ ui/ozone/platform/haiku/haiku_window.cc       | 223 +++++++--
+ ui/ozone/platform/haiku/haiku_window.h        |  22 +
+ .../platform/haiku/ozone_platform_haiku.cc    |  11 +
+ ui/views/test/widget_test.cc                  |   7 +-
+ ui/views/test/widget_test.h                   |   6 +-
+ 13 files changed, 1028 insertions(+), 56 deletions(-)
+ create mode 100644 ui/haiku_native/haiku_m4_unittest.cc
+ create mode 100644 ui/haiku_native/haiku_m4b_unittest.cc
+ create mode 100644 ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h
+
+diff --git a/chrome/browser/ui/views/test/view_event_test_base.cc b/chrome/browser/ui/views/test/view_event_test_base.cc
+index 960edd4109b..2356890e46b 100644
+--- a/chrome/browser/ui/views/test/view_event_test_base.cc
++++ b/chrome/browser/ui/views/test/view_event_test_base.cc
+@@ -22,9 +22,9 @@
+ #if defined(USE_AURA) && !BUILDFLAG(IS_CHROMEOS)
+ #include "ui/views/widget/desktop_aura/desktop_screen.h"
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #include "ui/views/test/test_desktop_screen_ozone.h"
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ #endif  // defined(USE_AURA) && !BUILDFLAG(IS_CHROMEOS)
+ 
+ namespace {
+@@ -99,11 +99,11 @@ ViewEventTestBase::ViewEventTestBase() {
+   // insufficient for these tests, then either bolster/replace it or fix the
+   // tests.
+   DCHECK(!display::Screen::HasScreen());
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   if (!display::Screen::HasScreen()) {
+     screen_ = views::test::TestDesktopScreenOzone::Create();
+   }
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   if (!display::Screen::HasScreen()) {
+     screen_ = views::CreateDesktopScreen();
+   }
+diff --git a/chrome/test/base/in_process_browser_test.cc b/chrome/test/base/in_process_browser_test.cc
+index 4182aded2d6..a24fb552c8b 100644
+--- a/chrome/test/base/in_process_browser_test.cc
++++ b/chrome/test/base/in_process_browser_test.cc
+@@ -871,7 +871,7 @@ void InProcessBrowserTest::SetScreenInstance() {
+   // wayland-ozone platform is initialized at this point due to the async
+   // initialization of the display. Investigate if we can eliminate
+   // IsOzoneInitialized.
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   if (!display::Screen::HasScreen() &&
+       views::test::TestDesktopScreenOzone::IsOzoneInitialized()) {
+     // This is necessary for interactive UI tests.
+diff --git a/chrome/test/base/in_process_browser_test.h b/chrome/test/base/in_process_browser_test.h
+index edfa2051b96..ce1eb7296a7 100644
+--- a/chrome/test/base/in_process_browser_test.h
++++ b/chrome/test/base/in_process_browser_test.h
+@@ -370,7 +370,7 @@ class InProcessBrowserTest : public content::BrowserTestBase {
+   // Widget::LayoutRootViewIfNecessary(). No-op outside of Views.
+   void RunScheduledLayouts();
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   std::unique_ptr<display::Screen> screen_;
+ #endif
+ 
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index 9df263ddbad..c8dfa0a6005 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -32,6 +32,7 @@ test("haiku_native_unittests") {
+     "haiku_input_unittest.cc",
+     "haiku_m3_unittest.cc",
+     "haiku_m4_unittest.cc",
++    "haiku_m4b_unittest.cc",
+     "haiku_popup_unittest.cc",
+     "select_file_dialog_haiku_unittest.cc",
+   ]
+diff --git a/ui/haiku_native/haiku_m4_unittest.cc b/ui/haiku_native/haiku_m4_unittest.cc
+new file mode 100644
+index 00000000000..81d50681f18
+--- /dev/null
++++ b/ui/haiku_native/haiku_m4_unittest.cc
+@@ -0,0 +1,298 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
++
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/run_loop.h"
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/test/ui_controls.h"
++#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
++#include "ui/events/keycodes/keyboard_codes_posix.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
++#include "ui/ozone/platform/haiku/haiku_input.h"
++#include "ui/platform_window/platform_window_delegate.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++namespace {
++
++class RecordDelegate : public PlatformWindowDelegate {
++ public:
++  gfx::Rect ConvertRectToPixels(const gfx::Rect& rect) const override {
++    return rect;
++  }
++  gfx::Rect ConvertRectToDIP(const gfx::Rect& rect) const override {
++    return rect;
++  }
++  void OnBoundsChanged(const BoundsChange&) override {}
++  void OnDamageRect(const gfx::Rect&) override {}
++  void DispatchEvent(Event* event) override {
++    events.push_back(event->type());
++    if (event->IsKeyEvent()) {
++      last_key = event->AsKeyEvent()->key_code();
++      last_flags = event->flags();
++    }
++    if (event->IsMouseEvent()) {
++      last_mouse = gfx::PointF(event->AsMouseEvent()->location());
++      last_flags = event->flags();
++    }
++  }
++  void OnCloseRequest() override {}
++  void OnClosed() override {}
++  void OnWindowStateChanged(PlatformWindowState, PlatformWindowState) override {}
++  void OnLostCapture() override {}
++  void OnAcceleratedWidgetAvailable(gfx::AcceleratedWidget widget) override {
++    widget_id = widget;
++  }
++  void OnWillDestroyAcceleratedWidget() override {}
++  void OnAcceleratedWidgetDestroyed() override {}
++  void OnActivationChanged(bool) override {}
++  void OnCursorUpdate() override {}
++
++  gfx::AcceleratedWidget widget_id = gfx::kNullAcceleratedWidget;
++  std::vector<EventType> events;
++  KeyboardCode last_key = VKEY_UNKNOWN;
++  int last_flags = 0;
++  gfx::PointF last_mouse;
++};
++
++struct FakeWindowShim {
++  int created_native_frame = -1;
++  int last_set_native_frame = -1;
++  uint32_t last_id = 0;
++};
++
++FakeWindowShim* g_windows = nullptr;
++
++int FakeAppStart() {
++  return 0;
++}
++void FakeAppStop() {}
++int64_t FakeRefresh() {
++  return 16666;
++}
++void FakeScreenFrame(int32_t* x, int32_t* y, int32_t* w, int32_t* h) {
++  *x = 0;
++  *y = 0;
++  *w = 1920;
++  *h = 1080;
++}
++int FakeWindowCreate(uint32_t,
++                     int32_t,
++                     int32_t,
++                     int32_t,
++                     int32_t,
++                     const char*,
++                     int,
++                     hn_window_event_fn,
++                     void*) {
++  return 0;
++}
++void FakeWindowDestroy(uint32_t) {}
++void FakeWindowShow(uint32_t) {}
++void FakeWindowHide(uint32_t) {}
++void FakeWindowSetTitle(uint32_t, const char*) {}
++void FakeWindowSetBounds(uint32_t, int32_t, int32_t, int32_t, int32_t) {}
++void FakeWindowSetNativeFrame(uint32_t, int native_frame) {
++  g_windows->last_set_native_frame = native_frame;
++}
++void FakeWindowActivate(uint32_t, int) {}
++int FakeWindowPresent(uint32_t,
++                      const uint8_t*,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t) {
++  return 0;
++}
++void FakeWindowSetCapture(uint32_t, int) {}
++void FakeWindowSetCursor(uint32_t, int) {}
++int FakeWindowSetCursorBitmap(uint32_t,
++                              int32_t,
++                              int32_t,
++                              int32_t,
++                              int32_t,
++                              const uint8_t*,
++                              int32_t) {
++  return 0;
++}
++void FakeWindowMinimize(uint32_t, int) {}
++void FakeWindowMaximize(uint32_t) {}
++void FakeWindowRestore(uint32_t) {}
++void FakeWindowSetFullscreen(uint32_t, int) {}
++void FakeWindowSetSizeLimits(uint32_t, int32_t, int32_t, int32_t, int32_t) {}
++void FakeWindowSetFloating(uint32_t, int) {}
++void FakeWindowBeginDrag(uint32_t, int) {}
++void FakeWindowMoveCursor(int32_t, int32_t) {}
++void FakeScreenCursor(int32_t* x, int32_t* y) {
++  *x = 0;
++  *y = 0;
++}
++int64_t FakeKeyDelay() {
++  return 500000;
++}
++int32_t FakeKeyRate() {
++  return 250000;
++}
++int FakeWindowCreateEx(uint32_t id,
++                       const hn_window_create_params* params,
++                       hn_window_event_fn,
++                       void*) {
++  g_windows->last_id = id;
++  g_windows->created_native_frame = params ? params->native_frame : -1;
++  return 0;
++}
++
++hn_window_api g_window_api = {};
++const hn_window_api* FakeWindowApi() {
++  return &g_window_api;
++}
++
++int FakeReady() {
++  return 1;
++}
++uint64_t FakeShow(const hn_file_request*, hn_file_done_fn, void*) {
++  return 0;
++}
++void FakeCancel(uint64_t) {}
++void FakeShutdown() {}
++
++hn_api g_api = {};
++
++void InstallFakeWindowApi() {
++  g_window_api = {};
++  g_window_api.struct_size = sizeof(g_window_api);
++  g_window_api.version = 3;
++  g_window_api.app_start = &FakeAppStart;
++  g_window_api.app_stop = &FakeAppStop;
++  g_window_api.screen_refresh_interval_us = &FakeRefresh;
++  g_window_api.screen_frame = &FakeScreenFrame;
++  g_window_api.window_create = &FakeWindowCreate;
++  g_window_api.window_destroy = &FakeWindowDestroy;
++  g_window_api.window_show = &FakeWindowShow;
++  g_window_api.window_hide = &FakeWindowHide;
++  g_window_api.window_set_title = &FakeWindowSetTitle;
++  g_window_api.window_set_bounds = &FakeWindowSetBounds;
++  g_window_api.window_set_native_frame = &FakeWindowSetNativeFrame;
++  g_window_api.window_activate = &FakeWindowActivate;
++  g_window_api.window_present = &FakeWindowPresent;
++  g_window_api.window_set_capture = &FakeWindowSetCapture;
++  g_window_api.window_set_cursor = &FakeWindowSetCursor;
++  g_window_api.window_set_cursor_bitmap = &FakeWindowSetCursorBitmap;
++  g_window_api.window_minimize = &FakeWindowMinimize;
++  g_window_api.window_maximize = &FakeWindowMaximize;
++  g_window_api.window_restore = &FakeWindowRestore;
++  g_window_api.window_set_fullscreen = &FakeWindowSetFullscreen;
++  g_window_api.window_set_size_limits = &FakeWindowSetSizeLimits;
++  g_window_api.window_set_floating = &FakeWindowSetFloating;
++  g_window_api.window_begin_drag = &FakeWindowBeginDrag;
++  g_window_api.window_move_cursor = &FakeWindowMoveCursor;
++  g_window_api.screen_cursor_position = &FakeScreenCursor;
++  g_window_api.key_repeat_delay_us = &FakeKeyDelay;
++  g_window_api.key_repeat_rate = &FakeKeyRate;
++  g_window_api.window_create_ex = &FakeWindowCreateEx;
++
++  g_api = {};
++  g_api.struct_size = sizeof(g_api);
++  g_api.version = 6;
++  g_api.app_ready = &FakeReady;
++  g_api.file_panel_show = &FakeShow;
++  g_api.file_panel_cancel = &FakeCancel;
++  g_api.shutdown = &FakeShutdown;
++  g_api.window_api = &FakeWindowApi;
++}
++
++TEST(HaikuM4Test, NativeFrameFollowsRemoveStandardFrameAndToggle) {
++  FakeWindowShim shim;
++  g_windows = &shim;
++  InstallFakeWindowApi();
++  haiku_native::SetApiForTesting(&g_api);
++
++  base::test::TaskEnvironment env;
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate delegate;
++
++  PlatformWindowInitProperties ssd;
++  ssd.bounds = gfx::Rect(10, 10, 400, 300);
++  ssd.remove_standard_frame = false;
++  {
++    HaikuWindow window(&delegate, std::move(ssd), &manager);
++    EXPECT_EQ(1, shim.created_native_frame);
++    EXPECT_TRUE(window.ShouldUseNativeFrame());
++    window.SetUseNativeFrame(false);
++    EXPECT_FALSE(window.ShouldUseNativeFrame());
++    EXPECT_EQ(0, shim.last_set_native_frame);
++    window.SetUseNativeFrame(true);
++    EXPECT_TRUE(window.ShouldUseNativeFrame());
++    EXPECT_EQ(1, shim.last_set_native_frame);
++  }
++
++  PlatformWindowInitProperties csd;
++  csd.bounds = gfx::Rect(10, 10, 400, 300);
++  csd.remove_standard_frame = true;
++  {
++    HaikuWindow window(&delegate, std::move(csd), &manager);
++    EXPECT_EQ(0, shim.created_native_frame);
++    EXPECT_FALSE(window.ShouldUseNativeFrame());
++  }
++
++  haiku_native::SetApiForTesting(nullptr);
++  g_windows = nullptr;
++}
++
++TEST(HaikuM4Test, UiControlsInjectPointerAndKeyThroughShimPath) {
++  base::test::TaskEnvironment env;
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  HaikuSetWindowManagerForEvents(&manager);
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.bounds = gfx::Rect(40, 50, 400, 300);
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++
++  HaikuUIControlsTestHelper helper;
++  bool done = false;
++  helper.SendMouseMotionNotifyEvent(window.widget(), gfx::Point(12, 18),
++                                    gfx::Point(52, 68),
++                                    base::BindOnce([](bool* d) { *d = true; },
++                                                   &done));
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(done);
++  ASSERT_FALSE(delegate.events.empty());
++  EXPECT_EQ(EventType::kMouseMoved, delegate.events.back());
++  EXPECT_EQ(12, delegate.last_mouse.x());
++  EXPECT_EQ(18, delegate.last_mouse.y());
++
++  helper.SendMouseEvent(window.widget(), ui_controls::LEFT,
++                        ui_controls::DOWN | ui_controls::UP, 0,
++                        gfx::Point(12, 18), gfx::Point(52, 68),
++                        base::OnceClosure());
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(EventType::kMouseReleased, delegate.events.back());
++  EXPECT_EQ(0u, helper.ButtonDownMask());
++
++  helper.SendKeyEvents(window.widget(), VKEY_A,
++                       ui_controls::kKeyPress | ui_controls::kKeyRelease, 0,
++                       base::OnceClosure());
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(EventType::kKeyReleased, delegate.events.back());
++  EXPECT_EQ(VKEY_A, delegate.last_key);
++
++  EXPECT_EQ(0x3c, HaikuDomCodeToScancode(DomCode::US_A));
++  HaikuSetWindowManagerForEvents(nullptr);
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/haiku_native/haiku_m4b_unittest.cc b/ui/haiku_native/haiku_m4b_unittest.cc
+new file mode 100644
+index 00000000000..96692cf4e79
+--- /dev/null
++++ b/ui/haiku_native/haiku_m4b_unittest.cc
+@@ -0,0 +1,449 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
++
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/run_loop.h"
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/test/ui_controls.h"
++#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
++#include "ui/platform_window/platform_window_delegate.h"
++#include "ui/platform_window/platform_window_init_properties.h"
++
++namespace ui {
++namespace {
++
++class RecordDelegate : public PlatformWindowDelegate {
++ public:
++  gfx::Rect ConvertRectToPixels(const gfx::Rect& rect) const override {
++    return rect;
++  }
++  gfx::Rect ConvertRectToDIP(const gfx::Rect& rect) const override {
++    return rect;
++  }
++  void OnBoundsChanged(const BoundsChange& change) override {
++    ++bounds_changes;
++    last_origin_changed = change.origin_changed;
++  }
++  void OnDamageRect(const gfx::Rect&) override {}
++  void DispatchEvent(Event* event) override {
++    events.push_back(event->type());
++    if (event->IsMouseEvent()) {
++      last_flags = event->flags();
++      last_changed = event->AsMouseEvent()->changed_button_flags();
++      last_mouse_type = event->type();
++    }
++  }
++  void OnCloseRequest() override {}
++  void OnClosed() override {}
++  void OnWindowStateChanged(PlatformWindowState old_state,
++                            PlatformWindowState new_state) override {
++    state_changes.push_back({old_state, new_state});
++  }
++  void OnLostCapture() override {}
++  void OnAcceleratedWidgetAvailable(gfx::AcceleratedWidget widget) override {
++    widget_id = widget;
++  }
++  void OnWillDestroyAcceleratedWidget() override {}
++  void OnAcceleratedWidgetDestroyed() override {}
++  void OnActivationChanged(bool active) override {
++    activation.push_back(active);
++  }
++  void OnCursorUpdate() override {}
++
++  gfx::AcceleratedWidget widget_id = gfx::kNullAcceleratedWidget;
++  int bounds_changes = 0;
++  bool last_origin_changed = false;
++  std::vector<EventType> events;
++  std::vector<std::pair<PlatformWindowState, PlatformWindowState>>
++      state_changes;
++  std::vector<bool> activation;
++  int last_flags = 0;
++  int last_changed = 0;
++  EventType last_mouse_type = EventType::kUnknown;
++};
++
++int FakeAppStart() {
++  return 0;
++}
++void FakeAppStop() {}
++int64_t FakeRefresh() {
++  return 16666;
++}
++void FakeScreenFrame(int32_t* x, int32_t* y, int32_t* w, int32_t* h) {
++  *x = 0;
++  *y = 0;
++  *w = 1920;
++  *h = 1080;
++}
++int FakeWindowCreate(uint32_t,
++                     int32_t,
++                     int32_t,
++                     int32_t,
++                     int32_t,
++                     const char*,
++                     int,
++                     hn_window_event_fn,
++                     void*) {
++  return 0;
++}
++void FakeWindowDestroy(uint32_t) {}
++void FakeWindowShow(uint32_t) {}
++void FakeWindowHide(uint32_t) {}
++void FakeWindowSetTitle(uint32_t, const char*) {}
++void FakeWindowSetBounds(uint32_t, int32_t, int32_t, int32_t, int32_t) {}
++void FakeWindowSetNativeFrame(uint32_t, int) {}
++void FakeWindowActivate(uint32_t, int) {}
++int FakeWindowPresent(uint32_t,
++                      const uint8_t*,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t,
++                      int32_t) {
++  return 0;
++}
++void FakeWindowSetCapture(uint32_t, int) {}
++void FakeWindowSetCursor(uint32_t, int) {}
++int FakeWindowSetCursorBitmap(uint32_t,
++                              int32_t,
++                              int32_t,
++                              int32_t,
++                              int32_t,
++                              const uint8_t*,
++                              int32_t) {
++  return 0;
++}
++void FakeWindowMinimize(uint32_t, int) {}
++void FakeWindowMaximize(uint32_t) {}
++void FakeWindowRestore(uint32_t) {}
++void FakeWindowSetFullscreen(uint32_t, int) {}
++void FakeWindowSetSizeLimits(uint32_t, int32_t, int32_t, int32_t, int32_t) {}
++void FakeWindowSetFloating(uint32_t, int) {}
++void FakeWindowBeginDrag(uint32_t, int) {}
++void FakeWindowMoveCursor(int32_t, int32_t) {}
++void FakeScreenCursor(int32_t* x, int32_t* y) {
++  *x = 0;
++  *y = 0;
++}
++int64_t FakeKeyDelay() {
++  return 500000;
++}
++int32_t FakeKeyRate() {
++  return 250000;
++}
++int FakeWindowCreateEx(uint32_t,
++                       const hn_window_create_params*,
++                       hn_window_event_fn,
++                       void*) {
++  return 0;
++}
++
++hn_window_api g_window_api = {};
++const hn_window_api* FakeWindowApi() {
++  return &g_window_api;
++}
++int FakeReady() {
++  return 1;
++}
++uint64_t FakeShow(const hn_file_request*, hn_file_done_fn, void*) {
++  return 0;
++}
++void FakeCancel(uint64_t) {}
++void FakeShutdown() {}
++hn_api g_api = {};
++
++void InstallFakeWindowApi() {
++  g_window_api = {};
++  g_window_api.struct_size = sizeof(g_window_api);
++  g_window_api.version = 3;
++  g_window_api.app_start = &FakeAppStart;
++  g_window_api.app_stop = &FakeAppStop;
++  g_window_api.screen_refresh_interval_us = &FakeRefresh;
++  g_window_api.screen_frame = &FakeScreenFrame;
++  g_window_api.window_create = &FakeWindowCreate;
++  g_window_api.window_destroy = &FakeWindowDestroy;
++  g_window_api.window_show = &FakeWindowShow;
++  g_window_api.window_hide = &FakeWindowHide;
++  g_window_api.window_set_title = &FakeWindowSetTitle;
++  g_window_api.window_set_bounds = &FakeWindowSetBounds;
++  g_window_api.window_set_native_frame = &FakeWindowSetNativeFrame;
++  g_window_api.window_activate = &FakeWindowActivate;
++  g_window_api.window_present = &FakeWindowPresent;
++  g_window_api.window_set_capture = &FakeWindowSetCapture;
++  g_window_api.window_set_cursor = &FakeWindowSetCursor;
++  g_window_api.window_set_cursor_bitmap = &FakeWindowSetCursorBitmap;
++  g_window_api.window_minimize = &FakeWindowMinimize;
++  g_window_api.window_maximize = &FakeWindowMaximize;
++  g_window_api.window_restore = &FakeWindowRestore;
++  g_window_api.window_set_fullscreen = &FakeWindowSetFullscreen;
++  g_window_api.window_set_size_limits = &FakeWindowSetSizeLimits;
++  g_window_api.window_set_floating = &FakeWindowSetFloating;
++  g_window_api.window_begin_drag = &FakeWindowBeginDrag;
++  g_window_api.window_move_cursor = &FakeWindowMoveCursor;
++  g_window_api.screen_cursor_position = &FakeScreenCursor;
++  g_window_api.key_repeat_delay_us = &FakeKeyDelay;
++  g_window_api.key_repeat_rate = &FakeKeyRate;
++  g_window_api.window_create_ex = &FakeWindowCreateEx;
++
++  g_api = {};
++  g_api.struct_size = sizeof(g_api);
++  g_api.version = 6;
++  g_api.app_ready = &FakeReady;
++  g_api.file_panel_show = &FakeShow;
++  g_api.file_panel_cancel = &FakeCancel;
++  g_api.shutdown = &FakeShutdown;
++  g_api.window_api = &FakeWindowApi;
++}
++
++void PostState(HaikuWindowManager* manager,
++               gfx::AcceleratedWidget widget,
++               int state) {
++  hn_window_event event = {};
++  event.struct_size = sizeof(event);
++  event.window_id = static_cast<uint32_t>(widget);
++  event.kind = HN_WINDOW_EVENT_STATE;
++  event.state = state;
++  HaikuWindowManager::OnShimEvent(manager->event_context(), &event);
++  base::RunLoop().RunUntilIdle();
++}
++
++void PostBounds(HaikuWindowManager* manager,
++                gfx::AcceleratedWidget widget,
++                const gfx::Rect& bounds) {
++  hn_window_event event = {};
++  event.struct_size = sizeof(event);
++  event.window_id = static_cast<uint32_t>(widget);
++  event.kind = HN_WINDOW_EVENT_BOUNDS;
++  event.x = bounds.x();
++  event.y = bounds.y();
++  event.width = bounds.width();
++  event.height = bounds.height();
++  HaikuWindowManager::OnShimEvent(manager->event_context(), &event);
++  base::RunLoop().RunUntilIdle();
++}
++
++void PostPointer(HaikuWindowManager* manager,
++                 gfx::AcceleratedWidget widget,
++                 int32_t buttons,
++                 int32_t changed) {
++  hn_window_event event = {};
++  event.struct_size = sizeof(event);
++  event.window_id = static_cast<uint32_t>(widget);
++  event.kind = HN_WINDOW_EVENT_POINTER;
++  event.x = 8;
++  event.y = 9;
++  event.buttons = buttons;
++  event.changed_buttons = changed;
++  event.clicks = 1;
++  event.transit = 1;
++  HaikuWindowManager::OnShimEvent(manager->event_context(), &event);
++  base::RunLoop().RunUntilIdle();
++}
++
++class HaikuM4bWindowTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    haiku_native::SetLoadDisabledForTesting(false);
++  }
++  void TearDown() override {
++    haiku_native::SetApiForTesting(nullptr);
++    haiku_native::SetLoadDisabledForTesting(false);
++    HaikuSetWindowManagerForEvents(nullptr);
++  }
++
++  void UseFakeShim() {
++    InstallFakeWindowApi();
++    haiku_native::SetApiForTesting(&g_api);
++  }
++
++  void UseNoShim() {
++    haiku_native::SetApiForTesting(nullptr);
++    haiku_native::SetLoadDisabledForTesting(true);
++  }
++
++  base::test::TaskEnvironment env_;
++};
++
++TEST_F(HaikuM4bWindowTest, FullscreenMaximizeMinimizeWithoutShim) {
++  UseNoShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.bounds = gfx::Rect(10, 20, 400, 300);
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++
++  window.SetFullscreen(true, 0);
++  EXPECT_EQ(PlatformWindowState::kFullScreen, window.GetPlatformWindowState());
++  ASSERT_EQ(1u, delegate.state_changes.size());
++  EXPECT_EQ(PlatformWindowState::kNormal, delegate.state_changes[0].first);
++  EXPECT_EQ(PlatformWindowState::kFullScreen, delegate.state_changes[0].second);
++  EXPECT_EQ(gfx::Rect(10, 20, 400, 300), window.GetRestoredBoundsInDIP());
++
++  window.SetFullscreen(false, 0);
++  EXPECT_EQ(PlatformWindowState::kNormal, window.GetPlatformWindowState());
++  EXPECT_EQ(gfx::Rect(10, 20, 400, 300), window.GetBoundsInPixels());
++
++  window.Maximize();
++  EXPECT_EQ(PlatformWindowState::kMaximized, window.GetPlatformWindowState());
++  window.Minimize();
++  EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
++  window.Restore();
++  EXPECT_EQ(PlatformWindowState::kNormal, window.GetPlatformWindowState());
++  EXPECT_EQ(gfx::Rect(10, 20, 400, 300), window.GetBoundsInPixels());
++}
++
++TEST_F(HaikuM4bWindowTest, ShimStateEchoDoesNotFlipOrNotifyTwice) {
++  UseFakeShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.bounds = gfx::Rect(10, 20, 400, 300);
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++
++  window.SetFullscreen(true, 0);
++  EXPECT_EQ(PlatformWindowState::kFullScreen, window.GetPlatformWindowState());
++  ASSERT_EQ(1u, delegate.state_changes.size());
++
++  PostState(&manager, window.widget(), HN_STATE_NORMAL);
++  EXPECT_EQ(PlatformWindowState::kFullScreen, window.GetPlatformWindowState());
++  EXPECT_EQ(1u, delegate.state_changes.size());
++
++  PostState(&manager, window.widget(), HN_STATE_FULLSCREEN);
++  EXPECT_EQ(PlatformWindowState::kFullScreen, window.GetPlatformWindowState());
++  EXPECT_EQ(1u, delegate.state_changes.size());
++
++  window.Maximize();
++  EXPECT_EQ(PlatformWindowState::kMaximized, window.GetPlatformWindowState());
++  PostState(&manager, window.widget(), HN_STATE_FULLSCREEN);
++  EXPECT_EQ(PlatformWindowState::kMaximized, window.GetPlatformWindowState());
++}
++
++TEST_F(HaikuM4bWindowTest, PopupAndWindowBoundsApplySynchronously) {
++  UseNoShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.type = PlatformWindowType::kPopup;
++  properties.bounds = gfx::Rect();
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++  EXPECT_EQ(gfx::Size(1, 1), window.GetBoundsInPixels().size());
++
++  window.SetBoundsInPixels(gfx::Rect(0, 0, 100, 100));
++  EXPECT_EQ(gfx::Rect(0, 0, 100, 100), window.GetBoundsInPixels());
++  EXPECT_EQ(1, delegate.bounds_changes);
++
++  window.SetBoundsInPixels(gfx::Rect(10, 10, 400, 400));
++  EXPECT_EQ(gfx::Rect(10, 10, 400, 400), window.GetBoundsInPixels());
++  EXPECT_TRUE(delegate.last_origin_changed);
++  EXPECT_EQ(2, delegate.bounds_changes);
++}
++
++TEST_F(HaikuM4bWindowTest, StaleShimBoundsDoNotOverrideRequest) {
++  UseFakeShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.type = PlatformWindowType::kPopup;
++  properties.bounds = gfx::Rect(0, 0, 1900, 1600);
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++
++  window.SetBoundsInPixels(gfx::Rect(0, 0, 400, 400));
++  EXPECT_EQ(gfx::Rect(0, 0, 400, 400), window.GetBoundsInPixels());
++  const int after_set = delegate.bounds_changes;
++
++  PostBounds(&manager, window.widget(), gfx::Rect(0, 0, 1900, 1600));
++  EXPECT_EQ(gfx::Rect(0, 0, 400, 400), window.GetBoundsInPixels());
++  EXPECT_EQ(after_set, delegate.bounds_changes);
++
++  PostBounds(&manager, window.widget(), gfx::Rect(0, 0, 1, 1));
++  EXPECT_EQ(gfx::Rect(0, 0, 400, 400), window.GetBoundsInPixels());
++  EXPECT_EQ(after_set, delegate.bounds_changes);
++
++  PostBounds(&manager, window.widget(), gfx::Rect(0, 0, 400, 400));
++  EXPECT_EQ(gfx::Rect(0, 0, 400, 400), window.GetBoundsInPixels());
++  EXPECT_EQ(after_set, delegate.bounds_changes);
++
++  PostBounds(&manager, window.widget(), gfx::Rect(5, 6, 420, 410));
++  EXPECT_EQ(gfx::Rect(5, 6, 420, 410), window.GetBoundsInPixels());
++  EXPECT_EQ(after_set + 1, delegate.bounds_changes);
++}
++
++TEST_F(HaikuM4bWindowTest, ActivateAndShowNotifyWithoutShim) {
++  UseNoShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate first_delegate;
++  RecordDelegate second_delegate;
++  PlatformWindowInitProperties first_properties;
++  first_properties.bounds = gfx::Rect(0, 0, 200, 200);
++  PlatformWindowInitProperties second_properties;
++  second_properties.bounds = gfx::Rect(20, 20, 200, 200);
++  HaikuWindow first(&first_delegate, std::move(first_properties), &manager);
++  HaikuWindow second(&second_delegate, std::move(second_properties), &manager);
++
++  first.Show(false);
++  EXPECT_TRUE(first.is_active());
++  ASSERT_FALSE(first_delegate.activation.empty());
++  EXPECT_TRUE(first_delegate.activation.back());
++
++  second.Activate();
++  EXPECT_TRUE(second.is_active());
++  EXPECT_FALSE(first.is_active());
++  EXPECT_FALSE(first_delegate.activation.back());
++  EXPECT_TRUE(second_delegate.activation.back());
++
++  second.Deactivate();
++  EXPECT_FALSE(second.is_active());
++  EXPECT_FALSE(second_delegate.activation.back());
++
++  first.Hide();
++  EXPECT_FALSE(first.IsVisible());
++}
++
++TEST_F(HaikuM4bWindowTest, SecondaryButtonPressAndReleaseFlags) {
++  UseFakeShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  HaikuSetWindowManagerForEvents(&manager);
++  RecordDelegate delegate;
++  PlatformWindowInitProperties properties;
++  properties.bounds = gfx::Rect(40, 50, 400, 300);
++  HaikuWindow window(&delegate, std::move(properties), &manager);
++
++  PostPointer(&manager, window.widget(), 1 << 1, 1 << 1);
++  EXPECT_EQ(EventType::kMousePressed, delegate.last_mouse_type);
++  EXPECT_TRUE(delegate.last_flags & EF_RIGHT_MOUSE_BUTTON);
++  EXPECT_EQ(EF_RIGHT_MOUSE_BUTTON, delegate.last_changed);
++
++  PostPointer(&manager, window.widget(), 0, 1 << 1);
++  EXPECT_EQ(EventType::kMouseReleased, delegate.last_mouse_type);
++  EXPECT_TRUE(delegate.last_flags & EF_RIGHT_MOUSE_BUTTON);
++  EXPECT_EQ(EF_RIGHT_MOUSE_BUTTON, delegate.last_changed);
++
++  HaikuUIControlsTestHelper helper;
++  bool done = false;
++  helper.SendMouseEvent(window.widget(), ui_controls::RIGHT,
++                        ui_controls::DOWN | ui_controls::UP, 0,
++                        gfx::Point(12, 18), gfx::Point(52, 68),
++                        base::BindOnce([](bool* d) { *d = true; }, &done));
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(done);
++  EXPECT_EQ(EventType::kMouseReleased, delegate.last_mouse_type);
++  EXPECT_TRUE(delegate.last_flags & EF_RIGHT_MOUSE_BUTTON);
++  EXPECT_EQ(0u, helper.ButtonDownMask());
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+index beef58abb3b..73c4aa40b3a 100644
+--- a/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
++++ b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+@@ -115,6 +115,7 @@ void PostShimEvent(const hn_window_event& event) {
+     LOG(ERROR) << "Haiku UI controls: no window manager";
+     return;
+   }
++  manager->EnsureEventRunner();
+   HaikuWindowManager::OnShimEvent(manager->event_context(), &event);
+ }
+ 
+diff --git a/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h
+new file mode 100644
+index 00000000000..77948abff70
+--- /dev/null
++++ b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_UI_CONTROLS_TEST_HELPER_H_
++#define UI_OZONE_PLATFORM_HAIKU_HAIKU_UI_CONTROLS_TEST_HELPER_H_
++
++#include "base/functional/callback_forward.h"
++#include "ui/ozone/public/ozone_ui_controls_test_helper.h"
++
++namespace ui {
++
++// Injects ui_controls events as hn_window_event records into
++// HaikuWindowManager::OnShimEvent, the same path the shim uses.
++class HaikuUIControlsTestHelper : public OzoneUIControlsTestHelper {
++ public:
++  HaikuUIControlsTestHelper();
++  HaikuUIControlsTestHelper(const HaikuUIControlsTestHelper&) = delete;
++  HaikuUIControlsTestHelper& operator=(const HaikuUIControlsTestHelper&) =
++      delete;
++  ~HaikuUIControlsTestHelper() override;
++
++  void Reset() override;
++  bool SupportsScreenCoordinates() const override;
++  unsigned ButtonDownMask() const override;
++  void SendKeyEvents(gfx::AcceleratedWidget widget,
++                     ui::KeyboardCode key,
++                     int key_event_types,
++                     int accelerator_state,
++                     base::OnceClosure closure) override;
++  void SendMouseMotionNotifyEvent(gfx::AcceleratedWidget widget,
++                                  const gfx::Point& mouse_loc,
++                                  const gfx::Point& mouse_loc_in_screen,
++                                  base::OnceClosure closure) override;
++  void SendMouseEvent(gfx::AcceleratedWidget widget,
++                      ui_controls::MouseButton type,
++                      int button_state,
++                      int accelerator_state,
++                      const gfx::Point& mouse_loc,
++                      const gfx::Point& mouse_loc_in_screen,
++                      base::OnceClosure closure) override;
++  void RunClosureAfterAllPendingUIEvents(base::OnceClosure closure) override;
++  bool MustUseUiControlsForMoveCursorTo() override;
++  void ForceUseScreenCoordinatesOnce() override;
++
++ private:
++  unsigned button_down_mask_ = 0;
++};
++
++OzoneUIControlsTestHelper* CreateOzoneUIControlsTestHelperHaiku();
++
++}  // namespace ui
++
++#endif  // UI_OZONE_PLATFORM_HAIKU_HAIKU_UI_CONTROLS_TEST_HELPER_H_
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 7d4fcbbddbb..b0e9cf32021 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -17,6 +17,7 @@
+ #include "base/logging.h"
+ #include "base/run_loop.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
+@@ -110,11 +111,33 @@ HaikuWindowManager::HaikuWindowManager(gfx::Point screen_origin,
+     : screen_origin_(screen_origin), screen_size_(screen_size) {
+   // Interactive test suites call InitializeUI before a task runner exists.
+   // Leave it null here; OnShimEvent picks it up on the first event.
+-  if (base::SingleThreadTaskRunner::HasCurrentDefault())
+-    event_target_.runner = base::SingleThreadTaskRunner::GetCurrentDefault();
++  EnsureEventRunner();
+   event_target_.weak = weak_factory_.GetWeakPtr();
+ }
+ 
++void HaikuWindowManager::EnsureEventRunner() {
++  if (!event_target_.runner && base::SingleThreadTaskRunner::HasCurrentDefault())
++    event_target_.runner = base::SingleThreadTaskRunner::GetCurrentDefault();
++}
++
++HaikuWindow* HaikuWindowManager::active_window() const {
++  return Find(active_widget_);
++}
++
++void HaikuWindowManager::RequestActivate(HaikuWindow* window) {
++  if (!window)
++    return;
++  HaikuWindow* previous = Find(active_widget_);
++  if (previous && previous != window)
++    previous->NotifyActivation(false);
++  window->NotifyActivation(true);
++}
++
++void HaikuWindowManager::RequestDeactivate(HaikuWindow* window) {
++  if (window)
++    window->NotifyActivation(false);
++}
++
+ HaikuWindowManager::~HaikuWindowManager() = default;
+ 
+ gfx::AcceleratedWidget HaikuWindowManager::AllocateWidget() {
+@@ -228,8 +251,8 @@ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+   if (!ctx || !event || event->struct_size < HN_WINDOW_EVENT_V3_SIZE)
+     return;
+   auto* target = static_cast<EventTarget*>(ctx);
+-  if (!target->runner && base::SingleThreadTaskRunner::HasCurrentDefault())
+-    target->runner = base::SingleThreadTaskRunner::GetCurrentDefault();
++  // The window thread has no Chromium runner. The UI thread stores it in
++  // EnsureEventRunner before any window is shown.
+   if (!target->runner)
+     return;
+   hn_window_event copy = {};
+@@ -353,7 +376,11 @@ HaikuWindow::HaikuWindow(PlatformWindowDelegate* delegate,
+       delegate_->ConvertRectToPixels(properties.bounds),
+       IsTransient() || window_kind_ == HN_WINDOW_POPUP, manager->screen_size(),
+       &picked_default);
++  requested_bounds_px_ = bounds_px_;
++  bounds_before_request_px_ = bounds_px_;
++  awaiting_bounds_confirm_ = true;
+ 
++  manager->EnsureEventRunner();
+   manager->Register(widget_, this);
+   manager->TrackWindow(this);
+   const hn_window_api* api = WindowApi();
+@@ -458,9 +485,14 @@ void HaikuWindow::OnShimEvent(
+     return;
+   }
+   if (event.kind == HN_WINDOW_EVENT_ACTIVATION) {
+-    if (HaikuWindowManager* manager = manager_.get())
+-      manager->OnWindowActivation(this, event.active != 0);
+-    delegate_->OnActivationChanged(event.active != 0);
++    if (event.active) {
++      if (HaikuWindowManager* manager = manager_.get())
++        manager->RequestActivate(this);
++      else
++        NotifyActivation(true);
++    } else {
++      NotifyActivation(false);
++    }
+     return;
+   }
+   if (event.kind == HN_WINDOW_EVENT_KEY) {
+@@ -501,11 +533,57 @@ void HaikuWindow::OnShimEvent(
+     return;
+   gfx::Rect reported(event.x - screen_origin_.x(),
+                      event.y - screen_origin_.y(), event.width, event.height);
+-  if (reported == bounds_px_)
+-    return;
+-  bool origin_changed = reported.origin() != bounds_px_.origin();
+-  bool size_changed = reported.size() != bounds_px_.size();
+-  bounds_px_ = reported;
++  ApplyBounds(reported, /*from_shim=*/true);
++}
++
++void HaikuWindow::ApplyBounds(const gfx::Rect& bounds, bool from_shim) {
++  gfx::Rect next = bounds;
++  if (next.width() < 1)
++    next.set_width(1);
++  if (next.height() < 1)
++    next.set_height(1);
++  if (from_shim) {
++    if (next == bounds_px_) {
++      awaiting_bounds_confirm_ = false;
++      return;
++    }
++    // A late FrameMoved/FrameResized can still carry the size from before
++    // SetBoundsInPixels, or the 1x1 stub Haiku reports for a window that has
++    // not been laid out. Those must not undo the size Chromium already applied.
++    if (awaiting_bounds_confirm_) {
++      const bool stale_previous = next == bounds_before_request_px_;
++      const bool stale_stub = next.size() == gfx::Size(1, 1) &&
++                              requested_bounds_px_.size() != gfx::Size(1, 1);
++      bool stale_screen = false;
++      if (HaikuWindowManager* manager = manager_.get()) {
++        stale_screen = next.size() == manager->screen_size() &&
++                       requested_bounds_px_.size() != manager->screen_size();
++      }
++      if (stale_previous || stale_stub || stale_screen)
++        return;
++    }
++    awaiting_bounds_confirm_ = false;
++  } else {
++    if (next == bounds_px_)
++      return;
++    bounds_before_request_px_ = bounds_px_;
++    requested_bounds_px_ = next;
++    awaiting_bounds_confirm_ = true;
++  }
++  bool origin_changed = next.origin() != bounds_px_.origin();
++  bool size_changed = next.size() != bounds_px_.size();
++  bounds_px_ = next;
++  if (!from_shim) {
++    if (const hn_window_api* api = WindowApi()) {
++      if (shim_created_) {
++        gfx::Rect screen = bounds_px_;
++        screen.Offset(screen_origin_.x(), screen_origin_.y());
++        api->window_set_bounds(widget_, screen.x(), screen.y(),
++                               std::max(1, screen.width()),
++                               std::max(1, screen.height()));
++      }
++    }
++  }
+   delegate_->OnBoundsChanged({origin_changed});
+   // A menu is placed in screen coordinates, so it stays put when Haiku moves
+   // the parent by the tab or the border. Close it, matching the Wayland
+@@ -518,11 +596,13 @@ void HaikuWindow::OnShimEvent(
+ 
+ void HaikuWindow::Show(bool inactive) {
+   // supports_inactive_window_show is false. BWindow::Show has no inactive
+-  // argument, and B_AVOID_FOCUS would be permanent, so |inactive| is ignored.
+-  (void)inactive;
++  // argument, and B_AVOID_FOCUS would be permanent, so a request to show
++  // without activation still maps the window; tests call Activate separately.
+   visible_ = true;
+   if (const hn_window_api* api = WindowApi())
+     api->window_show(widget_);
++  if (!inactive && activatable_)
++    Activate();
+ }
+ 
+ void HaikuWindow::Hide() {
+@@ -531,6 +611,7 @@ void HaikuWindow::Hide() {
+     if (HaikuWindowManager* manager = manager_.get())
+       manager->DismissTransientChildren(widget_);
+   }
++  NotifyActivation(false);
+   if (const hn_window_api* api = WindowApi())
+     api->window_hide(widget_);
+ }
+@@ -546,22 +627,9 @@ bool HaikuWindow::IsVisible() const {
+ void HaikuWindow::PrepareForShutdown() {}
+ 
+ void HaikuWindow::SetBoundsInPixels(const gfx::Rect& bounds) {
+-  if (bounds == bounds_px_)
+-    return;
+-  // Leave bounds_px_ unchanged until the shim reports the size Haiku applied.
+-  // WindowTreeHostPlatform updates its compositor size only from
+-  // OnBoundsChanged, and that reads GetBoundsInPixels(). Writing the request
+-  // into bounds_px_ first would make the echo look like a no-op.
+-  const hn_window_api* api = WindowApi();
+-  if (!api || !shim_created_)
+-    return;
+-  gfx::Rect screen = bounds;
+-  screen.Offset(screen_origin_.x(), screen_origin_.y());
+-  // BWindow cannot be smaller than 1x1. bounds_px_ stays at the size Chromium
+-  // asked for until the shim reports what Haiku applied.
+-  api->window_set_bounds(widget_, screen.x(), screen.y(),
+-                         std::max(1, screen.width()),
+-                         std::max(1, screen.height()));
++  // Views reads GetBoundsInPixels from OnBoundsChanged and expects the size
++  // it just set, including for popups and when the shim is absent.
++  ApplyBounds(bounds, /*from_shim=*/false);
+ }
+ 
+ gfx::Rect HaikuWindow::GetBoundsInPixels() const {
+@@ -618,22 +686,75 @@ void HaikuWindow::ForceReleaseCapture(bool from_shim) {
+   delegate_->OnLostCapture();
+ }
+ 
++void HaikuWindow::RememberRestoredBounds() {
++  if (state_ == PlatformWindowState::kNormal)
++    restored_bounds_dip_ = GetBoundsInDIP();
++}
++
++void HaikuWindow::ApplyWindowState(PlatformWindowState next) {
++  if (next == state_)
++    return;
++  PlatformWindowState old = state_;
++  state_ = next;
++  delegate_->OnWindowStateChanged(old, next);
++  // Minimized windows must stop producing frames. The host hides the
++  // compositor on kMinimized; occlusion makes the page visibility hidden too.
++  if (next == PlatformWindowState::kMinimized) {
++    delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kOccluded);
++    if (!IsTransient()) {
++      if (HaikuWindowManager* manager = manager_.get())
++        manager->DismissTransientChildren(widget_);
++    }
++  } else if (old == PlatformWindowState::kMinimized) {
++    delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kVisible);
++  }
++}
++
+ void HaikuWindow::SetFullscreen(bool fullscreen, int64_t) {
++  PlatformWindowState next = PlatformWindowState::kNormal;
++  if (fullscreen) {
++    RememberRestoredBounds();
++    previously_maximized_ = state_ == PlatformWindowState::kMaximized ||
++                            previously_maximized_;
++    next = PlatformWindowState::kFullScreen;
++  } else if (previously_maximized_) {
++    next = PlatformWindowState::kMaximized;
++  }
++  pending_state_ = next;
++  ApplyWindowState(next);
++  if (!fullscreen && !restored_bounds_dip_.IsEmpty() &&
++      next == PlatformWindowState::kNormal) {
++    SetBoundsInDIP(restored_bounds_dip_);
++  }
+   if (const hn_window_api* api = WindowApi())
+     api->window_set_fullscreen(widget_, fullscreen ? 1 : 0);
+ }
+ 
+ void HaikuWindow::Maximize() {
++  RememberRestoredBounds();
++  previously_maximized_ = true;
++  pending_state_ = PlatformWindowState::kMaximized;
++  ApplyWindowState(PlatformWindowState::kMaximized);
+   if (const hn_window_api* api = WindowApi())
+     api->window_maximize(widget_);
+ }
+ 
+ void HaikuWindow::Minimize() {
++  pending_state_ = PlatformWindowState::kMinimized;
++  ApplyWindowState(PlatformWindowState::kMinimized);
+   if (const hn_window_api* api = WindowApi())
+     api->window_minimize(widget_, 1);
+ }
+ 
+ void HaikuWindow::Restore() {
++  // The shim's window_restore unminimizes, leaves fullscreen and unzooms, then
++  // reports HN_STATE_NORMAL. Match that so a later confirmation is not treated
++  // as a stale flip back to maximized.
++  pending_state_ = PlatformWindowState::kNormal;
++  ApplyWindowState(PlatformWindowState::kNormal);
++  previously_maximized_ = false;
++  if (!restored_bounds_dip_.IsEmpty())
++    SetBoundsInDIP(restored_bounds_dip_);
+   if (const hn_window_api* api = WindowApi())
+     api->window_restore(widget_);
+ }
+@@ -642,14 +763,33 @@ PlatformWindowState HaikuWindow::GetPlatformWindowState() const {
+   return state_;
+ }
+ 
++void HaikuWindow::NotifyActivation(bool active) {
++  if (active_ == active)
++    return;
++  active_ = active;
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->OnWindowActivation(this, active);
++  delegate_->OnActivationChanged(active);
++}
++
+ void HaikuWindow::Activate() {
++  if (!activatable_)
++    return;
+   if (const hn_window_api* api = WindowApi())
+     api->window_activate(widget_, 1);
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->RequestActivate(this);
++  else
++    NotifyActivation(true);
+ }
+ 
+ void HaikuWindow::Deactivate() {
+   if (const hn_window_api* api = WindowApi())
+     api->window_activate(widget_, 0);
++  if (HaikuWindowManager* manager = manager_.get())
++    manager->RequestDeactivate(this);
++  else
++    NotifyActivation(false);
+ }
+ 
+ void HaikuWindow::SetUseNativeFrame(bool use_native_frame) {
+@@ -901,22 +1041,15 @@ void HaikuWindow::DispatchState(const hn_window_event& event) {
+       next = PlatformWindowState::kNormal;
+       break;
+   }
+-  if (next == state_)
+-    return;
+-  PlatformWindowState old = state_;
+-  state_ = next;
+-  delegate_->OnWindowStateChanged(old, next);
+-  // Minimized windows must stop producing frames. The host hides the
+-  // compositor on kMinimized; occlusion makes the page visibility hidden too.
+-  if (next == PlatformWindowState::kMinimized) {
+-    delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kOccluded);
+-    if (!IsTransient()) {
+-      if (HaikuWindowManager* manager = manager_.get())
+-        manager->DismissTransientChildren(widget_);
+-    }
+-  } else if (old == PlatformWindowState::kMinimized) {
+-    delegate_->OnOcclusionStateChanged(PlatformWindowOcclusionState::kVisible);
++  // Chromium already applied the request. A confirmation of the same state
++  // must not notify again, and a late report of the previous state must not
++  // flip the window back.
++  if (pending_state_) {
++    if (next != *pending_state_)
++      return;
++    pending_state_.reset();
+   }
++  ApplyWindowState(next);
+ }
+ 
+ void HaikuWindow::ApplyCursor(scoped_refptr<PlatformCursor> platform_cursor) {
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 48f11de24f4..7ff7d4621f6 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -6,6 +6,7 @@
+ #define UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
+ 
+ #include <map>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -81,6 +82,16 @@ class HaikuWindowManager {
+   }
+   static void OnShimEvent(void* ctx, const hn_window_event* event);
+ 
++  // Window-thread callbacks cannot see Chromium's task runner. Capture it on
++  // the UI thread as soon as a window or a test helper runs.
++  void EnsureEventRunner();
++
++  // Makes |window| the active window and deactivates the previous one.
++  // |notify| is false when the caller will notify the delegate itself.
++  void RequestActivate(HaikuWindow* window);
++  void RequestDeactivate(HaikuWindow* window);
++  HaikuWindow* active_window() const;
++
+  private:
+   struct EventTarget {
+     base::WeakPtr<HaikuWindowManager> weak;
+@@ -223,9 +234,14 @@ class HaikuWindow : public PlatformWindow,
+   void SetCaretScreenPx(const gfx::Rect& caret_screen_px);
+   bool ime_composing() const { return ime_composing_; }
+   void set_ime_composing(bool composing) { ime_composing_ = composing; }
++  bool is_active() const { return active_; }
++  void NotifyActivation(bool active);
+ 
+  private:
+   void NotifyDefaultBounds();
++  void ApplyBounds(const gfx::Rect& bounds, bool from_shim);
++  void ApplyWindowState(PlatformWindowState next);
++  void RememberRestoredBounds();
+   void FinishDrag(bool dropped);
+   void HandleDragEvent(const hn_window_event& event,
+                        const std::vector<std::pair<std::string, std::vector<uint8_t>>>& parts,
+@@ -246,15 +262,21 @@ class HaikuWindow : public PlatformWindow,
+   gfx::AcceleratedWidget widget_ = gfx::kNullAcceleratedWidget;
+   gfx::Rect bounds_px_;
+   gfx::Rect restored_bounds_dip_;
++  gfx::Rect requested_bounds_px_;
++  gfx::Rect bounds_before_request_px_;
+   std::u16string title_;
+   bool visible_ = false;
+   bool use_native_frame_ = true;
+   bool shim_created_ = false;
+   bool capture_ = false;
+   bool activatable_ = true;
++  bool active_ = false;
++  bool awaiting_bounds_confirm_ = false;
++  bool previously_maximized_ = false;
+   uint32_t window_kind_ = HN_WINDOW_NORMAL;
+   gfx::AcceleratedWidget parent_widget_ = gfx::kNullAcceleratedWidget;
+   PlatformWindowState state_ = PlatformWindowState::kNormal;
++  std::optional<PlatformWindowState> pending_state_;
+   ZOrderLevel z_order_ = ZOrderLevel::kNormal;
+   bool ime_composing_ = false;
+   bool drag_active_ = false;
+diff --git a/ui/ozone/platform/haiku/ozone_platform_haiku.cc b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+index 2af83bd48f2..a5ee6a16e37 100644
+--- a/ui/ozone/platform/haiku/ozone_platform_haiku.cc
++++ b/ui/ozone/platform/haiku/ozone_platform_haiku.cc
+@@ -178,6 +178,17 @@ class OzonePlatformHaiku : public OzonePlatform {
+       gfx::AcceleratedWidget widget) override {
+     const hn_window_api* api = hn_window_api_get(haiku_native::GetApi());
+     if (hn_window_api_has_v4(api)) {
++      // InputMethodAuraLinux reads the focused client, so GetTextInputType()
++      // follows the active widget. The Haiku context is installed in
++      // InitializeUI; without it the factory falls back to a fake context
++      // that still reports the client's type.
++      if (!GetInputMethodContextFactoryForOzone()) {
++        GetInputMethodContextFactoryForOzone() = base::BindRepeating(
++            [](LinuxInputMethodContextDelegate* delegate)
++                -> std::unique_ptr<LinuxInputMethodContext> {
++              return CreateHaikuInputMethodContext(delegate);
++            });
++      }
+       return std::make_unique<InputMethodAuraLinux>(dispatcher, widget);
+     }
+     // Older shim: printable text, including Cyrillic, is already on the key
+diff --git a/ui/views/test/widget_test.cc b/ui/views/test/widget_test.cc
+index 76368f6b686..b9d39f537d9 100644
+--- a/ui/views/test/widget_test.cc
++++ b/ui/views/test/widget_test.cc
+@@ -18,7 +18,7 @@
+ #include "base/test/test_timeouts.h"
+ #endif
+ 
+-#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS))
++#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_HAIKU)
+ 
+ #include "ui/views/test/test_desktop_screen_ozone.h"
+ #elif BUILDFLAG(IS_WIN)
+@@ -167,7 +167,7 @@ DesktopWidgetTestInteractive::~DesktopWidgetTestInteractive() = default;
+ 
+ void DesktopWidgetTestInteractive::SetUp() {
+   SetUpForInteractiveTests();
+-#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS))
++#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_HAIKU)
+   screen_ = views::test::TestDesktopScreenOzone::Create();
+ #elif BUILDFLAG(IS_WIN)
+   screen_ = std::make_unique<views::DesktopScreenWin>();
+@@ -175,7 +175,8 @@ void DesktopWidgetTestInteractive::SetUp() {
+   DesktopWidgetTest::SetUp();
+ }
+ 
+-#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_WIN)
++#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_HAIKU)
+ void DesktopWidgetTestInteractive::TearDown() {
+   DesktopWidgetTest::TearDown();
+   screen_.reset();
+diff --git a/ui/views/test/widget_test.h b/ui/views/test/widget_test.h
+index 6696d60e235..319f77b9c6b 100644
+--- a/ui/views/test/widget_test.h
++++ b/ui/views/test/widget_test.h
+@@ -21,7 +21,8 @@
+ #include "ui/views/widget/widget_delegate.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
+-#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_WIN)
++#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_HAIKU)
+ 
+ #include "ui/display/screen.h"
+ #endif
+@@ -205,7 +206,8 @@ class DesktopWidgetTestInteractive : public DesktopWidgetTest {
+   // DesktopWidgetTest
+   void SetUp() override;
+ 
+-#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_WIN)
++#if (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_HAIKU)
+   void TearDown() override;
+   std::unique_ptr<display::Screen> screen_;
+ #endif
+-- 
+2.53.0
+

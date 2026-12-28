@@ -1,0 +1,72 @@
+From eb9e0ac1dd5b9e797583a2aed2c8e58c739fdb97 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 02:45:17 +0700
+Subject: [PATCH 032/129] Haiku: GN graph loads for content_shell: no library
+ CDMs, content_unittests data, ui/menus and unowned_user_data platform asserts
+ (step 4.1, was WIP 3.4b)
+
+(cherry picked from commit d22113888bcb2f81c9aada018b349dc271ea6411)
+---
+ content/test/BUILD.gn              | 3 ++-
+ media/media_options.gni            | 3 ++-
+ ui/base/unowned_user_data/BUILD.gn | 2 +-
+ ui/menus/BUILD.gn                  | 2 +-
+ 4 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/content/test/BUILD.gn b/content/test/BUILD.gn
+index c26af3af07d..905b1a9dc29 100644
+--- a/content/test/BUILD.gn
++++ b/content/test/BUILD.gn
+@@ -3264,7 +3264,8 @@ test("content_unittests") {
+         [ "../services/isolated_xr_device/xr_sandbox_hook_linux_unittest.cc" ]
+   }
+ 
+-  if (is_android || is_linux || is_chromeos || is_mac || is_win || is_fuchsia) {
++  if (is_android || is_linux || is_chromeos || is_mac || is_win || is_fuchsia ||
++      is_haiku) {
+     data = [
+       "$root_out_dir/content_shell.pak",
+       "data/",
+diff --git a/media/media_options.gni b/media/media_options.gni
+index 7f05ffcb323..4c6d6e79aed 100644
+--- a/media/media_options.gni
++++ b/media/media_options.gni
+@@ -262,7 +262,8 @@ declare_args() {
+   # media/cdm/api/content_decryption_module.h. If true, the actually library CDM
+   # will be hosted in the mojo CDM service running in the CDM (utility) process.
+   # Used for all desktop platforms.
+-  enable_library_cdms = toolkit_views && !is_castos
++  # Haiku: no CDM (Widevine) support.
++  enable_library_cdms = toolkit_views && !is_castos && !is_haiku
+ }
+ 
+ # Use another declare_args() to allow dependence on `enable_library_cdms`.
+diff --git a/ui/base/unowned_user_data/BUILD.gn b/ui/base/unowned_user_data/BUILD.gn
+index d851f5468c7..709c70dc8c0 100644
+--- a/ui/base/unowned_user_data/BUILD.gn
++++ b/ui/base/unowned_user_data/BUILD.gn
+@@ -6,7 +6,7 @@
+ # ones where it's needed today.
+ 
+ assert(
+-    is_win || is_apple || is_linux || is_chromeos || is_android || is_fuchsia)
++    is_win || is_apple || is_linux || is_chromeos || is_android || is_fuchsia || is_haiku)
+ 
+ component("unowned_user_data") {
+   defines = [ "IS_UNOWNED_USER_DATA_IMPL" ]
+diff --git a/ui/menus/BUILD.gn b/ui/menus/BUILD.gn
+index dbf5936ff29..94e97c41ffd 100644
+--- a/ui/menus/BUILD.gn
++++ b/ui/menus/BUILD.gn
+@@ -4,7 +4,7 @@
+ 
+ import("//testing/test.gni")
+ assert(is_win || is_mac || is_linux || is_chromeos || is_android ||
+-       is_fuchsia || is_ios)
++       is_fuchsia || is_ios || is_haiku)
+ 
+ component("menus") {
+   sources = [
+-- 
+2.53.0
+

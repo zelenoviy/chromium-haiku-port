@@ -1,0 +1,104 @@
+From 68d75c4d5a90e8bf0de7ae1666a7f3ec7152c064 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 08:36:47 +0700
+Subject: [PATCH 048/129] Haiku: children run without debug_server; crash traps
+ use ud2 (step 4.3)
+
+Child processes call disable_debugger(1) so a crash kills the team instead
+of parking it behind a debug_server alert (HAIKU_CHILD_DEBUGGER=1 keeps the
+debugger). With the debugger disabled Haiku hangs a team on int3 instead of
+raising SIGTRAP (port's UPSTREAM.md U4), so IMMEDIATE_CRASH and
+PA_IMMEDIATE_CRASH trap with ud2 alone on Haiku. Prior art: RenkuOS
+rchromium disables the debugger in children the same way.
+
+(cherry picked from commit 1e0c9a1a451432bbc206198625f4a7ea05fda3ac)
+
+Informed by RenkuOS rchromium (rainygirl): RCH_CHILD_DEBUGGER.
+---
+ .../partition_alloc_base/immediate_crash.h      |  9 ++++++++-
+ base/immediate_crash.h                          |  9 ++++++++-
+ content/app/content_main_runner_impl.cc         | 17 +++++++++++++++++
+ 3 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/immediate_crash.h b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/immediate_crash.h
+index dae054ac0dc..9086100e54f 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/immediate_crash.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/immediate_crash.h
+@@ -48,9 +48,16 @@
+ // int3. However, there are a number of crashes with SIGILL as the exception
+ // code, so it seems likely that there's a signal handler that allows execution
+ // to continue after SIGTRAP.
++#if PA_BUILDFLAG(IS_HAIKU)
++// Haiku: with disable_debugger(1) (set in child processes) an int3 leaves the
++// team hung instead of delivering SIGTRAP (the port's docs/UPSTREAM.md U4), so trap with
++// ud2 alone; it raises SIGILL like the second instruction does elsewhere.
++#define PA_TRAP_SEQUENCE1_() asm volatile("ud2")
++#else
+ #define PA_TRAP_SEQUENCE1_() asm volatile("int3")
++#endif
+ 
+-#if PA_BUILDFLAG(IS_APPLE)
++#if PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_HAIKU)
+ // Intentionally empty: __builtin_unreachable() is always part of the sequence
+ // (see PA_IMMEDIATE_CRASH below) and already emits a ud2 on Mac.
+ #define PA_TRAP_SEQUENCE2_() asm volatile("")
+diff --git a/base/immediate_crash.h b/base/immediate_crash.h
+index 45ba38153ea..90111e03d5b 100644
+--- a/base/immediate_crash.h
++++ b/base/immediate_crash.h
+@@ -65,9 +65,16 @@ extern "C" int __attribute__((weak)) __llvm_profile_write_file(void);
+ // int3. However, there are a number of crashes with SIGILL as the exception
+ // code, so it seems likely that there's a signal handler that allows execution
+ // to continue after SIGTRAP.
++#if BUILDFLAG(IS_HAIKU)
++// Haiku: with disable_debugger(1) (set in child processes) an int3 leaves the
++// team hung instead of delivering SIGTRAP (docs/UPSTREAM.md U4), so trap with
++// ud2 alone; it raises SIGILL like the second instruction does elsewhere.
++#define TRAP_SEQUENCE1_() asm volatile("ud2")
++#else
+ #define TRAP_SEQUENCE1_() asm volatile("int3")
++#endif
+ 
+-#if BUILDFLAG(IS_APPLE)
++#if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_HAIKU)
+ // Intentionally empty: __builtin_unreachable() is always part of the sequence
+ // (see IMMEDIATE_CRASH below) and already emits a ud2 on Mac.
+ #define TRAP_SEQUENCE2_() asm volatile("")
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index 4b2211e518f..d0a7a66506a 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -8,6 +8,12 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_HAIKU)
++#include <OS.h>
++#endif
++
+ #include <array>
+ #include <memory>
+ #include <optional>
+@@ -874,6 +880,17 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+   std::string process_type =
+       command_line.GetSwitchValueASCII(switches::kProcessType);
+ 
++#if BUILDFLAG(IS_HAIKU)
++  // A crashing child would otherwise be handed to debug_server and wait,
++  // suspended, for someone to answer its alert, while the browser waits for
++  // it. Children die like on other systems instead; the browser sees the
++  // crash. HAIKU_CHILD_DEBUGGER=1 keeps the debugger for children (same idea
++  // as RenkuOS rchromium's RCH_CHILD_DEBUGGER). The browser keeps it.
++  if (!process_type.empty() && !getenv("HAIKU_CHILD_DEBUGGER")) {
++    disable_debugger(1);
++  }
++#endif
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   // Must run while the process is still single-threaded, i.e. before the
+   // thread pool (and, in Chrome, the stack sampling profiler) is created below.
+-- 
+2.53.0
+

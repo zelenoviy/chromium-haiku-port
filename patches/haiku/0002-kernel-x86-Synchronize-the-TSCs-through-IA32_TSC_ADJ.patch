@@ -1,0 +1,101 @@
+From 248c28834c1ff0afc89e2f1102a5065b3880f1ee Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:42:38 +0700
+Subject: [PATCH 02/11] kernel/x86: Synchronize the TSCs through
+ IA32_TSC_ADJUST when available.
+
+Every CPU used to write 0 to IA32_TSC after a spin rendezvous. The CPUs leave
+the rendezvous at slightly different times, so their TSCs end up apart by that
+time; system_time() is the raw TSC times one global factor, so it goes
+backwards when a thread moves to a CPU whose TSC is behind. Measured with
+RDTSCP (CPU number from TSC_AUX) on hrev60580 with 4 CPUs: on bare-metal KVM
+CPU 0, which releases the others and writes first, is 150-185 ns ahead of
+CPUs 1-3, enough for CLOCK_MONOTONIC to step back by one microsecond in about
+2% of cross-CPU reads; under nested KVM the offsets differ per boot from 20 ns
+up to 114 us.
+
+If the CPU supports IA32_TSC_ADJUST, write the same adjustment on every CPU
+instead: it shifts all TSCs by the same amount regardless of when it is
+written, so TSCs that the firmware or hypervisor keeps in sync stay in sync,
+and CPU 0 chooses the value so that the TSC still starts at about 0. CPUs
+without TSC_ADJUST keep the old method.
+---
+ headers/private/kernel/arch/x86/arch_cpu.h |  1 +
+ src/system/kernel/arch/x86/arch_cpu.cpp    | 35 +++++++++++++++++++++-
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/headers/private/kernel/arch/x86/arch_cpu.h b/headers/private/kernel/arch/x86/arch_cpu.h
+index 4d769b3a47e..d0ba2ea62d6 100644
+--- a/headers/private/kernel/arch/x86/arch_cpu.h
++++ b/headers/private/kernel/arch/x86/arch_cpu.h
+@@ -35,6 +35,7 @@
+ 
+ // MSR registers (possibly Intel specific)
+ #define IA32_MSR_TSC					0x10
++#define IA32_MSR_TSC_ADJUST				0x3b
+ #define IA32_MSR_PLATFORM_ID			0x17
+ #define IA32_MSR_APIC_BASE				0x1b
+ #define IA32_MSR_SPEC_CTRL				0x48
+diff --git a/src/system/kernel/arch/x86/arch_cpu.cpp b/src/system/kernel/arch/x86/arch_cpu.cpp
+index fc595200238..851bf65809e 100644
+--- a/src/system/kernel/arch/x86/arch_cpu.cpp
++++ b/src/system/kernel/arch/x86/arch_cpu.cpp
+@@ -110,6 +110,8 @@ static uint32 sCpuRendezvous;
+ static uint32 sCpuRendezvous2;
+ static uint32 sCpuRendezvous3;
+ static vint32 sTSCSyncRendezvous;
++static int64 sTSCAdjustValue;
++static int32 sTSCAdjustReady;
+ 
+ /* Some specials for the double fault handler */
+ static addr_t sDoubleFaultStacks = 0;
+@@ -1417,6 +1419,19 @@ x86_double_fault_get_cpu()
+ //	#pragma mark -
+ 
+ 
++static bool
++has_tsc_adjust()
++{
++	cpuid_info cpuid;
++	get_current_cpuid(&cpuid, 0, 0);
++	if (cpuid.eax_0.max_eax < 7)
++		return false;
++
++	get_current_cpuid(&cpuid, 7, 0);
++	return (cpuid.regs.ebx & IA32_FEATURE_TSC_ADJUST) != 0;
++}
++
++
+ status_t
+ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
+ {
+@@ -1431,7 +1446,25 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
+ 
+ 	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
+ 	// will return consistent values.
+-	if (smp_get_num_cpus() > 1) {
++	if (smp_get_num_cpus() > 1 && has_tsc_adjust()) {
++		// Writing IA32_TSC on every CPU leaves the CPUs' TSCs apart by the
++		// time between their writes (in a VM additionally by how long each
++		// trapped WRMSR took), which makes system_time() go backwards when a
++		// thread moves between CPUs. IA32_TSC_ADJUST instead adds the same
++		// constant on every CPU no matter when it is written, so TSCs that are
++		// already in sync (invariant TSC synchronized by the firmware or the
++		// hypervisor) stay in sync. CPU 0 picks the value so that the TSC still
++		// starts at about 0.
++		if (cpu == 0) {
++			sTSCAdjustValue = (int64)x86_read_msr(IA32_MSR_TSC_ADJUST)
++				- (int64)x86_read_msr(IA32_MSR_TSC);
++			atomic_set(&sTSCAdjustReady, 1);
++		} else {
++			while (atomic_get(&sTSCAdjustReady) == 0)
++				arch_cpu_pause();
++		}
++		x86_write_msr(IA32_MSR_TSC_ADJUST, sTSCAdjustValue);
++	} else if (smp_get_num_cpus() > 1) {
+ 		// let the first CPU prepare the rendezvous point
+ 		if (cpu == 0)
+ 			sTSCSyncRendezvous = smp_get_num_cpus() - 1;
+-- 
+2.98.0
+

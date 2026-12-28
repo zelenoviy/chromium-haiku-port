@@ -1,0 +1,168 @@
+From 2399151b0aa3814e7c5ff51a173b9eabfd0f1ce8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 22:59:35 +0700
+Subject: [PATCH 104/129] Wayland: clear split-view dock zone when a tab drag
+ leaves the window
+
+While a detached tab is dragged, wl_data_device.leave is ignored: the
+synthetic motion that tells Chrome the pointer left a surface is only
+sent in the attached state. TabDragController re-reads the cursor only
+when the dragged window's bounds change, so the last edge point stays
+current. The split-view zone stays drawn and a release outside the
+window docks, because CanDropTab() is true whenever that zone is visible.
+
+On leave while detached, park the cursor just outside the focused window
+and notify a bounds change without moving the dragged window, so the
+drag loop drops the zone. Restore the real cursor before returning so
+the button release is still reported at the last pointer position.
+
+Informed by the attached-state leave motion in
+WaylandWindowDragController::OnDragLeave (crbug.com/40209502).
+Informed by the abandoned [SxS] Handle missing OnTabDragExited event on
+Linux (https://chromium-review.googlesource.com/c/chromium/src/+/7563627,
+bug 477987607): re-checking GetCursorScreenPoint() at drag end does not
+help, because leave never updates that point while detached.
+---
+ .../host/wayland_window_drag_controller.cc    | 47 +++++++++++++++++++
+ .../host/wayland_window_drag_controller.h     |  5 ++
+ ...wayland_window_drag_controller_unittest.cc | 29 ++++++++++++
+ 3 files changed, 81 insertions(+)
+
+diff --git a/ui/ozone/platform/wayland/host/wayland_window_drag_controller.cc b/ui/ozone/platform/wayland/host/wayland_window_drag_controller.cc
+index 39330472c54..1e653918a27 100644
+--- a/ui/ozone/platform/wayland/host/wayland_window_drag_controller.cc
++++ b/ui/ozone/platform/wayland/host/wayland_window_drag_controller.cc
+@@ -471,6 +471,17 @@ void WaylandWindowDragController::OnDragLeave(base::TimeTicks timestamp) {
+   //
+   // TODO(crbug.com/40209502): Find a better solution for upwards tab
+   // detaching.
++  //
++  // Once the drag loop is running (|kDetached|), DispatchEvent swallows mouse
++  // moves and turns them into SetOrigin(). Sending the y=-1 sentinel here
++  // would jump the dragged window. Leave still has to drop edge targets such
++  // as the split-view dock zone: TabDragController only re-reads the cursor
++  // from a bounds change, and a release outside the window (dnd_drop_performed
++  // with no wl_data_device.drop) otherwise docks at the last in-window point.
++  if (state_ == State::kDetached) {
++    NotifyDragTargetsPointerLeft();
++    return;
++  }
+   if (state_ != State::kAttached)
+     return;
+ 
+@@ -493,6 +504,42 @@ void WaylandWindowDragController::OnDragLeave(base::TimeTicks timestamp) {
+   }
+ }
+ 
++void WaylandWindowDragController::NotifyDragTargetsPointerLeft() {
++  // TabDragController::OnWidgetBoundsChanged is the only path that re-samples
++  // the cursor during a detached window drag (it calls Drag() with
++  // Screen::GetCursorScreenPoint()). Motions get there via SetOrigin(); a
++  // leave does not. Park the cursor just outside the focused window so that
++  // hit-testing misses it, notify a move without changing the dragged
++  // window's origin, then put the real cursor back. The button release must
++  // still be reported at the last pointer location (WaylandScreen reads this
++  // tracker, and HandleDropAndResetState uses the event-source location,
++  // which this function does not touch).
++  auto* cursor = connection_->wayland_cursor_position();
++  // Same window WaylandScreen uses for the cursor and the hit-test, including
++  // a touch drag (pointer focus stays null; the touch-focused window is the
++  // one under the pointer).
++  auto* focused = window_manager_->GetCurrentPointerOrTouchFocusedWindow();
++  if (!cursor || !focused || !dragged_window_ ||
++      !dragged_window_->delegate()) {
++    return;
++  }
++
++  const gfx::Point saved_cursor = cursor->GetCursorSurfacePoint();
++  const gfx::Rect bounds = focused->GetBoundsInDIP();
++  const float scale = focused->applied_state().ui_scale;
++  // Stored in the same space WaylandScreen::GetCursorScreenPoint() undoes
++  // (it divides by ui_scale). right()/bottom() are exclusive; the extra inset
++  // keeps the point outside the window after scale rounding.
++  const gfx::Point outside(bounds.right() + 10, bounds.bottom() + 10);
++  cursor->OnCursorPositionChanged(gfx::ScaleToRoundedPoint(outside, scale));
++
++  // OnBoundsChanged can end the drag. Do not touch `this` afterwards.
++  auto* delegate = dragged_window_->delegate();
++  delegate->OnBoundsChanged(
++      PlatformWindowDelegate::BoundsChange(/*origin_changed=*/true));
++  cursor->OnCursorPositionChanged(saved_cursor);
++}
++
+ void WaylandWindowDragController::OnDragDrop(base::TimeTicks timestamp) {
+   // Drag-and-drop sessions may be terminated by the client while drag-and-drop
+   // server events are still in-flight. No-op if this is the case.
+diff --git a/ui/ozone/platform/wayland/host/wayland_window_drag_controller.h b/ui/ozone/platform/wayland/host/wayland_window_drag_controller.h
+index 1c0cf11e005..faece38a244 100644
+--- a/ui/ozone/platform/wayland/host/wayland_window_drag_controller.h
++++ b/ui/ozone/platform/wayland/host/wayland_window_drag_controller.h
+@@ -145,6 +145,11 @@ class WaylandWindowDragController : public WaylandDataDevice::DragDelegate,
+   // Handles drag/move mouse |event|, while in |kDetached| mode, forwarding it
+   // as a bounds change event to the upper layer handlers.
+   void HandleMotionEvent(LocatedEvent* event);
++  // wl_data_device.leave while detached. The pointer is no longer over any
++  // surface, but the dragged window must not move. Notifies upper layers (via
++  // a bounds-change with an out-of-window cursor) so drop targets such as the
++  // split-view dock zone clear, then restores the real cursor.
++  void NotifyDragTargetsPointerLeft();
+   // Handles drag session end, which might correspond to either a successful
+   // drop, notified through wl_data_source.dnd_drop_performed or a source
+   // finish/cancellation.
+diff --git a/ui/ozone/platform/wayland/host/wayland_window_drag_controller_unittest.cc b/ui/ozone/platform/wayland/host/wayland_window_drag_controller_unittest.cc
+index 3740e641ae7..7f4106c8048 100644
+--- a/ui/ozone/platform/wayland/host/wayland_window_drag_controller_unittest.cc
++++ b/ui/ozone/platform/wayland/host/wayland_window_drag_controller_unittest.cc
+@@ -665,6 +665,17 @@ TEST_P(WaylandWindowDragControllerTest, DragExitWindowAndDrop) {
+         test_step = kExitedDropping;
+         SendDndLeave();
+         SendDndDropAndFinished();
++      })
++      .WillOnce([&](const PlatformWindowDelegate::BoundsChange& change) {
++        // Leave while detached parks the cursor outside the window and must
++        // not move it. The real cursor is restored before SendDndLeave
++        // returns, so the drop below still sees {20, 20}.
++        EXPECT_EQ(kExitedDropping, test_step);
++        EXPECT_EQ(State::kDetached, drag_controller_state());
++        EXPECT_EQ(gfx::Point(20, 20), window_->GetBoundsInDIP().origin());
++        EXPECT_TRUE(change.origin_changed);
++        EXPECT_FALSE(window_->GetBoundsInDIP().Contains(
++            screen_->GetCursorScreenPoint()));
+       });
+ 
+   // RunMoveLoop() blocks until the dragging sessions ends.
+@@ -781,6 +792,15 @@ TEST_P(WaylandWindowDragControllerTest, DragToOtherWindowSnapDragDrop) {
+         SendDndLeave();
+         test_step = kEnteredTarget;
+         SendDndEnter(target_window, {});
++      })
++      .WillOnce([&](const PlatformWindowDelegate::BoundsChange& change) {
++        // Nested leave notification: origin stays at the last motion.
++        EXPECT_EQ(kDragging, test_step);
++        EXPECT_EQ(State::kDetached, drag_controller_state());
++        EXPECT_EQ(gfx::Point(50, 50), window_->GetBoundsInDIP().origin());
++        EXPECT_TRUE(change.origin_changed);
++        EXPECT_FALSE(window_->GetBoundsInDIP().Contains(
++            screen_->GetCursorScreenPoint()));
+       });
+ 
+   // RunMoveLoop() blocks until the dragging sessions ends.
+@@ -907,6 +927,15 @@ TEST_P(WaylandWindowDragControllerTest, DragToOtherWindowSnapDragDrop_TOUCH) {
+                                      connection_->event_source())
+                                      ->GetTouchTarget(0 /*point id*/));
+         move_loop_handler->EndMoveLoop();
++      })
++      .WillOnce([&](const PlatformWindowDelegate::BoundsChange& change) {
++        // Nested leave notification: origin stays at the last motion.
++        EXPECT_EQ(kDragging, test_step);
++        EXPECT_EQ(State::kDetached, drag_controller_state());
++        EXPECT_EQ(gfx::Point(50, 50), window_->GetBoundsInDIP().origin());
++        EXPECT_TRUE(change.origin_changed);
++        EXPECT_FALSE(window_->GetBoundsInDIP().Contains(
++            screen_->GetCursorScreenPoint()));
+       });
+ 
+   // While in |kDetached| state, motion events are expected to be propagated
+-- 
+2.53.0
+

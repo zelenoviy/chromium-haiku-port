@@ -1,0 +1,119 @@
+From ef892040f75ebb66ac3257890195bd33d2e40dd6 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 14:37:55 +0700
+Subject: [PATCH 099/129] Haiku: name the physical keys in shortcut labels
+
+The Wayland server turns Haiku's Command into Control and Haiku's Control
+into Alt (ADR-0016 D9). With the default Keymap Command sits on the Alt key,
+so menus said Ctrl+L where the user presses Alt+L. Read left_command_key
+from ~/config/settings/Key_map (default: Alt) and swap the Ctrl/Alt labels
+when Command is on Alt. Also give Super a label instead of NOTREACHED().
+---
+ ui/base/accelerators/accelerator.cc | 64 ++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/ui/base/accelerators/accelerator.cc b/ui/base/accelerators/accelerator.cc
+index 3d8645bd5dd..49360d401be 100644
+--- a/ui/base/accelerators/accelerator.cc
++++ b/ui/base/accelerators/accelerator.cc
+@@ -4,6 +4,14 @@
+ 
+ #include "ui/base/accelerators/accelerator.h"
+ 
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include <string>
++
++#include "base/compiler_specific.h"
++
+ #include <stdint.h>
+ 
+ #include <optional>
+@@ -44,6 +52,45 @@
+ #include "ui/base/accelerators/media_keys_listener.h"
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++namespace {
++
++// True when Haiku's Command modifier sits on an Alt key, as in the default
++// Keymap; false when the user switched Command to the Ctrl keys
++// (Keymap > "Switch Alt and Ctrl"). Read from the user's Key_map file, a
++// big-endian struct key_map whose 7th uint32 is left_command_key; without the
++// file the system default applies (left Command = 0x5d, the left Alt key).
++// libbe's get_modifier_key() would give the same answer, but chrome does not
++// link libbe.
++bool HaikuCommandIsOnAltKey() {
++  static const bool on_alt = [] {
++    constexpr uint32_t kLeftCtrlKey = 0x5c;
++    const char* home = getenv("HOME");
++    std::string path = std::string(home ? home : "/boot/home") +
++                       "/config/settings/Key_map";
++    FILE* f = fopen(path.c_str(), "rb");
++    if (!f) {
++      return true;
++    }
++    uint8_t buf[7 * 4];
++    // A raw read: base::File would assert on blocking I/O on the UI thread.
++    const bool ok =
++        UNSAFE_BUFFERS(fread(buf, 1, sizeof(buf), f)) == sizeof(buf);
++    fclose(f);
++    if (!ok) {
++      return true;
++    }
++    const uint32_t left_command = (uint32_t{buf[24]} << 24) |
++                                  (uint32_t{buf[25]} << 16) |
++                                  (uint32_t{buf[26]} << 8) | buf[27];
++    return left_command != kLeftCtrlKey;
++  }();
++  return on_alt;
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ namespace ui {
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -402,13 +449,27 @@ std::vector<std::u16string> Accelerator::GetLongFormModifiers() const {
+     modifiers.push_back(l10n_util::GetStringUTF16(IDS_APP_SEARCH_KEY));
+ #elif BUILDFLAG(IS_WIN)
+     modifiers.push_back(l10n_util::GetStringUTF16(IDS_APP_WINDOWS_KEY));
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     modifiers.push_back(l10n_util::GetStringUTF16(IDS_APP_SUPER_KEY));
+ #else
+     NOTREACHED();
+ #endif
+   }
+ 
++#if BUILDFLAG(IS_HAIKU)
++  // The Wayland server turns Haiku's Command into Control and Haiku's Control
++  // into Alt (ADR-0016 D9), so name the physical keys the user must press.
++  const bool swapped = HaikuCommandIsOnAltKey();
++  if (IsAltDown()) {
++    modifiers.push_back(l10n_util::GetStringUTF16(
++        swapped ? IDS_APP_CTRL_KEY : IDS_APP_ALT_KEY));
++  }
++
++  if (IsCtrlDown()) {
++    modifiers.push_back(l10n_util::GetStringUTF16(
++        swapped ? IDS_APP_ALT_KEY : IDS_APP_CTRL_KEY));
++  }
++#else
+   if (IsAltDown()) {
+     modifiers.push_back(l10n_util::GetStringUTF16(IDS_APP_ALT_KEY));
+   }
+@@ -416,6 +477,7 @@ std::vector<std::u16string> Accelerator::GetLongFormModifiers() const {
+   if (IsCtrlDown()) {
+     modifiers.push_back(l10n_util::GetStringUTF16(IDS_APP_CTRL_KEY));
+   }
++#endif  // BUILDFLAG(IS_HAIKU)
+ 
+   if (IsShiftDown()) {
+     modifiers.push_back(l10n_util::GetStringUTF16(IDS_APP_SHIFT_KEY));
+-- 
+2.53.0
+

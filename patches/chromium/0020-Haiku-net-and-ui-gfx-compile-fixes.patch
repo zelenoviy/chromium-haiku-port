@@ -1,0 +1,358 @@
+From 6d53b8a026dfb63dad7ac262871c37506662ab77 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:52:39 +0700
+Subject: [PATCH 020/129] Haiku: net and ui/gfx compile fixes
+
+- net/features.gni: no Kerberos (no GSSAPI in the sysroot), Chrome Root
+  Store only.
+- UDP: no IP_RECVTOS/IPV6_RECVTCLASS/IPV6_TCLASS/MSG_CONFIRM/ip_mreqn on
+  Haiku; IPv4 multicast join/leave via MCAST_JOIN_GROUP/MCAST_LEAVE_GROUP.
+- getifaddrs: IFF_LINK instead of IFF_RUNNING; SO_PEERCRED credentials;
+  EUSERS guarded; resolv_reader generic branch iterates a span.
+- ui/gfx NativePixmapHandle: planes without memory handles on Haiku.
+
+(cherry picked from commit 66aa4e03341f8495e3c41ef459546bdaac75ffae)
+---
+ net/base/net_errors_posix.cc                  |  2 +
+ net/base/network_interfaces_getifaddrs.cc     |  6 ++
+ net/dns/public/resolv_reader.cc               |  8 +--
+ net/features.gni                              |  7 +-
+ net/socket/udp_socket_posix.cc                | 64 ++++++++++++++++++-
+ ...nix_domain_client_socket_posix_unittest.cc |  3 +-
+ net/socket/unix_domain_server_socket_posix.cc |  2 +-
+ net/socket/unix_domain_server_socket_posix.h  |  2 +-
+ ...nix_domain_server_socket_posix_unittest.cc |  3 +-
+ ui/gfx/native_pixmap_handle.cc                |  4 ++
+ 10 files changed, 88 insertions(+), 13 deletions(-)
+
+diff --git a/net/base/net_errors_posix.cc b/net/base/net_errors_posix.cc
+index df49829735b..36a62c4f9d6 100644
+--- a/net/base/net_errors_posix.cc
++++ b/net/base/net_errors_posix.cc
+@@ -107,8 +107,10 @@ Error MapSystemError(logging::SystemErrorCode os_error) {
+       return ERR_ACCESS_DENIED;
+     case ETXTBSY:  // Text file busy.
+       return ERR_ACCESS_DENIED;
++#if defined(EUSERS)  // Not on Haiku.
+     case EUSERS:  // Too many users.
+       return ERR_INSUFFICIENT_RESOURCES;
++#endif
+     case EMFILE:  // Too many open files.
+       return ERR_INSUFFICIENT_RESOURCES;
+     case ENOPROTOOPT:  // Protocol option not supported.
+diff --git a/net/base/network_interfaces_getifaddrs.cc b/net/base/network_interfaces_getifaddrs.cc
+index 28c9c712858..f8733efec61 100644
+--- a/net/base/network_interfaces_getifaddrs.cc
++++ b/net/base/network_interfaces_getifaddrs.cc
+@@ -149,8 +149,14 @@ bool IfaddrsToNetworkInterfaceList(int policy,
+     if (!(IFF_UP & interface->ifa_flags)) {
+       continue;
+     }
++#if BUILDFLAG(IS_HAIKU)
++    // Haiku has no IFF_RUNNING; IFF_LINK means the link is up.
++    if (!(IFF_LINK & interface->ifa_flags))
++      continue;
++#else
+     if (!(IFF_RUNNING & interface->ifa_flags))
+       continue;
++#endif
+     if (IFF_LOOPBACK & interface->ifa_flags)
+       continue;
+     // Skip interfaces with no address configured.
+diff --git a/net/dns/public/resolv_reader.cc b/net/dns/public/resolv_reader.cc
+index b0b63a6c232..0f50a6ce9e0 100644
+--- a/net/dns/public/resolv_reader.cc
++++ b/net/dns/public/resolv_reader.cc
+@@ -115,11 +115,11 @@ std::optional<std::vector<IPEndPoint>> GetNameservers(
+ #else  // !(BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_APPLE)
+        // || BUILDFLAG(IS_FREEBSD))
+   DCHECK_LE(res.nscount, MAXNS);
+-  for (int i = 0; i < res.nscount; ++i) {
++  for (const auto& nsaddr : base::span(res.nsaddr_list)
++                                .first(static_cast<size_t>(res.nscount))) {
+     IPEndPoint ipe;
+-    if (!ipe.FromSockAddr(
+-            reinterpret_cast<const struct sockaddr*>(&res.nsaddr_list[i]),
+-            sizeof res.nsaddr_list[i])) {
++    if (!ipe.FromSockAddr(reinterpret_cast<const struct sockaddr*>(&nsaddr),
++                          sizeof nsaddr)) {
+       return std::nullopt;
+     }
+     nameservers.push_back(ipe);
+diff --git a/net/features.gni b/net/features.gni
+index e8c37c901d1..49eb6294aaf 100644
+--- a/net/features.gni
++++ b/net/features.gni
+@@ -19,7 +19,9 @@ declare_args() {
+   # and Chromecast, at least for now. This feature needs configuration
+   # (krb5.conf and so on).
+   # TODO(fuchsia): Enable kerberos on Fuchsia when it's implemented there.
+-  use_kerberos = !is_ios && !is_fuchsia && !is_castos && !is_cast_android
++  # Haiku: no GSSAPI/krb5 headers in the sysroot yet.
++  use_kerberos = !is_ios && !is_fuchsia && !is_castos && !is_cast_android &&
++                 !is_haiku
+ 
+   # Do not disable brotli filter by default.
+   disable_brotli_filter = false
+@@ -67,7 +69,8 @@ declare_args() {
+ 
+   # Platforms for which certificate verification can only be performed using
+   # the builtin cert verifier with the Chrome Root Store.
+-  chrome_root_store_only = is_win || is_mac || is_linux || is_chromeos
++  chrome_root_store_only =
++      is_win || is_mac || is_linux || is_chromeos || is_haiku
+ 
+   # DBSC is only supported on Windows, Linux and Mac for now.
+   enable_device_bound_sessions = is_win || is_linux || is_mac
+diff --git a/net/socket/udp_socket_posix.cc b/net/socket/udp_socket_posix.cc
+index cb0728ea8db..b2a31a7e790 100644
+--- a/net/socket/udp_socket_posix.cc
++++ b/net/socket/udp_socket_posix.cc
+@@ -60,6 +60,11 @@
+ #include "net/socket/udp_net_log_parameters.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ 
++#if BUILDFLAG(IS_HAIKU) && !defined(IP_DEFAULT_MULTICAST_TTL)
++// Haiku's <netinet/in.h> lacks it; RFC 1112 default.
++#define IP_DEFAULT_MULTICAST_TTL 1
++#endif
++
+ #if BUILDFLAG(IS_ANDROID)
+ #include "base/native_library.h"
+ #include "net/android/network_library.h"
+@@ -775,6 +780,11 @@ int UDPSocketPosix::SetRecvTos() {
+   DCHECK_NE(socket_, kInvalidSocket);
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+ 
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku has neither IP_RECVTOS nor IPV6_RECVTCLASS, so received ECN bits are
++  // not reported. Not an error: QUIC treats it as "no ECN feedback".
++  return OK;
++#else
+   uint32_t ecn = 1;
+   if (addr_family_ == AF_INET6) {
+     if (setsockopt(socket_, IPPROTO_IPV6, IPV6_RECVTCLASS, &ecn, sizeof(ecn)) !=
+@@ -800,16 +810,17 @@ int UDPSocketPosix::SetRecvTos() {
+ 
+   int rv = setsockopt(socket_, IPPROTO_IP, IP_RECVTOS, &ecn, sizeof(ecn));
+   return rv == 0 ? OK : MapSystemError(errno);
++#endif  // BUILDFLAG(IS_HAIKU)
+ }
+ 
+ void UDPSocketPosix::SetMsgConfirm(bool confirm) {
+-#if !BUILDFLAG(IS_APPLE)
++#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)
+   if (confirm) {
+     sendto_flags_ |= MSG_CONFIRM;
+   } else {
+     sendto_flags_ &= ~MSG_CONFIRM;
+   }
+-#endif  // !BUILDFLAG(IS_APPLE)
++#endif  // !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)
+ }
+ 
+ int UDPSocketPosix::AllowAddressReuse() {
+@@ -1092,7 +1103,9 @@ void UDPSocketPosix::FillResultFromMessageHeader(struct msghdr* msg,
+           reinterpret_cast<const uint8_t*>(CMSG_DATA(cmsg)), sizeof(uint8_t)));
+       base::byte_span_from_ref(tos_val).copy_from(cmsg_data_as_span);
+       result->tos = tos_val;
+-    } else if (cmsg->cmsg_level == IPPROTO_IPV6 &&
++    }
++#if defined(IPV6_TCLASS)
++    else if (cmsg->cmsg_level == IPPROTO_IPV6 &&
+                cmsg->cmsg_type == IPV6_TCLASS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(int)) &&
+                !result->tos.has_value()) {
+@@ -1107,6 +1120,7 @@ void UDPSocketPosix::FillResultFromMessageHeader(struct msghdr* msg,
+       base::byte_span_from_ref(tclass_val).copy_from(cmsg_data_as_span);
+       result->tos = static_cast<uint8_t>(tclass_val);
+     }
++#endif  // defined(IPV6_TCLASS)
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+     else if (gro_status_ == GroStatus::kEnabled &&
+              cmsg->cmsg_level == SOL_UDP && cmsg->cmsg_type == UDP_GRO &&
+@@ -1486,6 +1500,11 @@ int UDPSocketPosix::SetMulticastOptions() {
+   if (multicast_interface_ != 0) {
+     switch (addr_family_) {
+       case AF_INET: {
++#if BUILDFLAG(IS_HAIKU)
++        // Haiku's IP_MULTICAST_IF takes only an interface address, not an
++        // index (no ip_mreqn).
++        return ERR_NOT_IMPLEMENTED;
++#else
+         ip_mreqn mreq = {};
+         mreq.imr_ifindex = multicast_interface_;
+         mreq.imr_address.s_addr = htonl(INADDR_ANY);
+@@ -1494,6 +1513,7 @@ int UDPSocketPosix::SetMulticastOptions() {
+         if (rv)
+           return MapSystemError(errno);
+         break;
++#endif  // BUILDFLAG(IS_HAIKU)
+       }
+       case AF_INET6: {
+         uint32_t interface_index = multicast_interface_;
+@@ -1552,12 +1572,25 @@ int UDPSocketPosix::JoinGroup(const IPAddress& group_address) const {
+     case IPAddress::kIPv4AddressSize: {
+       if (addr_family_ != AF_INET)
+         return ERR_ADDRESS_INVALID;
++#if BUILDFLAG(IS_HAIKU)
++      // No ip_mreqn on Haiku; the RFC 3678 group_req form takes the index.
++      group_req mreq = {};
++      mreq.gr_interface = multicast_interface_;
++      socklen_t group_len = sizeof(mreq.gr_group);
++      if (!IPEndPoint(group_address, 0)
++               .ToSockAddr(reinterpret_cast<sockaddr*>(&mreq.gr_group),
++                           &group_len)) {
++        return ERR_ADDRESS_INVALID;
++      }
++      int rv = setsockopt(socket_, IPPROTO_IP, MCAST_JOIN_GROUP, &mreq, sizeof(mreq));
++#else
+       ip_mreqn mreq = {};
+       mreq.imr_ifindex = multicast_interface_;
+       mreq.imr_address.s_addr = htonl(INADDR_ANY);
+       mreq.imr_multiaddr = ToInAddr(group_address);
+       int rv = setsockopt(socket_, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                           &mreq, sizeof(mreq));
++#endif  // BUILDFLAG(IS_HAIKU)
+       if (rv < 0)
+         return MapSystemError(errno);
+       return OK;
+@@ -1589,12 +1622,25 @@ int UDPSocketPosix::LeaveGroup(const IPAddress& group_address) const {
+     case IPAddress::kIPv4AddressSize: {
+       if (addr_family_ != AF_INET)
+         return ERR_ADDRESS_INVALID;
++#if BUILDFLAG(IS_HAIKU)
++      // No ip_mreqn on Haiku; the RFC 3678 group_req form takes the index.
++      group_req mreq = {};
++      mreq.gr_interface = multicast_interface_;
++      socklen_t group_len = sizeof(mreq.gr_group);
++      if (!IPEndPoint(group_address, 0)
++               .ToSockAddr(reinterpret_cast<sockaddr*>(&mreq.gr_group),
++                           &group_len)) {
++        return ERR_ADDRESS_INVALID;
++      }
++      int rv = setsockopt(socket_, IPPROTO_IP, MCAST_LEAVE_GROUP, &mreq, sizeof(mreq));
++#else
+       ip_mreqn mreq = {};
+       mreq.imr_ifindex = multicast_interface_;
+       mreq.imr_address.s_addr = INADDR_ANY;
+       mreq.imr_multiaddr = ToInAddr(group_address);
+       int rv = setsockopt(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP,
+                           &mreq, sizeof(mreq));
++#endif  // BUILDFLAG(IS_HAIKU)
+       if (rv < 0)
+         return MapSystemError(errno);
+       return OK;
+@@ -1720,15 +1766,25 @@ int UDPSocketPosix::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
+   if (dscp == DSCP_NO_CHANGE && ecn == ECN_NO_CHANGE) {
+     return OK;
+   }
++#if !defined(IPV6_TCLASS)
++  // Haiku: no IPV6_TCLASS, so traffic class can't be set on IPv6 sockets.
++  if (addr_family_ == AF_INET6) {
++    return ERR_NOT_IMPLEMENTED;
++  }
++#endif
+   int dscp_and_ecn = (dscp << 2) | ecn;
+   socklen_t size = sizeof(dscp_and_ecn);
+   if (dscp == DSCP_NO_CHANGE || ecn == ECN_NO_CHANGE) {
+     int rv;
++#if defined(IPV6_TCLASS)
+     if (addr_family_ == AF_INET) {
+       rv = getsockopt(socket_, IPPROTO_IP, IP_TOS, &dscp_and_ecn, &size);
+     } else {
+       rv = getsockopt(socket_, IPPROTO_IPV6, IPV6_TCLASS, &dscp_and_ecn, &size);
+     }
++#else
++    rv = getsockopt(socket_, IPPROTO_IP, IP_TOS, &dscp_and_ecn, &size);
++#endif
+     if (rv < 0) {
+       return MapSystemError(errno);
+     }
+@@ -1743,12 +1799,14 @@ int UDPSocketPosix::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
+   // Set the IPv4 option in all cases to support dual-stack sockets.
+   int rv = setsockopt(socket_, IPPROTO_IP, IP_TOS, &dscp_and_ecn,
+                       sizeof(dscp_and_ecn));
++#if defined(IPV6_TCLASS)
+   if (addr_family_ == AF_INET6) {
+     // In the IPv6 case, the previous socksetopt may fail because of a lack of
+     // dual-stack support. Therefore ignore the previous return value.
+     rv = setsockopt(socket_, IPPROTO_IPV6, IPV6_TCLASS,
+                     &dscp_and_ecn, sizeof(dscp_and_ecn));
+   }
++#endif
+   if (rv < 0)
+     return MapSystemError(errno);
+   return OK;
+diff --git a/net/socket/unix_domain_client_socket_posix_unittest.cc b/net/socket/unix_domain_client_socket_posix_unittest.cc
+index a73cf1052b3..e33b8529471 100644
+--- a/net/socket/unix_domain_client_socket_posix_unittest.cc
++++ b/net/socket/unix_domain_client_socket_posix_unittest.cc
+@@ -38,7 +38,8 @@ const char kSocketFilename[] = "socket_for_testing";
+ bool UserCanConnectCallback(
+     bool allow_user, const UnixDomainServerSocket::Credentials& credentials) {
+   // Here peers are running in same process.
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_HAIKU)
+   EXPECT_EQ(getpid(), credentials.process_id);
+ #endif
+   EXPECT_EQ(getuid(), credentials.user_id);
+diff --git a/net/socket/unix_domain_server_socket_posix.cc b/net/socket/unix_domain_server_socket_posix.cc
+index 4cb79bdd751..d673a7300f6 100644
+--- a/net/socket/unix_domain_server_socket_posix.cc
++++ b/net/socket/unix_domain_server_socket_posix.cc
+@@ -37,7 +37,7 @@ UnixDomainServerSocket::~UnixDomainServerSocket() = default;
+ bool UnixDomainServerSocket::GetPeerCredentials(SocketDescriptor socket,
+                                                 Credentials* credentials) {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   struct ucred user_cred;
+   socklen_t len = sizeof(user_cred);
+   if (getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &user_cred, &len) < 0)
+diff --git a/net/socket/unix_domain_server_socket_posix.h b/net/socket/unix_domain_server_socket_posix.h
+index 2f3ef754c07..e5a48e34d8a 100644
+--- a/net/socket/unix_domain_server_socket_posix.h
++++ b/net/socket/unix_domain_server_socket_posix.h
+@@ -30,7 +30,7 @@ class NET_EXPORT UnixDomainServerSocket : public ServerSocket {
+   // Credentials of a peer process connected to the socket.
+   struct NET_EXPORT Credentials {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+     // Linux and Fuchsia provide more information about the connected peer
+     // than Windows/OS X. It's useful for permission-based authorization on
+     // Android.
+diff --git a/net/socket/unix_domain_server_socket_posix_unittest.cc b/net/socket/unix_domain_server_socket_posix_unittest.cc
+index 0b6313644ad..252136337d0 100644
+--- a/net/socket/unix_domain_server_socket_posix_unittest.cc
++++ b/net/socket/unix_domain_server_socket_posix_unittest.cc
+@@ -34,7 +34,8 @@ const char kInvalidSocketPath[] = "/invalid/path";
+ bool UserCanConnectCallback(bool allow_user,
+     const UnixDomainServerSocket::Credentials& credentials) {
+   // Here peers are running in same process.
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_HAIKU)
+   EXPECT_EQ(getpid(), credentials.process_id);
+ #endif
+   EXPECT_EQ(getuid(), credentials.user_id);
+diff --git a/ui/gfx/native_pixmap_handle.cc b/ui/gfx/native_pixmap_handle.cc
+index 15b41379c42..d2a577c3178 100644
+--- a/ui/gfx/native_pixmap_handle.cc
++++ b/ui/gfx/native_pixmap_handle.cc
+@@ -112,6 +112,10 @@ NativePixmapHandle CloneHandleForIPC(const NativePixmapHandle& handle) {
+     cloned_plane.size = plane.size;
+     cloned_plane.vmo = std::move(vmo_dup);
+     clone.planes.push_back(std::move(cloned_plane));
++#elif BUILDFLAG(IS_HAIKU)
++    // No GPU buffer sharing on Haiku yet (software rendering, ADR-0006), so
++    // planes carry no memory handle.
++    clone.planes.emplace_back(plane.stride, plane.offset, plane.size);
+ #else
+ #error Unsupported OS
+ #endif
+-- 
+2.53.0
+

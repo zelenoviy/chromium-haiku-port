@@ -1,0 +1,27 @@
+From 7cfe9d5e28a8973de777c31c0a1ed0684f89faaf Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 02:45:01 +0700
+Subject: [PATCH 1/2] Haiku: Dawn common builds on Haiku (portable C++; needed
+ by proc/wire/native with the null backend)
+
+(cherry picked from commit fbc80a71ac224fb93b5a7bcb98d68e1764017a83)
+---
+ src/dawn/common/BUILD.gn | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/dawn/common/BUILD.gn b/src/dawn/common/BUILD.gn
+index 6669c9ea2f..d6266e7444 100644
+--- a/src/dawn/common/BUILD.gn
++++ b/src/dawn/common/BUILD.gn
+@@ -153,7 +153,7 @@ dawn_generator("dawn_gpu_info_gen") {
+ # all of Chromium's OSes so we explicitly make the target visible only on
+ # systems we know Dawn is able to compile on.
+ if (is_win || is_linux || is_chromeos || is_mac || is_fuchsia || is_android ||
+-    is_ios || is_wasm) {
++    is_ios || is_wasm || is_haiku) {
+   static_library("common") {
+     sources = [
+       "Algebra.h",
+-- 
+2.53.0
+

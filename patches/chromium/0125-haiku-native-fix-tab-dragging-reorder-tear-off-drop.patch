@@ -1,0 +1,107 @@
+From f68990242165f97677da9b909bed1ce525cd13e3 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 19:57:19 +0700
+Subject: [PATCH 125/129] haiku-native: fix tab dragging (reorder, tear-off,
+ drop)
+
+HaikuScreen did not implement GetLocalProcessWidgetAtPoint, so TabDragController never saw the window under the pointer and tore every dragged tab off into its own window at once. HaikuWindow::RunMoveLoop returned move_loop_active_, which EndMoveLoop() had already cleared, so every released tab drag was reported as canceled and the tab went back to where it started.
+---
+ ui/ozone/platform/haiku/haiku_screen.cc | 13 +++++++++++++
+ ui/ozone/platform/haiku/haiku_screen.h  |  4 ++++
+ ui/ozone/platform/haiku/haiku_window.cc |  8 +++++++-
+ ui/ozone/platform/haiku/haiku_window.h  |  1 +
+ 4 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/ui/ozone/platform/haiku/haiku_screen.cc b/ui/ozone/platform/haiku/haiku_screen.cc
+index f10d725fdfb..45f54059781 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.cc
++++ b/ui/ozone/platform/haiku/haiku_screen.cc
+@@ -221,6 +221,19 @@ gfx::AcceleratedWidget HaikuScreen::GetAcceleratedWidgetAtScreenPoint(
+   return gfx::kNullAcceleratedWidget;
+ }
+ 
++gfx::AcceleratedWidget HaikuScreen::GetLocalProcessWidgetAtPoint(
++    const gfx::Point& point,
++    const std::set<gfx::AcceleratedWidget>& ignore) const {
++  // Tab dragging asks which of our windows is under the pointer to decide
++  // whether the tab stays in its strip. The default implementation returns
++  // no window, so every tab drag looked like it left the strip and tore the
++  // tab off into a new window.
++  gfx::AcceleratedWidget widget = GetAcceleratedWidgetAtScreenPoint(point);
++  if (widget == gfx::kNullAcceleratedWidget || ignore.contains(widget))
++    return gfx::kNullAcceleratedWidget;
++  return widget;
++}
++
+ display::Display HaikuScreen::GetDisplayNearestPoint(
+     const gfx::Point& point) const {
+   if (displays_.empty())
+diff --git a/ui/ozone/platform/haiku/haiku_screen.h b/ui/ozone/platform/haiku/haiku_screen.h
+index 5bae52775d5..3cded2e7a29 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.h
++++ b/ui/ozone/platform/haiku/haiku_screen.h
+@@ -5,6 +5,7 @@
+ #ifndef UI_OZONE_PLATFORM_HAIKU_HAIKU_SCREEN_H_
+ #define UI_OZONE_PLATFORM_HAIKU_HAIKU_SCREEN_H_
+ 
++#include <set>
+ #include <vector>
+ 
+ #include "base/observer_list.h"
+@@ -57,6 +58,9 @@ class HaikuScreen : public PlatformScreen {
+   gfx::Point GetCursorScreenPoint() const override;
+   gfx::AcceleratedWidget GetAcceleratedWidgetAtScreenPoint(
+       const gfx::Point& point) const override;
++  gfx::AcceleratedWidget GetLocalProcessWidgetAtPoint(
++      const gfx::Point& point,
++      const std::set<gfx::AcceleratedWidget>& ignore) const override;
+   display::Display GetDisplayNearestPoint(
+       const gfx::Point& point) const override;
+   display::Display GetDisplayMatching(const gfx::Rect& match_rect) const override;
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index b0e9cf32021..2767e4af9d4 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -1409,13 +1409,18 @@ bool HaikuWindow::RunMoveLoop(const gfx::Vector2d& drag_offset) {
+   if (move_loop_active_)
+     return false;
+   move_loop_active_ = true;
++  move_loop_ended_ = false;
+   move_loop_offset_ = drag_offset;
+   SetCapture();
+   base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
+   move_loop_quit_ = loop.QuitClosure();
+   loop.Run();
+   move_loop_quit_.Reset();
+-  bool finished = move_loop_active_;
++  // EndMoveLoop() is how the loop ends normally: the button was released, or
++  // the tab is being attached to another strip. Both are success. Returning
++  // false here made Chrome treat every finished tab drag as canceled and put
++  // the tab back where it started.
++  bool finished = move_loop_ended_;
+   move_loop_active_ = false;
+   ReleaseCapture();
+   return finished;
+@@ -1425,6 +1430,7 @@ void HaikuWindow::EndMoveLoop() {
+   if (!move_loop_active_)
+     return;
+   move_loop_active_ = false;
++  move_loop_ended_ = true;
+   if (move_loop_quit_)
+     std::move(move_loop_quit_).Run();
+ }
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 7ff7d4621f6..2ef700eceef 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -282,6 +282,7 @@ class HaikuWindow : public PlatformWindow,
+   bool drag_active_ = false;
+   bool drag_dropped_ = false;
+   bool move_loop_active_ = false;
++  bool move_loop_ended_ = false;
+   gfx::Vector2d move_loop_offset_;
+   base::OnceClosure drag_started_callback_;
+   WmDragHandler::DragFinishedCallback drag_finished_callback_;
+-- 
+2.53.0
+

@@ -1,0 +1,181 @@
+From bf9ab3e5c4f22ee9d2cc71dff0f8e7a1498873b9 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 01:08:18 +0700
+Subject: [PATCH] xdg_popup: dismiss popups when the toplevel moves or resizes,
+ and before a press on the toplevel
+
+---
+ HaikuSeat.cpp        |  7 +++++++
+ HaikuXdgPopup.cpp    | 43 +++++++++++++++++++++++++++++++++++++++++++
+ HaikuXdgPopup.h      | 10 ++++++++++
+ HaikuXdgToplevel.cpp | 10 ++++++++++
+ 4 files changed, 70 insertions(+)
+
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index 4173c1c..778f43a 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -2,6 +2,7 @@
+ #include "HaikuCompositor.h"
+ #include "HaikuXdgSurface.h"
+ #include "HaikuXdgToplevel.h"
++#include "HaikuXdgPopup.h"
+ #include "HaikuXdgToplevelDrag.h"
+ #include "HaikuDataDeviceManager.h"
+ #include "HaikuPointerConstraints.h"
+@@ -784,6 +785,12 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 		}
+ 		case B_MOUSE_DOWN: {
+ 			if (fPointerFocus != surface) return false;
++			// A press on the toplevel while its menu popup is open: tell the client to dismiss the
++			// popup first, then deliver the press, so the same click reaches the window (as on
++			// Windows). Without this the menu holds Chromium's event capture, takes the press,
++			// closes, and the window never sees the click.
++			if (HaikuXdgSurface *root = HaikuXdgPopup::RootToplevelOf(surface))
++				HaikuXdgPopup::DismissPopups(root);
+ 			bigtime_t when;
+ 			BPoint where;
+ 			uint32 btns;
+diff --git a/HaikuXdgPopup.cpp b/HaikuXdgPopup.cpp
+index 45ec2cb..10e0ab3 100644
+--- a/HaikuXdgPopup.cpp
++++ b/HaikuXdgPopup.cpp
+@@ -1,6 +1,8 @@
+ #include "HaikuXdgPopup.h"
+ #include "HaikuXdgSurface.h"
+ #include "HaikuXdgPositioner.h"
++#include "HaikuCompositor.h"
++#include "HaikuSubcompositor.h"
+ #include "WaylandEnv.h"
+ 
+ #include "AppKitPtrs.h"
+@@ -15,6 +17,9 @@
+ // Popups that took an explicit grab (xdg_popup.grab), in creation order: the last one is the topmost.
+ static std::vector<HaikuXdgPopup*> sGrabbedPopups;
+ 
++// All live popups, in creation order: the last one is the topmost.
++static std::vector<HaikuXdgPopup*> sPopups;
++
+ 
+ class WaylandPopupWindow: public BWindow {
+ private:
+@@ -90,6 +95,7 @@ HaikuXdgPopup *HaikuXdgPopup::Create(HaikuXdgSurface *xdgSurface, uint32_t id, s
+ 	xdgSurface->Surface()->AttachWindow(xdgPopup->fWindow);
+ 	xdgSurface->Surface()->AttachViewsToEarlierSubsurfaces();
+ 	xdgPopup->fWindow->AddToSubset(xdgPopup->fXdgSurface->fRoot->Window());
++	sPopups.push_back(xdgPopup);
+ 
+ 	return xdgPopup;
+ }
+@@ -97,6 +103,7 @@ HaikuXdgPopup *HaikuXdgPopup::Create(HaikuXdgSurface *xdgSurface, uint32_t id, s
+ HaikuXdgPopup::~HaikuXdgPopup()
+ {
+ 	sGrabbedPopups.erase(std::remove(sGrabbedPopups.begin(), sGrabbedPopups.end(), this), sGrabbedPopups.end());
++	sPopups.erase(std::remove(sPopups.begin(), sPopups.end(), this), sPopups.end());
+ 	fXdgSurface->Surface()->Detach();
+ 
+ 	if (fWindow != NULL) {
+@@ -134,6 +141,42 @@ void HaikuXdgPopup::DismissGrabs(HaikuXdgSurface *toplevel)
+ 	}
+ }
+ 
++HaikuXdgSurface *HaikuXdgPopup::RootOf(HaikuXdgPopup *popup)
++{
++	HaikuXdgSurface *s = popup->fParent;
++	while (s != NULL && s->fPopup != NULL) s = s->fPopup->fParent;
++	return s;
++}
++
++HaikuXdgSurface *HaikuXdgPopup::RootToplevelOf(HaikuSurface *surface)
++{
++	while (surface != NULL && surface->XdgSurface() == NULL && surface->Subsurface() != NULL)
++		surface = surface->Subsurface()->Parent();
++	if (surface == NULL || surface->XdgSurface() == NULL)
++		return NULL;
++	HaikuXdgSurface *xdg = surface->XdgSurface();
++	if (xdg->fPopup != NULL)
++		return NULL;
++	return xdg;
++}
++
++void HaikuXdgPopup::DismissPopups(HaikuXdgSurface *toplevel)
++{
++	if (toplevel == NULL || sPopups.empty())
++		return;
++	std::vector<HaikuXdgPopup*> done;
++	for (auto it = sPopups.rbegin(); it != sPopups.rend(); ++it) {
++		if (!(*it)->fDoneSent && HaikuXdgPopup::RootOf(*it) == toplevel)
++			done.push_back(*it);
++	}
++	for (HaikuXdgPopup *popup : done) {
++		popup->fDoneSent = true;
++		sGrabbedPopups.erase(std::remove(sGrabbedPopups.begin(), sGrabbedPopups.end(), popup), sGrabbedPopups.end());
++		popup->fGrabbed = false;
++		popup->SendPopupDone();
++	}
++}
++
+ void HaikuXdgPopup::HandleReposition(struct wl_resource *positioner, uint32_t token)
+ {
+ 	UpdatePosition(positioner);
+diff --git a/HaikuXdgPopup.h b/HaikuXdgPopup.h
+index 8b81b84..947a611 100644
+--- a/HaikuXdgPopup.h
++++ b/HaikuXdgPopup.h
+@@ -14,8 +14,10 @@ private:
+ 	WaylandPopupWindow *fWindow{};
+ 	BRect fPosition;
+ 	bool fGrabbed = false;
++	bool fDoneSent = false;
+ 
+ 	void UpdatePosition(struct wl_resource *_positioner);
++	static HaikuXdgSurface *RootOf(HaikuXdgPopup *popup);
+ 
+ public:
+ 	static HaikuXdgPopup *Create(HaikuXdgSurface *xdg_surface, uint32_t id, struct wl_resource *parent, struct wl_resource *positioner);
+@@ -28,6 +30,14 @@ public:
+ 	// topmost first. Called when that toplevel window loses activation (the grab is broken).
+ 	static void DismissGrabs(HaikuXdgSurface *toplevel);
+ 
++	// Send popup_done to every popup (grabbed or not) whose root toplevel is 'toplevel', topmost first.
++	// Used when the toplevel is moved or resized by Haiku (native tab, border, zoom) and when a mouse
++	// button goes down on the toplevel while its popup is open.
++	static void DismissPopups(HaikuXdgSurface *toplevel);
++	// The root toplevel xdg_surface of the xdg_surface (or subsurface) that 'surface' belongs to;
++	// NULL if the surface is a popup or not an xdg surface.
++	static HaikuXdgSurface *RootToplevelOf(class HaikuSurface *surface);
++
+ 	void HandleGrab(struct wl_resource *seat, uint32_t serial) final;
+ 	void HandleReposition(struct wl_resource *positioner, uint32_t token) final;
+ };
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index 960c62a..ca13912 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -178,6 +178,13 @@ void WaylandWindow::Hide()
+ void WaylandWindow::FrameMoved(BPoint newPosition)
+ {
+ 	PublishHit();
++	{
++		// A menu popup is its own floating window placed in screen coordinates, so it stays where it
++		// was when Haiku moves the toplevel by its native tab or border. Menus close on such a move.
++		WaylandEnv vlEnv(this);
++		if (fToplevel != NULL)
++			HaikuXdgPopup::DismissPopups(fToplevel->XdgSurface());
++	}
+ 	BWindow::FrameMoved(newPosition);
+ }
+ 
+@@ -223,6 +230,9 @@ void WaylandWindow::FrameResized(float newWidth, float newHeight)
+ {
+ 	PublishHit();
+ 	WaylandEnv vlEnv(this);
++	// Same as FrameMoved: a native resize (zoom button, border) closes open menu popups.
++	if (fToplevel != NULL)
++		HaikuXdgPopup::DismissPopups(fToplevel->XdgSurface());
+ 	// Same lifetime as WindowActivated: the NULL store happens under this lock.
+ 	if (fToplevel == NULL)
+ 		return;
+-- 
+2.53.0
+

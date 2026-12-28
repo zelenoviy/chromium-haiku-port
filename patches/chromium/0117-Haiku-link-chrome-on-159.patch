@@ -1,0 +1,71 @@
+From 783b7e67c777fe1281bd5cfce2e2af55ec339d7e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 00:25:55 +0700
+Subject: [PATCH 117/129] Haiku: link chrome on 159
+
+- image_writer_private/BUILD.gn: 159 moved this target into its own
+  BUILD.gn, and the Haiku stub removable_storage_provider_haiku.cc (empty
+  device list) was no longer listed, so chrome failed to link with an
+  undefined PopulateDeviceList(). List it again for is_haiku.
+- crashpad_haiku.cc: 159 added crash_reporter::WriteUserStreamData(); add
+  no-op versions of it and WriteUserStreamDataImpl() to the Haiku crashpad
+  stand-in, returning false because crash reporting is off.
+---
+ .../extensions/api/image_writer_private/BUILD.gn  |  5 +++++
+ components/crash/core/app/crashpad_haiku.cc       | 15 +++++++++++++++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/chrome/browser/extensions/api/image_writer_private/BUILD.gn b/chrome/browser/extensions/api/image_writer_private/BUILD.gn
+index 6927f2428be..4d39438a341 100644
+--- a/chrome/browser/extensions/api/image_writer_private/BUILD.gn
++++ b/chrome/browser/extensions/api/image_writer_private/BUILD.gn
+@@ -121,6 +121,11 @@ source_set("image_writer_private") {
+     }
+   }
+ 
++  if (is_haiku) {
++    # Haiku: no removable drive listing yet, the stub reports no devices.
++    sources += [ "removable_storage_provider_haiku.cc" ]
++  }
++
+   if (is_win) {
+     sources += [ "removable_storage_provider_win.cc" ]
+     libs = [ "setupapi.lib" ]
+diff --git a/components/crash/core/app/crashpad_haiku.cc b/components/crash/core/app/crashpad_haiku.cc
+index 890474f4557..62f7f91c11d 100644
+--- a/components/crash/core/app/crashpad_haiku.cc
++++ b/components/crash/core/app/crashpad_haiku.cc
+@@ -6,10 +6,13 @@
+ // port's docs/deferred.md "Crashpad in chrome"). This file stands in for
+ // crashpad.cc: crash reporting is off, there is no crash database.
+ 
++#include <stdint.h>
++
+ #include <optional>
+ #include <string>
+ #include <vector>
+ 
++#include "base/containers/span.h"
+ #include "base/files/file_path.h"
+ #include "base/time/time.h"
+ #include "components/crash/core/app/crashpad.h"
+@@ -50,4 +53,16 @@ base::FilePath::StringType::const_pointer GetCrashpadDatabasePathImpl() {
+ 
+ void ClearReportsBetweenImpl(time_t begin, time_t end) {}
+ 
++// 159 added WriteUserStreamData(); with crash reporting off there is no user
++// stream to write to.
++bool WriteUserStreamData(uint32_t user_stream_type,
++                         base::span<const uint8_t> data) {
++  return false;
++}
++
++bool WriteUserStreamDataImpl(uint32_t user_stream_type,
++                             base::span<const uint8_t> data) {
++  return false;
++}
++
+ }  // namespace crash_reporter
+-- 
+2.53.0
+

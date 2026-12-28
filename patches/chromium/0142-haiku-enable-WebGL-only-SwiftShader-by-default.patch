@@ -1,0 +1,96 @@
+From 5d8a4bf3d6d9f65a21b1e662302157f96fd19954 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Mon, 28 Dec 2026 22:23:36 +0700
+Subject: [PATCH] haiku: enable WebGL-only SwiftShader by default
+
+Drop the HAIKU_ENABLE_GPU environment variable and the default --disable-gpu injection on Haiku. Append --use-angle=swiftshader-webgl by default so 2D UI and compositing stay on software Skia while WebGL/WebGL2 work out of the box via ANGLE/SwiftShader. Explicit --disable-gpu, --use-gl, and --use-angle flags remain respected.
+---
+ chrome/BUILD.gn                               |  2 +-
+ chrome/app/BUILD.gn                           |  2 +-
+ chrome/app/chrome_main_delegate.cc            | 28 ++++++++-----------
+ .../platform/haiku/haiku_surface_factory.h    |  4 +--
+ 4 files changed, 16 insertions(+), 20 deletions(-)
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index a6a7aff4f7..9cec7a157d 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -340,7 +340,7 @@ if (!is_android && !is_mac) {
+       }
+ 
+       if (is_haiku) {
+-        # chrome_main_delegate.cc names --use-angle when HAIKU_ENABLE_GPU is set.
++        # chrome_main_delegate.cc names --use-angle=swiftshader-webgl by default.
+         deps += [ "//ui/gl" ]
+       }
+ 
+diff --git a/chrome/app/BUILD.gn b/chrome/app/BUILD.gn
+index 7dd1b355d5..1d156c7b4c 100644
+--- a/chrome/app/BUILD.gn
++++ b/chrome/app/BUILD.gn
+@@ -203,7 +203,7 @@ static_library("test_support") {
+   public_deps = [ "//ui/lottie" ]
+ 
+   if (is_haiku) {
+-    # chrome_main_delegate.cc names --use-angle when HAIKU_ENABLE_GPU is set.
++    # chrome_main_delegate.cc names --use-angle=swiftshader-webgl by default.
+     deps += [
+       "//sandbox/policy",
+       "//ui/gl",
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 8d7b1cf8bd..ca11de92ac 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -1282,22 +1282,18 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+ 
+ #if BUILDFLAG(IS_HAIKU) && !defined(BUILDING_CHROME_RENDERER)
+   if (is_browser) {
+-    // There is no GPU stack on Haiku yet (no EGL display: every GPU process
+-    // start fails, the browser restarts it and races its own fallback; deferred
+-    // to stage 8), so run with software compositing by default. Children get
+-    // the switch from the browser. HAIKU_ENABLE_GPU=1 keeps the GPU path for
+-    // the stage 8 work.
+-    if (!getenv("HAIKU_ENABLE_GPU")) {
+-      base::CommandLine::ForCurrentProcess()->AppendSwitch(
+-          switches::kDisableGpu);
+-    } else if (!command_line.HasSwitch(switches::kUseGL) &&
+-               !command_line.HasSwitch(switches::kUseANGLE)) {
+-      // SwiftShader is the GL on Haiku, not a fallback after a failed
+-      // hardware driver. Naming it with --use-angle=swiftshader-webgl is the
+-      // existing opt-in that makes IsSwiftShaderAllowed() true without
+-      // --enable-unsafe-swiftshader. WebGL-only: compositing and 2D canvas
+-      // stay on Skia CPU (software compositing), only WebGL runs on
+-      // ANGLE/SwiftShader. Children inherit the switch from the browser.
++    // Haiku has no hardware GPU. Default to the same hybrid mode Chromium
++    // uses on machines without a usable GPU: software 2D/compositor plus
++    // ANGLE/SwiftShader for WebGL. --use-angle=swiftshader-webgl is the
++    // existing opt-in that makes IsSwiftShaderAllowed() true without
++    // --enable-unsafe-swiftshader, and ComputeGpuFeatureInfoForSoftwareGL()
++    // keeps compositing and 2D canvas on Skia CPU. Explicit --disable-gpu is
++    // left alone so the GPU process and WebGL stay off. Explicit --use-gl /
++    // --use-angle are also left alone. Children inherit the switches from
++    // the browser.
++    if (!command_line.HasSwitch(switches::kDisableGpu) &&
++        !command_line.HasSwitch(switches::kUseGL) &&
++        !command_line.HasSwitch(switches::kUseANGLE)) {
+       base::CommandLine::ForCurrentProcess()->AppendSwitchASCII(
+           switches::kUseANGLE,
+           gl::kANGLEImplementationSwiftShaderForWebGLName);
+diff --git a/ui/ozone/platform/haiku/haiku_surface_factory.h b/ui/ozone/platform/haiku/haiku_surface_factory.h
+index 2c621d996c..0760088398 100644
+--- a/ui/ozone/platform/haiku/haiku_surface_factory.h
++++ b/ui/ozone/platform/haiku/haiku_surface_factory.h
+@@ -17,8 +17,8 @@ class GLOzone;
+ class HaikuFrameGpu;
+ 
+ // Software canvas is the default window path. ANGLE (SwiftShader via Vulkan)
+-// is allowed so HAIKU_ENABLE_GPU=1 can run WebGL; GL frames are read back
+-// into the same shared-memory present path as the canvas.
++// is allowed so WebGL can run; GL frames are read back into the same
++// shared-memory present path as the canvas.
+ class HaikuSurfaceFactory : public SurfaceFactoryOzone {
+  public:
+   HaikuSurfaceFactory();
+-- 
+2.98.0
+

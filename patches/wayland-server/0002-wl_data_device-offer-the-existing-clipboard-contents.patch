@@ -1,0 +1,33 @@
+From 927d42afcc014772d71f182638b1683ccb649577 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 06:22:26 +0700
+Subject: [PATCH 2/3] wl_data_device: offer the existing clipboard contents
+ when the device is created
+
+Only B_CLIPBOARD_CHANGED sent a selection, so text copied before the client
+started could not be pasted until the next copy.
+---
+ HaikuDataDeviceManager.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/HaikuDataDeviceManager.cpp b/HaikuDataDeviceManager.cpp
+index 654bee4..7bcad9f 100644
+--- a/HaikuDataDeviceManager.cpp
++++ b/HaikuDataDeviceManager.cpp
+@@ -777,6 +777,16 @@ HaikuDataDevice *HaikuDataDevice::Create(struct wl_client *client, uint32_t vers
+ 	AppKitPtrs::LockedPtr(&gServerHandler)->Looper()->AddHandler(&dataDevice->fClipboardWatcher);
+ 	be_clipboard->StartWatching(BMessenger(&dataDevice->fClipboardWatcher));
+ 
++	// B_CLIPBOARD_CHANGED only fires for later changes: offer what is already on the clipboard.
++	{
++		AutoLocker<BClipboard> clipboard(be_clipboard);
++		if (clipboard.IsLocked() && !be_clipboard->Data()->IsEmpty()) {
++			HaikuDataOffer *dataOffer = HaikuDataOffer::Create(dataDevice, *be_clipboard->Data());
++			if (dataOffer != NULL)
++				dataDevice->SendSelection(dataOffer->ToResource());
++		}
++	}
++
+ 	return dataDevice;
+ }
+ 

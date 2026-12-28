@@ -1,0 +1,83 @@
+From 4b9737ffa84231b235daafa8420c77b35c7ecfe4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 19:29:19 +0700
+Subject: [PATCH 07/11] kernel/x86_64: Skip missing page directories when
+ walking a range.
+
+Unmap(), UnmapPages() and Protect() moved on in steps of one page table
+(2 MB) when there was no page table for an address, and walked the
+paging structures from the top again for each step. Unmapping a large,
+mostly unmapped range was therefore linear in its size: cutting a piece
+out of the middle of a 1 TB PROT_NONE reservation (the area tail is
+unmapped by cut_area()) took about 3-4 ms in UnmapPages() alone.
+
+Skip the whole 1 GB range of a page directory if it is missing.
+---
+ .../paging/64bit/X86VMTranslationMap64Bit.cpp | 30 +++++++++++++++----
+ 1 file changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/src/system/kernel/arch/x86/paging/64bit/X86VMTranslationMap64Bit.cpp b/src/system/kernel/arch/x86/paging/64bit/X86VMTranslationMap64Bit.cpp
+index 4d276acda74..41f2a2f5e77 100644
+--- a/src/system/kernel/arch/x86/paging/64bit/X86VMTranslationMap64Bit.cpp
++++ b/src/system/kernel/arch/x86/paging/64bit/X86VMTranslationMap64Bit.cpp
+@@ -33,6 +33,24 @@
+ #endif
+ 
+ 
++/*!	Returns the next address after \a address for which a page table could
++	exist, when there is none for \a address. Skips the whole range of a
++	missing page directory at once, so that walking a large unmapped range
++	doesn't cost one lookup for every 2 MB of it.
++*/
++static inline addr_t
++next_page_table_address(uint64* virtualPMLTop, addr_t address, bool isKernel,
++	TranslationMapPhysicalPageMapper* pageMapper, int32& mapCount)
++{
++	uint64* pageDirectory = X86PagingMethod64Bit::PageDirectoryForAddress(
++		virtualPMLTop, address, isKernel, false, NULL, pageMapper, mapCount);
++	if (pageDirectory == NULL)
++		return ROUNDUP(address + 1, k64BitPageDirectoryRange);
++
++	return ROUNDUP(address + 1, k64BitPageTableRange);
++}
++
++
+ // #pragma mark - X86VMTranslationMap64Bit
+ 
+ 
+@@ -285,8 +303,8 @@ X86VMTranslationMap64Bit::Unmap(addr_t start, addr_t end)
+ 			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
+ 			NULL, fPageMapper, fMapCount);
+ 		if (pageTable == NULL) {
+-			// Move on to the next page table.
+-			start = ROUNDUP(start + 1, k64BitPageTableRange);
++			start = next_page_table_address(fPagingStructures->VirtualPMLTop(),
++				start, fIsKernelMap, fPageMapper, fMapCount);
+ 			continue;
+ 		}
+ 
+@@ -413,8 +431,8 @@ X86VMTranslationMap64Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
+ 			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
+ 			NULL, fPageMapper, fMapCount);
+ 		if (pageTable == NULL) {
+-			// Move on to the next page table.
+-			start = ROUNDUP(start + 1, k64BitPageTableRange);
++			start = next_page_table_address(fPagingStructures->VirtualPMLTop(),
++				start, fIsKernelMap, fPageMapper, fMapCount);
+ 			continue;
+ 		}
+ 
+@@ -561,8 +579,8 @@ X86VMTranslationMap64Bit::Protect(addr_t start, addr_t end, uint32 attributes,
+ 			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
+ 			NULL, fPageMapper, fMapCount);
+ 		if (pageTable == NULL) {
+-			// Move on to the next page table.
+-			start = ROUNDUP(start + 1, k64BitPageTableRange);
++			start = next_page_table_address(fPagingStructures->VirtualPMLTop(),
++				start, fIsKernelMap, fPageMapper, fMapCount);
+ 			continue;
+ 		}
+ 
+-- 
+2.98.0
+

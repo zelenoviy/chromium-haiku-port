@@ -1,0 +1,51 @@
+From 9cf85585b41f0fb9fc6bce0bfa6f062ef005565c Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:12:14 +0700
+Subject: [PATCH 04/11] kernel/x86_64: Keep MXCSR and the x87 control word on
+ syscall exit.
+
+With AVX-512 the vector registers are cleared on return from a syscall
+by an XRSTOR of the initial FPU state, with every component requested.
+But XRSTOR also puts the x87 FPU in its initial state (control word
+0x37f, as FNINIT does) and loads MXCSR from the saved state when SSE or
+AVX is requested, so every syscall reset the user's rounding mode,
+precision, exception masks and FTZ/DAZ to the defaults.
+
+Both are callee-saved (System V AMD64 ABI, section 3.2.1) and the kernel
+doesn't touch them, so they have to be left alone. Clear the registers
+the way it is done when AVX is the last component: VZEROALL for the
+XMM/YMM registers, and an XRSTOR that requests only the components after
+AVX (opmask, ZMM_Hi256, Hi16_ZMM) for the rest.
+
+The code patch keeps its size of 24 bytes.
+
+Fixes up b244f10615.
+---
+ src/system/kernel/arch/x86/64/stubs.S | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/system/kernel/arch/x86/64/stubs.S b/src/system/kernel/arch/x86/64/stubs.S
+index 322a32851ad..6ce0f4f9acd 100644
+--- a/src/system/kernel/arch/x86/64/stubs.S
++++ b/src/system/kernel/arch/x86/64/stubs.S
+@@ -35,9 +35,15 @@ FUNCTION(_vzeroall):
+ 	vzeroall
+ FUNCTION_END(_vzeroall)
+ 
++// Clears the vector registers on return to userland. The x87 control word and
++// MXCSR are callee-saved, so they must stay as they are: XRSTOR loads MXCSR
++// whenever SSE or AVX is in its mask, and sets up x87 as FNINIT would, so it is
++// only used for the components after AVX (opmask, ZMM_Hi256, Hi16_ZMM and so
++// on); VZEROALL does the rest.
+ FUNCTION(_xrstor_initial):
++	vzeroall
+ 	movabsq		$gInitialState + ARCH_THREAD_user_fpu_state, %rdi
+-	mov 		$0xFFFFFFFF, %eax
+-	mov 		$0xFFFFFFFF, %edx
++	mov 		$0xFFFFFFF8, %eax	// everything but x87, SSE and AVX
++	xor 		%edx, %edx
+ 	xrstor64	(%rdi)
+ FUNCTION_END(_xrstor_initial)
+-- 
+2.98.0
+

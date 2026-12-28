@@ -1,0 +1,62 @@
+From 6a5d901dfa0c8ed11dbf0aed00612d4a843bef2f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sat, 12 Dec 2026 00:19:20 +0700
+Subject: [PATCH 107/129] Blink: resolve font-variant-alternates before the
+ last-resort font
+
+FontFallbackList::GetFontData() hands the element's FontDescription to
+FontCache::GetLastResortFallbackFont() as is. font-variant-alternates are
+only resolved on the copy CSSFontSelector::GetFontData() makes, so
+CreateFontPlatformData() -> ResolveFontFeatures() calls
+GetResolvedFontFeatures() on unresolved alternates and the DCHECK
+"is_resolved_" (font_variant_alternates.cc:47) kills the renderer with
+SIGABRT (dcheck_always_on). Haiku reaches the last resort more often than
+Linux, so 16/24-tab bursts hit it.
+
+Resolve the alternates without @font-feature-values lookups in the
+skia GetLastResortFallbackFont(), as CSSFontSelector does for a family
+without feature values. Upstream main has the same code path.
+---
+ .../platform/fonts/skia/font_cache_skia.cc    | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+index f4c19f44aed..039f395d393 100644
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -51,6 +51,7 @@
+ #include "third_party/blink/renderer/platform/fonts/font_face_creation_params.h"
+ #include "third_party/blink/renderer/platform/fonts/font_fallback_priority.h"
+ #include "third_party/blink/renderer/platform/fonts/font_global_context.h"
++#include "third_party/blink/renderer/platform/fonts/font_variant_alternates.h"
+ #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.h"
+ #include "third_party/blink/renderer/platform/language.h"
+@@ -146,7 +147,23 @@ const SimpleFontData* FontCache::FallbackOnStandardFontStyle(
+ }
+ 
+ const SimpleFontData* FontCache::GetLastResortFallbackFont(
+-    const FontDescription& description) {
++    const FontDescription& unresolved_description) {
++  // FontFallbackList reaches the last resort with the element's description
++  // as is. font-variant-alternates are only resolved on the copy that
++  // CSSFontSelector::GetFontData() makes, so CreateFontPlatformData() would
++  // call GetResolvedFontFeatures() on unresolved alternates (DCHECK in
++  // font_variant_alternates.cc). Resolve them here without
++  // @font-feature-values lookups, as CSSFontSelector does when the family
++  // has none: the last-resort family is not the author's family anyway.
++  FontDescription description = unresolved_description;
++  if (const FontVariantAlternates* alternates =
++          description.GetFontVariantAlternates()) {
++    auto no_lookup = [](const AtomicString&) -> Vector<uint32_t> {
++      return {};
++    };
++    description.SetFontVariantAlternates(alternates->Resolve(
++        no_lookup, no_lookup, no_lookup, no_lookup, no_lookup, no_lookup));
++  }
+   const FontFaceCreationParams fallback_creation_params(
+       GetFallbackFontFamily(description));
+   const FontPlatformData* font_platform_data = GetFontPlatformData(
+-- 
+2.53.0
+

@@ -1,0 +1,74 @@
+From fd1df29314602cebf56c8c64effa8e57706ecc9f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 04:34:50 +0700
+Subject: [PATCH 041/129] Haiku: enable_screen_capture (content mojo hosts need
+ it), content_shell user data dir via find_directory, GpuChannelHost include
+ (step 4.1)
+
+(cherry picked from commit 005e9e24dd3ac70ffcdff4a2fb11f733849ff74a)
+---
+ content/browser/video_capture_service_impl.cc |  1 +
+ content/public/common/features.gni            |  4 +++-
+ content/shell/common/shell_paths.cc           | 11 +++++++++++
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/content/browser/video_capture_service_impl.cc b/content/browser/video_capture_service_impl.cc
+index 2aad8b4ad44..66433ef1960 100644
+--- a/content/browser/video_capture_service_impl.cc
++++ b/content/browser/video_capture_service_impl.cc
+@@ -15,6 +15,7 @@
+ #include "content/public/browser/video_capture_service.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
++#include "gpu/ipc/client/gpu_channel_host.h"
+ #include "mojo/public/cpp/bindings/receiver_set.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+diff --git a/content/public/common/features.gni b/content/public/common/features.gni
+index 5d635aba519..28cfe24cdbf 100644
+--- a/content/public/common/features.gni
++++ b/content/public/common/features.gni
+@@ -24,8 +24,10 @@ declare_args() {
+ # Screen capture is enabled on most platforms. Currently, screen capture
+ # is only enabled for desktop Android, but should be enabled on all Android
+ # at some point once the feature is stable. See crbug.com/40418135.
++# Haiku: content's mojo hosts assume it (every platform upstream has it); no
++# Haiku capturer exists yet, so capture requests fail at runtime.
+ enable_screen_capture = is_linux || is_chromeos || (is_apple && use_blink) ||
+-                        is_win || is_android || is_fuchsia
++                        is_win || is_android || is_fuchsia || is_haiku
+ 
+ assert(
+     !enable_separate_renderer_binary || is_win || is_mac || is_linux,
+diff --git a/content/shell/common/shell_paths.cc b/content/shell/common/shell_paths.cc
+index 2638efc414d..7f50ae0d9f9 100644
+--- a/content/shell/common/shell_paths.cc
++++ b/content/shell/common/shell_paths.cc
+@@ -19,6 +19,9 @@
+ #include "base/fuchsia/file_utils.h"
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "base/nix/xdg_util.h"
++#elif BUILDFLAG(IS_HAIKU)
++#include <FindDirectory.h>
++#include <limits.h>
+ #endif
+ 
+ namespace content {
+@@ -43,6 +46,14 @@ bool GetDefaultUserDataDirectory(base::FilePath* result) {
+ #elif BUILDFLAG(IS_FUCHSIA)
+   *result = base::FilePath(base::kPersistedDataDirectoryPath)
+                 .Append(FILE_PATH_LITERAL("content_shell"));
++#elif BUILDFLAG(IS_HAIKU)
++  // ~/config/settings/content_shell, wherever the user settings live.
++  char settings[PATH_MAX];
++  if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, /*createIt=*/false,
++                     settings, sizeof(settings)) != B_OK) {
++    return false;
++  }
++  *result = base::FilePath(settings).Append("content_shell");
+ #else
+   NOTIMPLEMENTED();
+   return false;
+-- 
+2.53.0
+

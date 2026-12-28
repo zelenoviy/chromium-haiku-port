@@ -1,0 +1,549 @@
+From c8541e66e685f75bd7b4bcfdc84589a284b07adb Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 22:08:40 +0700
+Subject: [PATCH] xdg_toplevel_drag_v1: pick the drop target under the attached
+ window
+
+While a drag carries an attached toplevel, Haiku delivers pointer events to that window. The origin then gets one data_device.leave and no further motion, and Chrome docks from the last position it saw. On each move, and again on release, choose the topmost of our own toplevels whose cached screen frame contains the pointer, skip the attached window, and send leave, enter, and motion for that surface. A release over one of them is wl_data_device.drop; a release over none is leave, then dnd_drop_performed and dnd_finished.
+
+Frames are published from the thread that already holds the window lock, under a seqlock. The hit list is inserted and removed only on the wayland thread. Retargeting runs inside WaylandEnv and does not Lock() another BWindow. Drags with no attached toplevel are unchanged.
+
+Based on: nothing (own code on x512's server).
+Informed by: KWin DragAndDropInputFilter::pickDragTarget (src/input.cpp, LGPL-2.1-only OR LGPL-3.0-only / LicenseRef-KDE-Accepted-LGPL), which walks the stack and skips the dragged toplevel surface; Mutter meta_wayland_toplevel_drag, which marks the dragged actor non-reactive so the pick falls through (GPL-2.0-or-later). wlroots does not implement xdg_toplevel_drag_v1; wlr_scene_node_at has no skip argument. Umbriel docs/design/toplevel-drag.md excludes the carried subtree from the scene hit-test. Approach only; no code copied.
+---
+ HaikuDataDeviceManager.h |   1 +
+ HaikuSeat.cpp            | 109 ++++++++++++++++++++++--
+ HaikuSeat.h              |   6 ++
+ HaikuXdgActivation.cpp   |   4 +-
+ HaikuXdgSurface.cpp      |   4 +
+ HaikuXdgToplevel.cpp     | 175 +++++++++++++++++++++++++++++++++++++++
+ HaikuXdgToplevel.h       |  15 ++++
+ 7 files changed, 308 insertions(+), 6 deletions(-)
+
+diff --git a/HaikuDataDeviceManager.h b/HaikuDataDeviceManager.h
+index fc50150..377ef3e 100644
+--- a/HaikuDataDeviceManager.h
++++ b/HaikuDataDeviceManager.h
+@@ -88,6 +88,7 @@ public:
+ 
+ 	bool HasDataSource() const { return fDataSource != NULL; }
+ 	bool IsDropPending() const { return fDropPending; }
++	const BMessage &LastDragMessage() const {return fLastDragMessage;}
+ 	HaikuXdgToplevelDrag *ToplevelDrag() const {return fDataSource != NULL ? fDataSource->ToplevelDrag() : NULL;}
+ 	void SetDropPending(bool pending) { fDropPending = pending; }
+ 
+diff --git a/HaikuSeat.cpp b/HaikuSeat.cpp
+index 1a20b07..59df2c2 100644
+--- a/HaikuSeat.cpp
++++ b/HaikuSeat.cpp
+@@ -404,6 +404,57 @@ void HaikuSeatGlobal::BeginToplevelDrag(HaikuSurface *origin, const BMessage &dr
+ 	SetPointerFocus(origin, entered, trackDrag);
+ }
+ 
++void HaikuSeatGlobal::UpdateAttachedDragTarget(const BMessage &msg)
++{
++	// The dragged BWindow sits under the pointer, so Haiku delivers this move to that window and
++	// not to the one it covers. Pick our own surface from the cached frames instead. Do not
++	// Lock() a foreign window: this runs inside WaylandEnv.
++	if (fDataDevice == NULL)
++		return;
++	HaikuXdgToplevelDrag *drag = fDataDevice->ToplevelDrag();
++	if (drag == NULL || drag->Toplevel() == NULL)
++		return;
++
++	BPoint screen;
++	if (msg.FindPoint("screen_where", &screen) != B_OK) {
++		if (msg.WasDropped())
++			screen = msg.DropPoint();
++		else {
++			uint32 buttons = 0;
++			if (get_mouse(&screen, &buttons) != B_OK)
++				return;
++		}
++	}
++
++	BPoint local;
++	HaikuSurface *surface = HaikuXdgToplevel::SurfaceUnderDrag(screen, drag->Toplevel(), local);
++	fAttachedLocal = local;
++	if (surface == fPointerFocus && fTrack.id == trackDrag && surface != NULL) {
++		bigtime_t when = system_time();
++		msg.FindInt64("when", &when);
++		fDataDevice->SendMotion(when / 1000, wl_fixed_from_double(local.x), wl_fixed_from_double(local.y));
++		fTrack.inside = true;
++		fTrack.captured = true;
++		return;
++	}
++	if (surface == NULL) {
++		if (fPointerFocus != NULL)
++			SetPointerFocus(NULL, BMessage(), trackNone);
++		return;
++	}
++
++	BMessage entered(B_MOUSE_MOVED);
++	entered.AddPoint("be:view_where", local);
++	entered.AddPoint("screen_where", screen);
++	BMessage data;
++	if (msg.FindMessage("be:drag_message", &data) != B_OK)
++		data = fDataDevice->LastDragMessage();
++	entered.AddMessage("be:drag_message", &data);
++	fTrack.captured = true;
++	fTrack.inside = true;
++	SetPointerFocus(surface, entered, trackDrag);
++}
++
+ void HaikuSeatGlobal::SetPointerFocus(HaikuSurface *surface, bool setFocus, const BMessage &msg, TrackId trackId)
+ {
+ 	if (setFocus) {
+@@ -465,11 +516,42 @@ void HaikuSeatGlobal::DoTrack(TrackId id, const TrackInfo &info)
+ 
+ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ {
++	// Set for a move that already sent data_device motion from the hit-test. The later
++	// B_MOUSE_MOVED case must not send a second motion in the event view's coordinates.
++	bool attachedDragMotion = false;
++
+ 	if (msg->WasDropped()) {
+ 		bool isDrag = msg->HasMessage("be:drag_message") || fTrack.id == trackDrag;
+ 		if (isDrag) {
+ 			HaikuXdgToplevelDrag *toplevelDrag = fDataDevice != NULL ? fDataDevice->ToplevelDrag() : NULL;
+ 			// Button is up. Park the window even if the offer is still waiting for finish.
++			// Attached toplevel: drop on the surface under the pointer, or finish with no target
++			// (leave first, so Chrome clears the dock zone before dnd_drop_performed).
++			if (toplevelDrag != NULL && toplevelDrag->Toplevel() != NULL && !toplevelDrag->Ended()
++				&& !fToplevelDragConcluded && !fSuppressToplevelDrop) {
++				if (toplevelDrag->Following())
++					UpdateAttachedDragTarget(*msg);
++				toplevelDrag->UpdateFromMessage(*msg);
++				toplevelDrag->StopFollowing();
++				bool onTarget = fDataDevice->HasDataSource() && !fDataDevice->IsDropPending()
++					&& fPointerFocus != NULL && fTrack.id == trackDrag
++					&& !toplevelDrag->Contains(fPointerFocus);
++				if (onTarget) {
++					fDataDevice->SendDrop();
++					fDataDevice->SetDropPending(true);
++					fTrack.captured = false;
++					BMessage pointed(B_MOUSE_MOVED);
++					pointed.AddPoint("be:view_where", fAttachedLocal);
++					SetPointerFocus(fPointerFocus, pointed, trackClient);
++				} else {
++					if (fTrack.id == trackDrag)
++						SetPointerFocus(NULL, BMessage(), trackNone);
++					if (fDataDevice->HasDataSource() && !fDataDevice->IsDropPending())
++						fDataDevice->FinishDrag();
++					fTrack.captured = false;
++				}
++				return true;
++			}
+ 			if (toplevelDrag != NULL) {
+ 				toplevelDrag->UpdateFromMessage(*msg);
+ 				toplevelDrag->StopFollowing();
+@@ -510,7 +592,13 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 		HaikuXdgToplevelDrag *toplevelDrag = fDataDevice != NULL ? fDataDevice->ToplevelDrag() : NULL;
+ 		if (toplevelDrag != NULL)
+ 			toplevelDrag->UpdateFromMessage(*msg);
+-		if (!isDrag) {
++		// Attached window covers the pointer. Retarget from cached frames and skip the transit
++		// path, which would leave on B_OUTSIDE_VIEW of whichever window Haiku delivered to.
++		if (toplevelDrag != NULL && toplevelDrag->Toplevel() != NULL && toplevelDrag->Following()
++			&& !fToplevelDragConcluded && !fSuppressToplevelDrop) {
++			UpdateAttachedDragTarget(*msg);
++			attachedDragMotion = true;
++		} else if (!isDrag) {
+ 			uint32 buttons = 0;
+ 			msg->FindInt32("buttons", (int32*)&buttons);
+ 			// Button is up and this is not a drag message: the cancelled gesture is over,
+@@ -530,7 +618,10 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 
+ 		// fToplevelDragConcluded / fSuppressToplevelDrop are set only for a toplevel drag whose
+ 		// Wayland session already ended. Foreign and in-page drags take the original isDrag branch.
+-		if (isDrag && !fToplevelDragConcluded && !fSuppressToplevelDrop) {
++		// An attached toplevel already chose the target above; transit on the covering window
++		// would clear it.
++		if (attachedDragMotion) {
++		} else if (isDrag && !fToplevelDragConcluded && !fSuppressToplevelDrop) {
+ 			if (toplevelDrag != NULL && toplevelDrag->Contains(surface)) {
+ 				if (fTrack.id == trackDrag && fPointerFocus != NULL && toplevelDrag->Contains(fPointerFocus)) {
+ 					fTrack.captured = false;
+@@ -561,7 +652,7 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 			}
+ 		}
+ 
+-		if (fPointerFocus == surface) {
++		if (!attachedDragMotion && fPointerFocus == surface) {
+ 			switch (transit) {
+ 				case B_ENTERED_VIEW:
+ 				case B_INSIDE_VIEW:
+@@ -681,8 +772,13 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 		}
+ 		case B_MOUSE_UP: {
+ 			if (fDataDevice != NULL && fDataDevice->ToplevelDrag() != NULL) {
+-				fDataDevice->ToplevelDrag()->UpdateFromMessage(*msg);
+-				fDataDevice->ToplevelDrag()->StopFollowing();
++				HaikuXdgToplevelDrag *toplevelDrag = fDataDevice->ToplevelDrag();
++				// Last point before Following() goes false. WasDropped then drops on this target.
++				if (toplevelDrag->Toplevel() != NULL && toplevelDrag->Following()
++					&& !fToplevelDragConcluded && !fSuppressToplevelDrop)
++					UpdateAttachedDragTarget(*msg);
++				toplevelDrag->UpdateFromMessage(*msg);
++				toplevelDrag->StopFollowing();
+ 			}
+ 			// Wayland session already ended. Further DragMessage events are not data_device
+ 			// motion. The matching WasDropped (if this surface gets one) still sees
+@@ -741,6 +837,9 @@ bool HaikuSeatGlobal::MessageReceived(HaikuSurface *surface, BMessage *msg)
+ 			return true;
+ 		}
+ 		case B_MOUSE_MOVED: {
++			// Hit-test already sent data_device motion in surface-local coordinates.
++			if (attachedDragMotion)
++				return true;
+ 			if (fPointerFocus != surface) return false;
+ 			bigtime_t when;
+ 			BPoint where;
+diff --git a/HaikuSeat.h b/HaikuSeat.h
+index f8cc22a..44d7919 100644
+--- a/HaikuSeat.h
++++ b/HaikuSeat.h
+@@ -89,8 +89,14 @@ private:
+ 	// Cleared on mouse-up (concluded) and on that WasDropped, or when a later drag starts.
+ 	bool fToplevelDragConcluded = false;
+ 	bool fSuppressToplevelDrop = false;
++	// Surface-local point of the last attached-drag retarget. Used when the drop switches back to
++	// pointer focus without locking the target window.
++	BPoint fAttachedLocal;
+ 
+ 	uint32_t NextSerial();
++	// While a toplevel is attached: data-device focus is the surface under the pointer, not the
++	// dragged window. Caller holds the wayland looper lock.
++	void UpdateAttachedDragTarget(const BMessage &msg);
+ 
+ public:
+ 	static HaikuSeatGlobal *Create(struct wl_display *display);
+diff --git a/HaikuXdgActivation.cpp b/HaikuXdgActivation.cpp
+index 80bfef5..05b61bb 100644
+--- a/HaikuXdgActivation.cpp
++++ b/HaikuXdgActivation.cpp
+@@ -93,9 +93,11 @@ void HaikuXdgActivation::HandleActivate(const char *token, struct wl_resource *_
+ 	HaikuSurface *surface = HaikuSurface::FromResource(_surface);
+ 	if (surface == NULL || surface->XdgSurface() == NULL || surface->XdgSurface()->Toplevel() == NULL)
+ 		return;
+-	BWindow *window = surface->XdgSurface()->Toplevel()->Window();
++	HaikuXdgToplevel *toplevel = surface->XdgSurface()->Toplevel();
++	BWindow *window = toplevel->Window();
+ 	if (window == NULL)
+ 		return;
++	toplevel->SetHitMinimized(false);
+ 
+ 	// xdg-shell has no "unminimize" request; activation is the client's way to bring the window back.
+ 	auto locked = AppKitPtrs::LockedPtr(window);
+diff --git a/HaikuXdgSurface.cpp b/HaikuXdgSurface.cpp
+index 9b96017..442fe52 100644
+--- a/HaikuXdgSurface.cpp
++++ b/HaikuXdgSurface.cpp
+@@ -60,6 +60,8 @@ void XdgSurfaceHook::HandleCommit()
+ 
+ 			if (fXdgSurface->Surface()->View() != NULL)
+ 				AppKitPtrs::LockedPtr(fXdgSurface->Surface()->View())->MoveTo(-fXdgSurface->fPendingGeometry.x, -fXdgSurface->fPendingGeometry.y);
++			if (fXdgSurface->fToplevel != NULL)
++				fXdgSurface->fToplevel->SetHitViewOrigin(-fXdgSurface->fPendingGeometry.x, -fXdgSurface->fPendingGeometry.y);
+ 			newSize.width = fXdgSurface->fPendingGeometry.width - 1;
+ 			newSize.height = fXdgSurface->fPendingGeometry.height - 1;
+ 
+@@ -72,6 +74,8 @@ void XdgSurfaceHook::HandleCommit()
+ 			}
+ 		}
+ 	} else {
++		if (fXdgSurface->fToplevel != NULL)
++			fXdgSurface->fToplevel->SetHitViewOrigin(0, 0);
+ 		if (
+ 			fXdgSurface->fPendingGeometry.x != fXdgSurface->fGeometry.x ||
+ 			fXdgSurface->fPendingGeometry.y != fXdgSurface->fGeometry.y
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index 49ef4d8..ad90bd0 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -19,6 +19,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <algorithm>
++#include "util/DoublyLinkedList.h"
+ 
+ #include <Messenger.h>
+ 
+@@ -41,7 +42,10 @@ public:
+ 	bool QuitRequested() final;
+ 	void WindowActivated(bool isActive) final;
+ 	void WorkspacesChanged(uint32 oldWorkspace, uint32 newWorkspace) final;
++	void FrameMoved(BPoint newPosition) final;
+ 	void FrameResized(float newWidth, float newHeight) final;
++	void Show() final;
++	void Hide() final;
+ 	void DispatchMessage(BMessage *msg, BHandler *target) final;
+ 
+ 	// Applied on this window's thread. Callers that do not own the looper only post.
+@@ -61,14 +65,121 @@ public:
+ 	std::atomic<int> fDragVis{0};
+ 	std::atomic<bool> fDragPosted{false};
+ 	uint32 fDragSeen = 0;
++
++	// Screen frame for drag hit-testing. Written only while this window's lock is held (its own
++	// thread, or the constructing thread before Run). Read from another thread via the seqlock.
++	struct Hit {
++		std::atomic<uint32> seq{0};
++		std::atomic<float> left{0};
++		std::atomic<float> top{0};
++		std::atomic<float> right{-1};
++		std::atomic<float> bottom{-1};
++		std::atomic<uint32> stacking{0};
++		std::atomic<bool> mapped{false};
++	} fHit;
++	DoublyLinkedListLink<WaylandWindow> fHitLink{};
++	bool fInHitList = false;
++
++	void PublishHit();
++	void NoteRaised();
++	bool ReadHit(BRect &frame) const;
++
++public:
++	typedef DoublyLinkedList<WaylandWindow,
++		DoublyLinkedListMemberGetLink<WaylandWindow, &WaylandWindow::fHitLink>> HitList;
++	static HitList sHitWindows;
++
++	void JoinHitTest();
++	void LeaveHitTest();
++	bool HitMapped() const {return fHit.mapped.load(std::memory_order_acquire);}
++	uint32 HitStacking() const {return fHit.stacking.load(std::memory_order_acquire);}
+ };
+ 
++WaylandWindow::HitList WaylandWindow::sHitWindows;
++static std::atomic<uint32> sHitStack{1};
++
+ WaylandWindow::WaylandWindow(HaikuXdgToplevel *toplevel, BRect frame, const char* title, window_look look, window_feel feel, uint32 flags, uint32 workspace):
+ 	BWindow(frame, title, look, feel, flags, workspace),
+ 	fToplevel(toplevel)
+ {
+ }
+ 
++void WaylandWindow::PublishHit()
++{
++	// This window's lock is already held. Frame() does not take it again; it returns fFrame.
++	BRect frame = Frame();
++	uint32 seq = fHit.seq.load(std::memory_order_relaxed);
++	fHit.seq.store(seq + 1, std::memory_order_release);
++	fHit.left.store(frame.left, std::memory_order_relaxed);
++	fHit.top.store(frame.top, std::memory_order_relaxed);
++	fHit.right.store(frame.right, std::memory_order_relaxed);
++	fHit.bottom.store(frame.bottom, std::memory_order_relaxed);
++	fHit.seq.store(seq + 2, std::memory_order_release);
++}
++
++bool WaylandWindow::ReadHit(BRect &frame) const
++{
++	for (int i = 0; i < 8; i++) {
++		uint32 before = fHit.seq.load(std::memory_order_acquire);
++		if ((before & 1) != 0)
++			continue;
++		float left = fHit.left.load(std::memory_order_relaxed);
++		float top = fHit.top.load(std::memory_order_relaxed);
++		float right = fHit.right.load(std::memory_order_relaxed);
++		float bottom = fHit.bottom.load(std::memory_order_relaxed);
++		uint32 after = fHit.seq.load(std::memory_order_acquire);
++		if (before != after)
++			continue;
++		frame.Set(left, top, right, bottom);
++		return frame.IsValid();
++	}
++	return false;
++}
++
++void WaylandWindow::NoteRaised()
++{
++	fHit.stacking.store(sHitStack.fetch_add(1, std::memory_order_relaxed), std::memory_order_release);
++}
++
++void WaylandWindow::JoinHitTest()
++{
++	if (fInHitList)
++		return;
++	sHitWindows.Add(this);
++	fInHitList = true;
++}
++
++void WaylandWindow::LeaveHitTest()
++{
++	if (!fInHitList)
++		return;
++	sHitWindows.Remove(this);
++	fInHitList = false;
++}
++
++void WaylandWindow::Show()
++{
++	// First Show runs on the constructing thread, which already holds the lock. Later Shows run
++	// on this window's thread. Do not Lock() here: the caller may be the wayland thread.
++	if (LockingThread() == find_thread(NULL))
++		PublishHit();
++	NoteRaised();
++	fHit.mapped.store(true, std::memory_order_release);
++	BWindow::Show();
++}
++
++void WaylandWindow::Hide()
++{
++	fHit.mapped.store(false, std::memory_order_release);
++	BWindow::Hide();
++}
++
++void WaylandWindow::FrameMoved(BPoint newPosition)
++{
++	PublishHit();
++	BWindow::FrameMoved(newPosition);
++}
++
+ bool WaylandWindow::QuitRequested()
+ {
+ 	WaylandEnv vlEnv(this);
+@@ -81,6 +192,10 @@ bool WaylandWindow::QuitRequested()
+ void WaylandWindow::WindowActivated(bool isActive)
+ {
+ 	WaylandEnv vlEnv(this);
++	if (isActive)
++		NoteRaised();
++	if (isActive && fToplevel != NULL)
++		fToplevel->SetHitMinimized(false);
+ 	if (!isActive && fToplevel != NULL)
+ 		HaikuXdgPopup::DismissGrabs(fToplevel->XdgSurface());
+ 	if (isActive != fToplevel->fState.activated) {
+@@ -100,6 +215,7 @@ void WaylandWindow::WorkspacesChanged(uint32 oldWorkspace, uint32 newWorkspace)
+ 
+ void WaylandWindow::FrameResized(float newWidth, float newHeight)
+ {
++	PublishHit();
+ 	WaylandEnv vlEnv(this);
+ 
+ 	if (fToplevel->fSizeChanged) {
+@@ -447,9 +563,64 @@ void HaikuXdgToplevel::HandleSetMinimized()
+ {
+ 	// There is no "unminimize" request: the user restores the window from the Deskbar, the client
+ 	// through xdg_activation_v1 (HaikuXdgActivation.cpp).
++	SetHitMinimized(true);
+ 	fWindow->Minimize(true);
+ }
+ 
++void HaikuXdgToplevel::SetHitViewOrigin(float x, float y)
++{
++	fHitViewX.store(x, std::memory_order_release);
++	fHitViewY.store(y, std::memory_order_release);
++}
++
++void HaikuXdgToplevel::SetHitMinimized(bool minimized)
++{
++	fHitMinimized.store(minimized, std::memory_order_release);
++}
++
++void HaikuXdgToplevel::HitViewOrigin(float &x, float &y) const
++{
++	x = fHitViewX.load(std::memory_order_acquire);
++	y = fHitViewY.load(std::memory_order_acquire);
++}
++
++HaikuSurface *HaikuXdgToplevel::SurfaceUnderDrag(BPoint screen, const HaikuXdgToplevel *skip, BPoint &local)
++{
++	// The list is inserted and removed on the wayland thread. This runs on a window thread that
++	// holds the wayland looper lock, so the list does not change. Frames are a seqlock; no BWindow
++	// is locked. The attached toplevel is skipped, which is what KWin's pick and Mutter's
++	// non-reactive dragged actor both achieve.
++	HaikuSurface *best = NULL;
++	uint32 bestStack = 0;
++	BPoint bestLocal;
++	for (WaylandWindow *window = WaylandWindow::sHitWindows.First(); window != NULL;
++			window = WaylandWindow::sHitWindows.GetNext(window)) {
++		HaikuXdgToplevel *toplevel = window->Toplevel();
++		if (toplevel == NULL || toplevel == skip || !window->HitMapped() || toplevel->HitMinimized())
++			continue;
++		BRect frame;
++		if (!window->ReadHit(frame) || !frame.Contains(screen))
++			continue;
++		HaikuXdgSurface *xdg = toplevel->XdgSurface();
++		HaikuSurface *surface = xdg != NULL ? xdg->Surface() : NULL;
++		if (surface == NULL)
++			continue;
++		float viewX = 0, viewY = 0;
++		toplevel->HitViewOrigin(viewX, viewY);
++		BPoint at(screen.x - frame.left - viewX, screen.y - frame.top - viewY);
++		if (!surface->InputRgnContains(at))
++			continue;
++		uint32 stack = window->HitStacking();
++		if (best == NULL || stack >= bestStack) {
++			best = surface;
++			bestStack = stack;
++			bestLocal = at;
++		}
++	}
++	local = bestLocal;
++	return best;
++}
++
+ 
+ HaikuXdgToplevel *HaikuXdgToplevel::Create(HaikuXdgSurface *xdgSurface, uint32_t id)
+ {
+@@ -465,6 +636,7 @@ HaikuXdgToplevel *HaikuXdgToplevel::Create(HaikuXdgSurface *xdgSurface, uint32_t
+ 	xdgToplevel->fXdgSurface = xdgSurface;
+ 	xdgToplevel->fWindow = new WaylandWindow(xdgToplevel, BRect(), "", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL, 0);
+ 	xdgSurface->fSurface->AttachWindow(xdgToplevel->fWindow);
++	xdgToplevel->fWindow->JoinHitTest();
+ 
+ 	return xdgToplevel;
+ }
+@@ -533,6 +705,9 @@ HaikuXdgToplevel::~HaikuXdgToplevel()
+ 	if (fDrag != NULL)
+ 		fDrag->ToplevelGone();
+ 
++	if (fWindow != NULL)
++		fWindow->LeaveHitTest();
++
+ 	fXdgSurface->Surface()->Detach();
+ 
+ 	if (fWindow != NULL) {
+diff --git a/HaikuXdgToplevel.h b/HaikuXdgToplevel.h
+index b0b219d..cee4f0e 100644
+--- a/HaikuXdgToplevel.h
++++ b/HaikuXdgToplevel.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ #include "XdgShell.h"
+ #include <Rect.h>
++#include <atomic>
++
++class HaikuSurface;
+ 
+ 
+ struct HaikuXdgSurface;
+@@ -42,6 +45,11 @@ private:
+ 	class HaikuXdgToplevelDrag *fDrag{};
+ 	// Hidden because the attached drag unmapped us; the next buffer shows the window again.
+ 	bool fShowOnNextBuffer = false;
++	// Surface origin inside the BWindow. Written on the wayland thread (commit); read while that
++	// looper is locked. Chrome's own frame keeps the view at 0,0; server decoration shifts it.
++	std::atomic<float> fHitViewX{0};
++	std::atomic<float> fHitViewY{0};
++	std::atomic<bool> fHitMinimized{false};
+ 
+ public:
+ 	virtual ~HaikuXdgToplevel();
+@@ -61,6 +69,13 @@ public:
+ 	void DragClearAvoidFocus(bool activate);
+ 	void DragHide();
+ 	void DragShow();
++	// Screen point to the topmost of our toplevel surfaces, skipping one attached drag window.
++	// local is surface coordinates. Caller holds the wayland looper lock. Does not lock a BWindow.
++	static HaikuSurface *SurfaceUnderDrag(BPoint screen, const HaikuXdgToplevel *skip, BPoint &local);
++	void SetHitViewOrigin(float x, float y);
++	void SetHitMinimized(bool minimized);
++	bool HitMinimized() const {return fHitMinimized.load(std::memory_order_acquire);}
++	void HitViewOrigin(float &x, float &y) const;
+ 	void MinSize(int32_t &width, int32_t &height) {width = fMinWidth; height = fMinHeight;}
+ 	void MaxSize(int32_t &width, int32_t &height) {width = fMaxWidth; height = fMaxHeight;}
+ 	void DoSendConfigure();
+-- 
+2.53.0
+

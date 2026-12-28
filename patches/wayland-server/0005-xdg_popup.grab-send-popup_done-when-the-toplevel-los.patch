@@ -1,0 +1,122 @@
+From 946fe69cea0686698778ea47d8bc573676c48a61 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 14:08:39 +0700
+Subject: [PATCH 1/2] xdg_popup.grab: send popup_done when the toplevel loses
+ activation
+
+HandleGrab was empty, so a grabbing popup (menu) never got popup_done
+from the server. Haiku has no seat-wide pointer grab over other teams'
+windows; what the server can see is the popup's toplevel losing
+activation (click on another window or app, Deskbar, keyboard switch).
+Track grabbing popups and send popup_done to the toplevel's popup
+chain, topmost first, when it deactivates. Clicks on the client's own
+surfaces are still delivered, the client closes its menus itself.
+
+Based on: nothing (own code on x512's server). Informed by the grab
+semantics of xdg-shell (popup_done when the grab is broken).
+---
+ HaikuXdgPopup.cpp    | 30 ++++++++++++++++++++++++++++++
+ HaikuXdgPopup.h      |  5 +++++
+ HaikuXdgToplevel.cpp |  3 +++
+ 3 files changed, 38 insertions(+)
+
+diff --git a/HaikuXdgPopup.cpp b/HaikuXdgPopup.cpp
+index 90336d2..45ec2cb 100644
+--- a/HaikuXdgPopup.cpp
++++ b/HaikuXdgPopup.cpp
+@@ -8,6 +8,13 @@
+ #include <Window.h>
+ #include <Screen.h>
+ 
++#include <algorithm>
++#include <vector>
++
++
++// Popups that took an explicit grab (xdg_popup.grab), in creation order: the last one is the topmost.
++static std::vector<HaikuXdgPopup*> sGrabbedPopups;
++
+ 
+ class WaylandPopupWindow: public BWindow {
+ private:
+@@ -89,6 +96,7 @@ HaikuXdgPopup *HaikuXdgPopup::Create(HaikuXdgSurface *xdgSurface, uint32_t id, s
+ 
+ HaikuXdgPopup::~HaikuXdgPopup()
+ {
++	sGrabbedPopups.erase(std::remove(sGrabbedPopups.begin(), sGrabbedPopups.end(), this), sGrabbedPopups.end());
+ 	fXdgSurface->Surface()->Detach();
+ 
+ 	if (fWindow != NULL) {
+@@ -102,6 +110,28 @@ HaikuXdgPopup::~HaikuXdgPopup()
+ 
+ void HaikuXdgPopup::HandleGrab(struct wl_resource *seat, uint32_t serial)
+ {
++	// Haiku has no seat-wide pointer grab for another team's windows. What we can see is the toplevel losing
++	// activation (a click on another window or app, Deskbar, keyboard switch): then the grab is broken and the
++	// popup chain gets popup_done, as compositors do when a grab ends. Clicks on the client's own surfaces are
++	// still delivered to the client, which closes its menus itself.
++	if (fGrabbed) return;
++	fGrabbed = true;
++	sGrabbedPopups.push_back(this);
++}
++
++void HaikuXdgPopup::DismissGrabs(HaikuXdgSurface *toplevel)
++{
++	std::vector<HaikuXdgPopup*> done;
++	for (auto it = sGrabbedPopups.rbegin(); it != sGrabbedPopups.rend(); ++it) {
++		HaikuXdgSurface *s = (*it)->fParent;
++		while (s != NULL && s->fPopup != NULL) s = s->fPopup->fParent;
++		if (s == toplevel) done.push_back(*it);
++	}
++	for (HaikuXdgPopup *popup : done) {
++		sGrabbedPopups.erase(std::remove(sGrabbedPopups.begin(), sGrabbedPopups.end(), popup), sGrabbedPopups.end());
++		popup->fGrabbed = false;
++		popup->SendPopupDone();
++	}
+ }
+ 
+ void HaikuXdgPopup::HandleReposition(struct wl_resource *positioner, uint32_t token)
+diff --git a/HaikuXdgPopup.h b/HaikuXdgPopup.h
+index 7065ba6..8b81b84 100644
+--- a/HaikuXdgPopup.h
++++ b/HaikuXdgPopup.h
+@@ -13,6 +13,7 @@ private:
+ 	HaikuXdgSurface *fParent{};
+ 	WaylandPopupWindow *fWindow{};
+ 	BRect fPosition;
++	bool fGrabbed = false;
+ 
+ 	void UpdatePosition(struct wl_resource *_positioner);
+ 
+@@ -23,6 +24,10 @@ public:
+ 	HaikuXdgSurface *XdgSurface() {return fXdgSurface;}
+ 	BWindow *Window() {return (BWindow*)fWindow;}
+ 
++	// Send popup_done to every grabbing popup of the toplevel whose xdg_surface is `toplevel`,
++	// topmost first. Called when that toplevel window loses activation (the grab is broken).
++	static void DismissGrabs(HaikuXdgSurface *toplevel);
++
+ 	void HandleGrab(struct wl_resource *seat, uint32_t serial) final;
+ 	void HandleReposition(struct wl_resource *positioner, uint32_t token) final;
+ };
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index 749ed86..87fe805 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -1,4 +1,5 @@
+ #include "HaikuXdgToplevel.h"
++#include "HaikuXdgPopup.h"
+ #include "HaikuXdgShell.h"
+ #include "HaikuXdgSurface.h"
+ #include "HaikuCompositor.h"
+@@ -58,6 +59,8 @@ bool WaylandWindow::QuitRequested()
+ void WaylandWindow::WindowActivated(bool isActive)
+ {
+ 	WaylandEnv vlEnv(this);
++	if (!isActive && fToplevel != NULL)
++		HaikuXdgPopup::DismissGrabs(fToplevel->XdgSurface());
+ 	if (isActive != fToplevel->fState.activated) {
+ 		fToplevel->fState.activated = !fToplevel->fState.activated;
+ 		fToplevel->DoSendConfigure();
+-- 
+2.47.3
+

@@ -1,0 +1,188 @@
+From b799e46883d5a25cf939d8566c4ccc9a1da8fe8f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 15:57:49 +0700
+Subject: [PATCH 016/129] haiku: base_unittests stage-2 triage
+
+- debug: BeingDebugged() via team_info.debugger_nub_port.
+- sys_info: NumberOfEfficientProcessorsImpl() from cpu topology.
+- PartitionAlloc: decommitted memory is not guaranteed zeroed on Haiku;
+  disable Repeated*ReturnNullDirect (no RLIMIT_AS/DATA).
+- file_util_unittest: skip cwd-deleted getcwd check on Haiku.
+
+(cherry picked from commit 74be637bd8440050d86472b04df904a111b7e478)
+---
+ .../src/partition_alloc/page_allocator.h      |  3 +-
+ .../partition_alloc_unittest.cc               |  5 ++-
+ base/debug/debugger_posix.cc                  | 18 +++++++++
+ base/files/file_util_unittest.cc              |  4 ++
+ base/system/sys_info_haiku.cc                 | 38 +++++++++++++++++++
+ base/system/sys_info_posix.cc                 |  4 +-
+ 6 files changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h b/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h
+index 07118082094..6a98a5b9461 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/page_allocator.h
+@@ -279,7 +279,8 @@ bool DecommitAndZeroSystemPages(void* address,
+ // recommitted. Do not assume that this will not change over time.
+ constexpr PA_COMPONENT_EXPORT(
+     PARTITION_ALLOC) bool DecommittedMemoryIsAlwaysZeroed() {
+-#if PA_BUILDFLAG(IS_APPLE)
++#if PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_HAIKU)
++  // Haiku: madvise(MADV_DONTNEED) is only a hint and keeps the page contents.
+   return false;
+ #else
+   return true;
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc
+index a82126542b6..c0e9b5653a4 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc
+@@ -2999,8 +2999,11 @@ TEST_P(PartitionAllocTest, LostFreeSlotSpansBug) {
+ #if !PA_BUILDFLAG(IS_WIN) &&                                         \
+         (!PA_BUILDFLAG(PA_ARCH_CPU_64_BITS) ||                       \
+          (PA_BUILDFLAG(IS_POSIX) &&                                  \
+-          !(PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_ANDROID)))) || \
++          !(PA_BUILDFLAG(IS_APPLE) || PA_BUILDFLAG(IS_ANDROID) ||    \
++            PA_BUILDFLAG(IS_HAIKU)))) ||                             \
+     PA_BUILDFLAG(IS_FUCHSIA)
++// Haiku: setrlimit(RLIMIT_AS/RLIMIT_DATA) fails with EINVAL, so the address
++// space cannot be limited and allocations never return null.
+ #define MAYBE_RepeatedAllocReturnNullDirect RepeatedAllocReturnNullDirect
+ #define MAYBE_RepeatedReallocReturnNullDirect RepeatedReallocReturnNullDirect
+ #else
+diff --git a/base/debug/debugger_posix.cc b/base/debug/debugger_posix.cc
+index c5591140dd6..33c322f0cbc 100644
+--- a/base/debug/debugger_posix.cc
++++ b/base/debug/debugger_posix.cc
+@@ -27,6 +27,10 @@
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include <OS.h>
++#endif
++
+ #if defined(__GLIBCXX__)
+ #include <cxxabi.h>
+ #endif
+@@ -243,6 +247,20 @@ void VerifyDebugger() {
+ #endif
+ }
+ 
++#elif BUILDFLAG(IS_HAIKU)
++
++bool BeingDebugged() {
++  // A team has a debugger nub port only while a debugger (Debugger, gdb or
++  // debug_server's handover) is installed for it.
++  team_info info;
++  if (get_team_info(B_CURRENT_TEAM, &info) != B_OK) {
++    return false;
++  }
++  return info.debugger_nub_port >= 0;
++}
++
++void VerifyDebugger() {}
++
+ #else
+ 
+ bool BeingDebugged() {
+diff --git a/base/files/file_util_unittest.cc b/base/files/file_util_unittest.cc
+index 718099ab46f..10ceee4d747 100644
+--- a/base/files/file_util_unittest.cc
++++ b/base/files/file_util_unittest.cc
+@@ -374,6 +374,9 @@ TEST_F(FileUtilTest, MakeAbsoluteFilePathNoResolveSymbolicLinks) {
+ 
+   // Test that MakeAbsoluteFilePathNoResolveSymbolicLinks() returns an empty
+   // path if GetCurrentDirectory() fails.
++#if !BUILDFLAG(IS_HAIKU)
++  // Haiku: getcwd() keeps returning the old path after the cwd is removed, so
++  // GetCurrentDirectory() cannot be made to fail this way.
+   const FilePath temp_dir_path = temp_dir_.GetPath();
+   ScopedWorkingDirectory scoped_cwd(temp_dir_path);
+   // Delete the cwd so that GetCurrentDirectory() fails.
+@@ -381,6 +384,7 @@ TEST_F(FileUtilTest, MakeAbsoluteFilePathNoResolveSymbolicLinks) {
+   ASSERT_FALSE(
+       MakeAbsoluteFilePathNoResolveSymbolicLinks(FilePath("relative_file_path"))
+           .has_value());
++#endif  // !BUILDFLAG(IS_HAIKU)
+ }
+ #endif  // BUILDFLAG(IS_POSIX)
+ 
+diff --git a/base/system/sys_info_haiku.cc b/base/system/sys_info_haiku.cc
+index 5527db3632c..def65763d34 100644
+--- a/base/system/sys_info_haiku.cc
++++ b/base/system/sys_info_haiku.cc
+@@ -6,6 +6,9 @@
+ 
+ #include <OS.h>
+ 
++#include <algorithm>
++#include <vector>
++
+ #include "base/byte_size.h"
+ 
+ namespace base {
+@@ -25,4 +28,39 @@ SysInfo::HardwareInfo SysInfo::GetHardwareInfoSync() {
+   return HardwareInfo();
+ }
+ 
++// static
++int SysInfo::NumberOfEfficientProcessorsImpl() {
++  // Same heuristic as Linux: on a hybrid CPU the efficient cores are the ones
++  // with the lowest frequency. Haiku reports a default frequency per core.
++  uint32_t count = 0;
++  if (get_cpu_topology_info(nullptr, &count) != B_OK || count == 0) {
++    return 0;
++  }
++  std::vector<cpu_topology_node_info> nodes(count);
++  if (get_cpu_topology_info(nodes.data(), &count) != B_OK) {
++    return 0;
++  }
++  nodes.resize(count);
++  std::vector<uint64_t> core_frequencies;
++  for (const auto& node : nodes) {
++    if (node.type == B_TOPOLOGY_CORE) {
++      core_frequencies.push_back(node.data.core.default_frequency);
++    }
++  }
++  if (core_frequencies.empty()) {
++    return 0;
++  }
++  auto [min_it, max_it] = std::ranges::minmax_element(core_frequencies);
++  if (*min_it == *max_it) {
++    return 0;
++  }
++  const int efficient_cores = static_cast<int>(
++      std::ranges::count(core_frequencies, *min_it));
++  // Count logical processors: scale by threads per core.
++  const int threads_per_core =
++      std::max(1, NumberOfProcessors() /
++                      static_cast<int>(core_frequencies.size()));
++  return efficient_cores * threads_per_core;
++}
++
+ }  // namespace base
+diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
+index a0c5d63216e..70ec243392d 100644
+--- a/base/system/sys_info_posix.cc
++++ b/base/system/sys_info_posix.cc
+@@ -333,7 +333,7 @@ const std::vector<uint64_t>& SysInfo::MaxFrequencyPerProcessor() {
+ 
+ #endif
+ 
+-#if !BUILDFLAG(IS_APPLE)
++#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)  // Haiku: sys_info_haiku.cc
+ // static
+ int SysInfo::NumberOfEfficientProcessorsImpl() {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+@@ -361,6 +361,6 @@ int SysInfo::NumberOfEfficientProcessorsImpl() {
+   return 0;
+ #endif
+ }
+-#endif  // !BUILDFLAG(IS_APPLE)
++#endif  // !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)
+ 
+ }  // namespace base
+-- 
+2.53.0
+

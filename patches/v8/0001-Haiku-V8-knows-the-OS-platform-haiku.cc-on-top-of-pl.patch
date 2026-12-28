@@ -1,0 +1,349 @@
+From a921ec7fc83a55d4a9eb337eff9741509b629619 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 18:06:08 +0700
+Subject: [PATCH 1/3] Haiku: V8 knows the OS; platform-haiku.cc on top of
+ platform-posix
+
+- v8config.h: V8_OS_HAIKU (POSIX), V8_TARGET_OS_HAIKU; BUILD.gn passes
+  V8_TARGET_OS_HAIKU so the Linux-host mksnapshot builds for Haiku.
+- platform-haiku.cc: shared libraries via get_next_image_info, stack
+  bounds via get_thread_info (pthread_getattr_np is only in libgnu).
+- platform-posix.cc: no <sys/syscall.h>; thread id = find_thread(),
+  thread names via rename_thread().
+- sampler: Haiku ucontext_t is in <signal.h>; x86_64/arm64 registers
+  from struct vregs.
+- stack_trace_posix: demangler constants only with execinfo.
+- TLS model local-dynamic: Haiku executables are shared objects and
+  runtime_loader handles only dynamic TLS relocations.
+- d8 links libnetwork.
+
+(cherry picked from commit 58bea27bab09b36420bba84a95adc839cce3174b)
+
+Based on R Chromium / RenkuOS rchromium (rainygirl):
+  src/base/platform/platform-haiku.cc and port/port-v8.py.
+---
+ BUILD.gn                            | 12 ++++++
+ include/v8config.h                  | 15 +++++++
+ src/base/debug/stack_trace_posix.cc |  2 +-
+ src/base/platform/platform-haiku.cc | 66 +++++++++++++++++++++++++++++
+ src/base/platform/platform-posix.cc | 13 +++++-
+ src/common/thread-local-storage.h   |  4 ++
+ src/libsampler/sampler.cc           | 17 +++++++-
+ 7 files changed, 124 insertions(+), 5 deletions(-)
+ create mode 100644 src/base/platform/platform-haiku.cc
+
+diff --git a/BUILD.gn b/BUILD.gn
+index 091e894a474..fa7c3d47c75 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1155,6 +1155,7 @@ external_v8_defines = [
+   "V8_HAVE_TARGET_OS",
+   "V8_TARGET_OS_ANDROID",
+   "V8_TARGET_OS_FUCHSIA",
++  "V8_TARGET_OS_HAIKU",
+   "V8_TARGET_OS_IOS",
+   "V8_TARGET_OS_LINUX",
+   "V8_TARGET_OS_MACOS",
+@@ -1238,6 +1239,9 @@ if (target_os == "android") {
+ } else if (target_os == "fuchsia") {
+   enabled_external_v8_defines += [ "V8_HAVE_TARGET_OS" ]
+   enabled_external_v8_defines += [ "V8_TARGET_OS_FUCHSIA" ]
++} else if (target_os == "haiku") {
++  enabled_external_v8_defines += [ "V8_HAVE_TARGET_OS" ]
++  enabled_external_v8_defines += [ "V8_TARGET_OS_HAIKU" ]
+ } else if (target_os == "ios") {
+   enabled_external_v8_defines += [ "V8_HAVE_TARGET_OS" ]
+   enabled_external_v8_defines += [ "V8_TARGET_OS_IOS" ]
+@@ -7914,6 +7918,11 @@ v8_component("v8_libbase") {
+       "dl",
+       "rt",
+     ]
++  } else if (is_haiku) {
++    sources += [
++      "src/base/debug/stack_trace_posix.cc",
++      "src/base/platform/platform-haiku.cc",
++    ]
+   } else if (current_os == "aix") {
+     sources += [
+       "src/base/debug/stack_trace_posix.cc",
+@@ -9165,6 +9174,9 @@ v8_executable("d8") {
+ 
+   if (is_posix || is_fuchsia) {
+     sources += [ "src/d8/d8-posix.cc" ]
++    if (is_haiku) {
++      libs = [ "network" ]  # BSD sockets live in libnetwork on Haiku.
++    }
+   } else if (is_win) {
+     sources += [ "src/d8/d8-windows.cc" ]
+   }
+diff --git a/include/v8config.h b/include/v8config.h
+index 3063b20885c..3e087e37bad 100644
+--- a/include/v8config.h
++++ b/include/v8config.h
+@@ -80,6 +80,7 @@ path. Add it with -I<path> to the command line
+ //  V8_OS_CYGWIN        - Cygwin
+ //  V8_OS_DRAGONFLYBSD  - DragonFlyBSD
+ //  V8_OS_FREEBSD       - FreeBSD
++//  V8_OS_HAIKU         - Haiku
+ //  V8_OS_FUCHSIA       - Fuchsia
+ //  V8_OS_LINUX         - Linux (Android, ChromeOS, Linux, ...)
+ //  V8_OS_DARWIN        - Darwin (macOS, iOS)
+@@ -175,6 +176,11 @@ path. Add it with -I<path> to the command line
+ # define V8_OS_QNX 1
+ # define V8_OS_STRING "qnx"
+ 
++#elif defined(__HAIKU__)
++# define V8_OS_HAIKU 1
++# define V8_OS_POSIX 1
++# define V8_OS_STRING "haiku"
++
+ #elif defined(_WIN32)
+ # define V8_OS_WIN 1
+ # define V8_OS_STRING "windows"
+@@ -190,6 +196,7 @@ path. Add it with -I<path> to the command line
+ //
+ //  V8_TARGET_OS_ANDROID
+ //  V8_TARGET_OS_FUCHSIA
++//  V8_TARGET_OS_HAIKU
+ //  V8_TARGET_OS_IOS
+ //  V8_TARGET_OS_TVOS (also sets V8_TARGET_OS_IOS)
+ //  V8_TARGET_OS_LINUX
+@@ -204,6 +211,7 @@ path. Add it with -I<path> to the command line
+ // The target OS is provided, just check that at least one known value is set.
+ # if !defined(V8_TARGET_OS_ANDROID) \
+   && !defined(V8_TARGET_OS_FUCHSIA) \
++  && !defined(V8_TARGET_OS_HAIKU) \
+   && !defined(V8_TARGET_OS_IOS) \
+   && !defined(V8_TARGET_OS_TVOS) \
+   && !defined(V8_TARGET_OS_LINUX) \
+@@ -217,6 +225,7 @@ path. Add it with -I<path> to the command line
+ 
+ # if defined(V8_TARGET_OS_ANDROID) \
+   || defined(V8_TARGET_OS_FUCHSIA) \
++  || defined(V8_TARGET_OS_HAIKU) \
+   || defined(V8_TARGET_OS_IOS) \
+   || defined(V8_TARGET_OS_TVOS) \
+   || defined(V8_TARGET_OS_LINUX) \
+@@ -235,6 +244,10 @@ path. Add it with -I<path> to the command line
+ # define V8_TARGET_OS_FUCHSIA
+ #endif
+ 
++#ifdef V8_OS_HAIKU
++# define V8_TARGET_OS_HAIKU
++#endif
++
+ #ifdef V8_OS_IOS
+ # define V8_TARGET_OS_IOS
+ #endif
+@@ -261,6 +274,8 @@ path. Add it with -I<path> to the command line
+ # define V8_TARGET_OS_STRING "android"
+ #elif defined(V8_TARGET_OS_FUCHSIA)
+ # define V8_TARGET_OS_STRING "fuchsia"
++#elif defined(V8_TARGET_OS_HAIKU)
++# define V8_TARGET_OS_STRING "haiku"
+ #elif defined(V8_TARGET_OS_IOS)
+ # define V8_TARGET_OS_STRING "ios"
+ #elif defined(V8_TARGET_OS_LINUX)
+diff --git a/src/base/debug/stack_trace_posix.cc b/src/base/debug/stack_trace_posix.cc
+index 39fa8be276e..aedd9fe1a09 100644
+--- a/src/base/debug/stack_trace_posix.cc
++++ b/src/base/debug/stack_trace_posix.cc
+@@ -64,6 +64,7 @@ namespace {
+ volatile sig_atomic_t in_signal_handler = 0;
+ bool dump_stack_in_signal_handler = true;
+ 
++#if HAVE_EXECINFO_H  // Only the demangler below uses these.
+ // The prefix used for mangled symbols, per the Itanium C++ ABI:
+ // http://www.codesourcery.com/cxx-abi/abi.html#mangling
+ const char kMangledSymbolPrefix[] = "_Z";
+@@ -73,7 +74,6 @@ const char kMangledSymbolPrefix[] = "_Z";
+ const char kSymbolCharacters[] =
+     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+ 
+-#if HAVE_EXECINFO_H
+ // Demangles C++ symbols in the given text. Example:
+ //
+ // "out/Debug/base_unittests(_ZN10StackTraceC1Ev+0x20) [0x817778c]"
+diff --git a/src/base/platform/platform-haiku.cc b/src/base/platform/platform-haiku.cc
+new file mode 100644
+index 00000000000..c1bf83e31f3
+--- /dev/null
++++ b/src/base/platform/platform-haiku.cc
+@@ -0,0 +1,66 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Platform-specific code for Haiku goes here. For the POSIX-compatible
++// parts, the implementation is in platform-posix.cc.
++
++#include <OS.h>
++#include <image.h>
++
++#include <optional>
++#include <vector>
++
++#include "src/base/platform/platform-posix-time.h"
++#include "src/base/platform/platform-posix.h"
++#include "src/base/platform/platform.h"
++
++namespace v8 {
++namespace base {
++
++TimezoneCache* OS::CreateTimezoneCache() {
++  return new PosixDefaultTimezoneCache();
++}
++
++std::vector<OS::SharedLibraryAddress> OS::GetSharedLibraryAddresses() {
++  // No /proc/self/maps on Haiku; the kernel lists the loaded images.
++  std::vector<SharedLibraryAddress> result;
++  image_info info;
++  int32 cookie = 0;
++  while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
++    const uintptr_t start = reinterpret_cast<uintptr_t>(info.text);
++    if (start == 0 || info.text_size <= 0) continue;
++    result.push_back(SharedLibraryAddress(
++        info.name, start, start + static_cast<uintptr_t>(info.text_size)));
++  }
++  return result;
++}
++
++void OS::SignalCodeMovingGC() {}
++
++void OS::AdjustSchedulingParams() {}
++
++std::optional<OS::MemoryRange> OS::GetFirstFreeMemoryRangeWithin(
++    OS::Address boundary_start, OS::Address boundary_end, size_t minimum_size,
++    size_t alignment) {
++  return std::nullopt;
++}
++
++// Haiku's pthread_getattr_np lives in libgnu; the kernel's thread_info has the
++// exact bounds for every thread, the main thread included.
++// static
++Stack::StackSlot Stack::ObtainCurrentThreadStackStart() {
++  thread_info info;
++  if (get_thread_info(find_thread(nullptr), &info) != B_OK) return nullptr;
++  return info.stack_end;
++}
++
++// static
++Stack::StackSlot Stack::ObtainCurrentThreadStackReservedLimit() {
++  thread_info info;
++  if (get_thread_info(find_thread(nullptr), &info) != B_OK) return nullptr;
++  return info.stack_base;
++}
++
++}  // namespace base
++}  // namespace v8
+diff --git a/src/base/platform/platform-posix.cc b/src/base/platform/platform-posix.cc
+index 939cb01ae78..ff13a6ac6ef 100644
+--- a/src/base/platform/platform-posix.cc
++++ b/src/base/platform/platform-posix.cc
+@@ -67,13 +67,17 @@
+ #include <sys/prctl.h>  // for prctl
+ #endif
+ 
++#if V8_OS_HAIKU
++#include <OS.h>  // find_thread, rename_thread
++#endif
++
+ #if defined(V8_OS_FUCHSIA)
+ #include <zircon/process.h>
+ #else
+ #include <sys/resource.h>
+ #endif
+ 
+-#if !defined(_AIX) && !defined(V8_OS_FUCHSIA) && !V8_OS_ZOS
++#if !defined(_AIX) && !defined(V8_OS_FUCHSIA) && !V8_OS_ZOS && !V8_OS_HAIKU
+ #include <sys/syscall.h>
+ #endif
+ 
+@@ -943,6 +947,8 @@ int OS::GetCurrentThreadIdInternal() {
+   return static_cast<int>(pthread_self());
+ #elif V8_OS_ZOS
+   return __tcbtid();
++#elif V8_OS_HAIKU
++  return static_cast<int>(find_thread(nullptr));
+ #else
+   return static_cast<int>(reinterpret_cast<intptr_t>(pthread_self()));
+ #endif
+@@ -1263,6 +1269,9 @@ static void SetThreadName(const char* name) {
+   static const int kMaxNameLength = 63;
+   static_assert(Thread::kMaxThreadNameLength <= kMaxNameLength);
+   dynamic_pthread_setname_np(name);
++#elif V8_OS_HAIKU
++  // Truncated to B_OS_NAME_LENGTH (32) by the kernel.
++  rename_thread(find_thread(nullptr), name);
+ #elif defined(PR_SET_NAME)
+   prctl(PR_SET_NAME,
+         reinterpret_cast<unsigned long>(name),  // NOLINT
+@@ -1427,7 +1436,7 @@ void Thread::SetThreadLocal(LocalStorageKey key, void* value) {
+ // keep this version in POSIX as most Linux-compatible derivatives will
+ // support it. MacOS and FreeBSD are different here.
+ #if !defined(V8_OS_FREEBSD) && !defined(V8_OS_DARWIN) && !defined(_AIX) && \
+-    !defined(V8_OS_SOLARIS)
++    !defined(V8_OS_SOLARIS) && !defined(V8_OS_HAIKU)
+ 
+ namespace {
+ #if DEBUG
+diff --git a/src/common/thread-local-storage.h b/src/common/thread-local-storage.h
+index a8e65ffd5b2..2b23e624d6e 100644
+--- a/src/common/thread-local-storage.h
++++ b/src/common/thread-local-storage.h
+@@ -35,6 +35,10 @@
+ #define V8_TLS_MODEL "initial-exec"
+ #elif defined(V8_TARGET_OS_ANDROID)
+ #define V8_TLS_MODEL "local-dynamic"
++#elif defined(V8_TARGET_OS_HAIKU)
++// Haiku links executables as shared objects and its runtime_loader only
++// handles dynamic TLS relocations (DTPMOD64/DTPOFF*), not TPOFF.
++#define V8_TLS_MODEL "local-dynamic"
+ #else
+ #define V8_TLS_MODEL "local-exec"
+ #endif
+diff --git a/src/libsampler/sampler.cc b/src/libsampler/sampler.cc
+index 067c90bdf24..ab1c4aec3a7 100644
+--- a/src/libsampler/sampler.cc
++++ b/src/libsampler/sampler.cc
+@@ -20,7 +20,7 @@
+ #include "src/base/platform/memory-protection-key.h"
+ #include "src/base/platform/time.h"
+ 
+-#if !V8_OS_QNX && !V8_OS_AIX && !V8_OS_ZOS
++#if !V8_OS_QNX && !V8_OS_AIX && !V8_OS_ZOS && !V8_OS_HAIKU
+ #include <sys/syscall.h>
+ #endif
+ 
+@@ -28,7 +28,8 @@
+ #include <mach/mach.h>
+ // OpenBSD doesn't have <ucontext.h>. ucontext_t lives in <signal.h>
+ // and is a typedef for struct sigcontext. There is no uc_mcontext.
+-#elif !V8_OS_OPENBSD
++#elif !V8_OS_OPENBSD && !V8_OS_HAIKU
++// Haiku declares ucontext_t in <signal.h> and has no <ucontext.h>.
+ #include <ucontext.h>
+ #endif
+ 
+@@ -591,6 +592,18 @@ void SignalHandler::FillRegisterState(void* context, RegisterState* state) {
+   state->lr =
+       reinterpret_cast<void*>(arm_thread_state64_get_lr(mcontext->__ss));
+ #endif  // V8_HOST_ARCH_*
++#elif V8_OS_HAIKU
++  // mcontext_t is struct vregs (headers/posix/arch/<arch>/signal.h).
++#if V8_HOST_ARCH_X64
++  state->pc = reinterpret_cast<void*>(mcontext.rip);
++  state->sp = reinterpret_cast<void*>(mcontext.rsp);
++  state->fp = reinterpret_cast<void*>(mcontext.rbp);
++#elif V8_HOST_ARCH_ARM64
++  state->pc = reinterpret_cast<void*>(mcontext.elr);
++  state->sp = reinterpret_cast<void*>(mcontext.sp);
++  state->fp = reinterpret_cast<void*>(mcontext.x[29]);
++  state->lr = reinterpret_cast<void*>(mcontext.lr);
++#endif  // V8_HOST_ARCH_*
+ #elif V8_OS_FREEBSD
+ #if V8_HOST_ARCH_IA32
+   state->pc = reinterpret_cast<void*>(mcontext.mc_eip);
+-- 
+2.53.0
+

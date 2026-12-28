@@ -1,0 +1,38 @@
+From f6edb96e77b3c7765ec764a97744b882ff99718f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 10:11:50 +0700
+Subject: [PATCH] Haiku: byte swaps via __builtin_bswap32/64, not
+ <bsd/endian.h> (step 5.0)
+
+Upstream's Haiku arm includes <bsd/endian.h>, which is in Haiku's libbsd
+compatibility headers (headers/compatibility/bsd), not on the default include
+path. The builtins need no extra include path.
+---
+ src/farmhash.cc | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/farmhash.cc b/src/farmhash.cc
+index 51a6818..db3462f 100644
+--- a/src/farmhash.cc
++++ b/src/farmhash.cc
+@@ -167,12 +167,13 @@
+ 
+ #elif defined(__HAIKU__)
+ 
+-#define _BSD_SOURCE
+-#include <bsd/endian.h>
++// Haiku has no <byteswap.h>, and <bsd/endian.h> lives in the libbsd
++// compatibility headers, which are not on the default include path; use the
++// compiler builtins those would wrap.
+ #undef bswap_32
+ #undef bswap_64
+-#define bswap_32(x) bswap32(x)
+-#define bswap_64(x) bswap64(x)
++#define bswap_32(x) __builtin_bswap32(x)
++#define bswap_64(x) __builtin_bswap64(x)
+ 
+ #else
+ 
+-- 
+2.53.0
+

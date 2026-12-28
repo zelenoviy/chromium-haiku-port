@@ -1,0 +1,29 @@
+From 51062836edce8de2cf24c01458f60d4fcbac6c45 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:37 +0700
+Subject: [PATCH 047/129] Haiku: roll angle, libjpeg_turbo and ffmpeg
+ haiku-port submodules (step 4.2)
+
+(cherry picked from commit 6c0472506da956043620a522adac0a155ee9061a)
+---
+ third_party/angle         | 2 +-
+ third_party/libjpeg_turbo | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/third_party/angle b/third_party/angle
+index a7c669049df..a5d85222cbb 160000
+--- a/third_party/angle
++++ b/third_party/angle
+@@ -1 +1 @@
+-Subproject commit a7c669049dfa4981aa817c3132148d7e765645e2
++Subproject commit a5d85222cbb83e902d7e9e096ab8bf6db5f66ae7
+diff --git a/third_party/libjpeg_turbo b/third_party/libjpeg_turbo
+index 640f254ad0f..1ce63c97311 160000
+--- a/third_party/libjpeg_turbo
++++ b/third_party/libjpeg_turbo
+@@ -1 +1 @@
+-Subproject commit 640f254ad0fa03f6b1f29f89b7dd9366f2f6e533
++Subproject commit 1ce63c973111ff4f061f3b089d272547b28139c9
+-- 
+2.53.0
+

@@ -1,0 +1,98 @@
+From a5d85222cbb83e902d7e9e096ab8bf6db5f66ae7 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:14 +0700
+Subject: [PATCH 1/2] Haiku: system_utils_haiku.cpp (image path, system_time,
+ rename_thread) plus the posix utils (step 4.2)
+
+(cherry picked from commit fcbcc56bfa25b723713570cae7505e1d67693f70)
+---
+ src/common/system_utils_haiku.cpp | 58 +++++++++++++++++++++++++++++++
+ src/libGLESv2.gni                 |  7 ++++
+ 2 files changed, 65 insertions(+)
+ create mode 100644 src/common/system_utils_haiku.cpp
+
+diff --git a/src/common/system_utils_haiku.cpp b/src/common/system_utils_haiku.cpp
+new file mode 100644
+index 0000000000..caf059d416
+--- /dev/null
++++ b/src/common/system_utils_haiku.cpp
+@@ -0,0 +1,58 @@
++//
++// Copyright 2026 The ANGLE Project Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// system_utils_haiku.cpp: Implementation of OS-specific functions for Haiku
++// (the Linux ones without /proc and with Haiku thread names).
++
++#include "system_utils.h"
++
++#include <OS.h>
++#include <image.h>
++#include <time.h>
++
++namespace angle
++{
++std::string GetExecutablePath()
++{
++    image_info info;
++    int32 cookie = 0;
++    while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
++    {
++        if (info.type == B_APP_IMAGE)
++        {
++            return info.name;
++        }
++    }
++    return "";
++}
++
++std::string GetExecutableDirectory()
++{
++    std::string executablePath = GetExecutablePath();
++    size_t lastPathSepLoc      = executablePath.find_last_of("/");
++    return (lastPathSepLoc != std::string::npos) ? executablePath.substr(0, lastPathSepLoc) : "";
++}
++
++const char *GetSharedLibraryExtension()
++{
++    return "so";
++}
++
++double GetCurrentSystemTime()
++{
++    return system_time() * 1e-6;
++}
++
++uint64_t GetCurrentSystemTimeNs()
++{
++    return static_cast<uint64_t>(system_time_nsecs());
++}
++
++void SetCurrentThreadName(const char *name)
++{
++    // B_OS_NAME_LENGTH (32) limit; rename_thread truncates.
++    rename_thread(find_thread(nullptr), name);
++}
++}  // namespace angle
+diff --git a/src/libGLESv2.gni b/src/libGLESv2.gni
+index 6c099b4f5d..f946ec986b 100644
+--- a/src/libGLESv2.gni
++++ b/src/libGLESv2.gni
+@@ -133,6 +133,13 @@ if (is_linux || is_chromeos || is_android || is_fuchsia) {
+   ]
+ }
+ 
++if (is_haiku) {
++  libangle_common_sources += [
++    "src/common/system_utils_haiku.cpp",
++    "src/common/system_utils_posix.cpp",
++  ]
++}
++
+ if (is_linux || is_chromeos) {
+   libangle_common_sources += [
+     "src/common/linux/window_system.cpp",
+-- 
+2.53.0
+

@@ -1,0 +1,64 @@
+From 7ce1c93f1722534b8a09b546905d53f656f2ab64 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 19:20:32 +0700
+Subject: [PATCH 060/129] Haiku: add is_haiku to desktop platform lists in
+ services/ GN (stage 6.1)
+
+Reviewed patch; gn-work/stage6/regen-gn-edits.sh in haiku-port is only a rebase helper to re-derive and diff it.
+---
+ device/vr/BUILD.gn                 | 2 +-
+ services/audio/BUILD.gn            | 2 +-
+ services/audio/public/cpp/BUILD.gn | 4 ++--
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/device/vr/BUILD.gn b/device/vr/BUILD.gn
+index 0ffabcd4ffd..69638fbe28a 100644
+--- a/device/vr/BUILD.gn
++++ b/device/vr/BUILD.gn
+@@ -466,7 +466,7 @@ if (enable_openxr) {
+     }
+   }
+ 
+-  if (is_win || is_android || is_linux) {
++  if (is_win || is_android || is_linux || is_haiku) {
+     source_set("openxr_test_helper") {
+       testonly = true
+ 
+diff --git a/services/audio/BUILD.gn b/services/audio/BUILD.gn
+index 5c41743f629..2a02c820b40 100644
+--- a/services/audio/BUILD.gn
++++ b/services/audio/BUILD.gn
+@@ -211,7 +211,7 @@ source_set("tests") {
+     "//third_party/tflite",
+   ]
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [
+       "public/cpp/sounds/audio_stream_handler_unittest.cc",
+       "public/cpp/sounds/sounds_manager_unittest.cc",
+diff --git a/services/audio/public/cpp/BUILD.gn b/services/audio/public/cpp/BUILD.gn
+index fa490c89059..a48b02c9677 100644
+--- a/services/audio/public/cpp/BUILD.gn
++++ b/services/audio/public/cpp/BUILD.gn
+@@ -18,7 +18,7 @@ component("cpp") {
+     "output_device.h",
+   ]
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [
+       "sounds/audio_stream_handler.cc",
+       "sounds/audio_stream_handler.h",
+@@ -53,7 +53,7 @@ source_set("test_support") {
+     "fake_system_info.h",
+   ]
+ 
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_haiku || is_chromeos) {
+     sources += [ "sounds/test_data.h" ]
+   }
+ 
+-- 
+2.53.0
+

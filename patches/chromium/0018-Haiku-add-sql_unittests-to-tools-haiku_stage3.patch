@@ -1,0 +1,25 @@
+From bd1ab80e97b9abdd8882f43a301eb13b1ecb48ce Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:12:46 +0700
+Subject: [PATCH 018/129] Haiku: add sql_unittests to //tools/haiku_stage3
+
+(cherry picked from commit 90b2d92268bec1239c11c3fec444c32529ff6b44)
+---
+ tools/haiku_stage3/BUILD.gn | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+index ca093e5818a..a35618a6cf9 100644
+--- a/tools/haiku_stage3/BUILD.gn
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -10,6 +10,7 @@ group("haiku_stage3") {
+     "//base:base_unittests",
+     "//crypto:crypto_unittests",
+     "//third_party/boringssl:boringssl_crypto_tests",
++    "//sql:sql_unittests",
+     "//third_party/boringssl:boringssl_ssl_tests",
+   ]
+ }
+-- 
+2.53.0
+

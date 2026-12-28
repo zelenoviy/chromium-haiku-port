@@ -1,0 +1,974 @@
+From d8cbc7ae6bfaf29cef093b9a8ff9d4acf18eba88 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 00:57:35 +0700
+Subject: [PATCH 085/129] Haiku: native file dialogs on BFilePanel through
+ libchromium_haiku_native.so (stage 6.2a)
+
+ui/haiku_native loads the libstdc++ shim with dlopen (versioned plain-C ABI, haiku_native_api.h v1); SelectFileDialogHaiku maps open/multi/folder/save requests, cancels when the shim is absent. haiku_native_unittests with a fake hn_api.
+
+Informed by the Firefox Haiku port (Gerasim Troeglazov), nsFilePicker.cpp:
+  own BLooper and BFilePanel per request, the result goes to our own thread.
+Informed by the Qt Haiku plugins (Gerasim Troeglazov):
+  QHaikuFileDialogHelper.
+---
+ ui/haiku_native/BUILD.gn                      |  34 +++
+ ui/haiku_native/DEPS                          |   3 +
+ ui/haiku_native/README.md                     |   8 +
+ ui/haiku_native/haiku_native.cc               |  80 ++++++
+ ui/haiku_native/haiku_native.h                |  26 ++
+ ui/haiku_native/haiku_native_api.h            | 106 ++++++++
+ .../select_file_dialog_haiku_unittest.cc      | 228 ++++++++++++++++
+ ui/shell_dialogs/BUILD.gn                     |  12 +-
+ ui/shell_dialogs/DEPS                         |   1 +
+ ui/shell_dialogs/select_file_dialog_haiku.cc  | 257 ++++++++++++++++++
+ ui/shell_dialogs/select_file_dialog_haiku.h   |  78 ++++++
+ ui/shell_dialogs/shell_dialog_haiku.cc        |  16 ++
+ 12 files changed, 848 insertions(+), 1 deletion(-)
+ create mode 100644 ui/haiku_native/BUILD.gn
+ create mode 100644 ui/haiku_native/DEPS
+ create mode 100644 ui/haiku_native/README.md
+ create mode 100644 ui/haiku_native/haiku_native.cc
+ create mode 100644 ui/haiku_native/haiku_native.h
+ create mode 100644 ui/haiku_native/haiku_native_api.h
+ create mode 100644 ui/haiku_native/select_file_dialog_haiku_unittest.cc
+ create mode 100644 ui/shell_dialogs/select_file_dialog_haiku.cc
+ create mode 100644 ui/shell_dialogs/select_file_dialog_haiku.h
+ create mode 100644 ui/shell_dialogs/shell_dialog_haiku.cc
+
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+new file mode 100644
+index 00000000000..f668408ee89
+--- /dev/null
++++ b/ui/haiku_native/BUILD.gn
+@@ -0,0 +1,34 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//testing/test.gni")
++
++assert(is_haiku)
++
++# Loader for libchromium_haiku_native.so, the Haiku-native shim (BeAPI file
++# panels, later notifications and keystore). The shim is built outside the
++# Chromium tree with Haiku's own compiler and libstdc++; only the plain-C
++# header below is shared (stage 6.2, docs/notes/stage6-2-design.md in the port
++# repository).
++component("haiku_native") {
++  sources = [
++    "haiku_native.cc",
++    "haiku_native.h",
++    "haiku_native_api.h",
++  ]
++  defines = [ "IS_HAIKU_NATIVE_IMPL" ]
++  deps = [ "//base" ]
++}
++
++test("haiku_native_unittests") {
++  sources = [ "select_file_dialog_haiku_unittest.cc" ]
++  deps = [
++    ":haiku_native",
++    "//base",
++    "//base/test:run_all_unittests",
++    "//base/test:test_support",
++    "//testing/gtest",
++    "//ui/shell_dialogs",
++  ]
++}
+diff --git a/ui/haiku_native/DEPS b/ui/haiku_native/DEPS
+new file mode 100644
+index 00000000000..00478bd4d02
+--- /dev/null
++++ b/ui/haiku_native/DEPS
+@@ -0,0 +1,3 @@
++include_rules = [
++  "+ui/shell_dialogs",
++]
+diff --git a/ui/haiku_native/README.md b/ui/haiku_native/README.md
+new file mode 100644
+index 00000000000..e80603d2648
+--- /dev/null
++++ b/ui/haiku_native/README.md
+@@ -0,0 +1,8 @@
++# ui/haiku_native
++
++Loader for `libchromium_haiku_native.so`, the Haiku-native shim of the Haiku
++port. The shim is built outside this tree with Haiku's compiler and libstdc++
++and owns every BeAPI object (BFilePanel now; BNotification and BKeyStore
++later). Chromium code talks to it only through the plain-C interface in
++`haiku_native_api.h`, because libbe's RTTI does not work with Chromium's
++libc++abi objects. Without the library every service keeps its fallback.
+diff --git a/ui/haiku_native/haiku_native.cc b/ui/haiku_native/haiku_native.cc
+new file mode 100644
+index 00000000000..f11fa9acc26
+--- /dev/null
++++ b/ui/haiku_native/haiku_native.cc
+@@ -0,0 +1,80 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/haiku_native/haiku_native.h"
++
++#include <dlfcn.h>
++
++#include <atomic>
++#include <cstdlib>
++#include <string>
++
++#include "base/at_exit.h"
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/path_service.h"
++
++namespace haiku_native {
++
++namespace {
++
++std::atomic<const hn_api*> g_api_for_testing{nullptr};
++
++void Shutdown(const hn_api* api) {
++  api->shutdown();
++}
++
++const hn_api* Load() {
++  std::string path;
++  if (const char* env = std::getenv("CHROMIUM_HAIKU_NATIVE"); env && *env) {
++    path = env;
++  } else {
++    base::FilePath dir;
++    if (!base::PathService::Get(base::DIR_EXE, &dir)) {
++      return nullptr;
++    }
++    // lib/ next to chrome, with the bundled Wayland libraries.
++    path = dir.Append("lib").Append(HN_LIBRARY_NAME).value();
++  }
++  void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
++  if (!lib) {
++    // Absent library is a supported configuration (stage 6.1 behaviour).
++    VLOG(1) << "Haiku native shim not loaded: " << dlerror();
++    return nullptr;
++  }
++  auto get_api =
++      reinterpret_cast<hn_get_api_fn>(dlsym(lib, HN_ENTRY_POINT));
++  const hn_api* api = get_api ? get_api(HN_API_VERSION) : nullptr;
++  if (!api || api->version < 1 ||
++      api->struct_size < offsetof(hn_api, shutdown) + sizeof(api->shutdown) ||
++      !api->app_ready || !api->file_panel_show || !api->file_panel_cancel ||
++      !api->shutdown) {
++    LOG(WARNING) << "Haiku native shim " << path
++                 << " is incompatible (want API " << HN_API_VERSION
++                 << "), native dialogs disabled";
++    // Keep it loaded: unloading code that may have started threads is unsafe.
++    return nullptr;
++  }
++  // Panels and callbacks must stop before Chromium's objects go away.
++  base::AtExitManager::RegisterTask(base::BindOnce(&Shutdown, api));
++  return api;
++}
++
++}  // namespace
++
++const hn_api* GetApi() {
++  if (const hn_api* fake = g_api_for_testing.load()) {
++    return fake;
++  }
++  static const hn_api* const api = Load();
++  return api;
++}
++
++void SetApiForTesting(const hn_api* api) {
++  g_api_for_testing.store(api);
++}
++
++}  // namespace haiku_native
+diff --git a/ui/haiku_native/haiku_native.h b/ui/haiku_native/haiku_native.h
+new file mode 100644
+index 00000000000..3997f4ba9ca
+--- /dev/null
++++ b/ui/haiku_native/haiku_native.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_HAIKU_NATIVE_HAIKU_NATIVE_H_
++#define UI_HAIKU_NATIVE_HAIKU_NATIVE_H_
++
++#include "base/component_export.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace haiku_native {
++
++// Loads libchromium_haiku_native.so (lib/ next to the executable, or the path
++// in $CHROMIUM_HAIKU_NATIVE) on first use and returns its interface, or nullptr
++// when the library is absent or incompatible. In that case every Haiku-native
++// service falls back to its stage-6.1 behaviour. Thread-safe. Only the browser
++// process should call this: it is the only one where the x512 Wayland server
++// creates be_app.
++COMPONENT_EXPORT(HAIKU_NATIVE) const hn_api* GetApi();
++
++// Tests: make GetApi() return |api| (nullptr restores the real library).
++COMPONENT_EXPORT(HAIKU_NATIVE) void SetApiForTesting(const hn_api* api);
++
++}  // namespace haiku_native
++
++#endif  // UI_HAIKU_NATIVE_HAIKU_NATIVE_H_
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+new file mode 100644
+index 00000000000..3ed7cdf58f8
+--- /dev/null
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -0,0 +1,106 @@
++/* Copyright 2026 The Chromium Authors
++ * Use of this source code is governed by a BSD-style license that can be
++ * found in the LICENSE file. */
++
++/* Plain-C interface between Chromium and libchromium_haiku_native.so, the
++ * Haiku-native shim (built with Haiku's gcc/libstdc++, owns every BeAPI
++ * object). Chromium code must not derive from or dynamic_cast BeAPI classes:
++ * libbe's RTTI and Chromium's libc++abi RTTI do not mix. This header is the
++ * only thing both sides share; the shim's build includes it from the Chromium
++ * tree.
++ *
++ * Rules: no C++ types, no exceptions, UTF-8 strings, memory is freed by the
++ * side that allocated it. Callbacks run on a shim thread; the only thing the
++ * Chromium side may do there is copy the data and post a task.
++ *
++ * Versioning: |struct_size| and |version| of hn_api. New members are only
++ * appended; a caller checks struct_size before touching a member that was
++ * added after version 1. */
++
++#ifndef UI_HAIKU_NATIVE_HAIKU_NATIVE_API_H_
++#define UI_HAIKU_NATIVE_HAIKU_NATIVE_API_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define HN_API_VERSION 1
++#define HN_LIBRARY_NAME "libchromium_haiku_native.so"
++#define HN_ENTRY_POINT "haiku_native_get_api"
++
++enum hn_file_kind {
++  HN_OPEN_FILE = 1,
++  HN_OPEN_MULTI = 2,
++  HN_OPEN_FOLDER = 3,
++  HN_SAVE_FILE = 4,
++};
++
++enum hn_status {
++  HN_OK = 0,
++  HN_CANCEL = 1,
++  HN_ERROR = 2,
++};
++
++enum hn_parent_hint {
++  HN_PARENT_NONE = 0,          /* app-modal (stage 6.2a) */
++  HN_PARENT_ACTIVE_WINDOW = 1, /* subset-modal to the active window (6.2a-3) */
++};
++
++typedef struct hn_file_request {
++  uint32_t struct_size;
++  int kind;                      /* hn_file_kind */
++  const char* title;             /* NULL: the panel's default title */
++  /* Absolute path or NULL. A directory: start there. Otherwise its parent is
++   * the start directory and, for HN_SAVE_FILE, its leaf the suggested name. */
++  const char* default_path;
++  /* Open modes: one entry per extension group, comma separated, no dots
++   * ("htm,html"). All groups are merged into one filter (no type switcher
++   * yet). NULL/0 or any "*" entry: no filter. Ignored for save/folder. */
++  const char* const* ext_groups;
++  int ext_group_count;
++  int parent_hint;               /* hn_parent_hint */
++} hn_file_request;
++
++typedef struct hn_file_result {
++  uint64_t id;                   /* the id file_panel_show returned */
++  int status;                    /* hn_status */
++  const char* const* paths;      /* UTF-8, valid only during the callback */
++  int path_count;
++} hn_file_result;
++
++/* Called exactly once per accepted request, on a shim thread. */
++typedef void (*hn_file_done_fn)(void* ctx, const hn_file_result* result);
++
++typedef struct hn_api {
++  uint32_t struct_size;
++  uint32_t version;
++  /* 1 when be_app exists (created by the x512 Wayland server on the first
++   * wl_display_connect) and the registrar knows this team. The shim never
++   * creates a BApplication itself. */
++  int (*app_ready)(void);
++  /* Shows a file panel. Returns a non-zero id if accepted (|done| will be
++   * called exactly once, possibly before this returns), 0 if not (|done| is
++   * never called). The request is copied. */
++  uint64_t (*file_panel_show)(const hn_file_request* request,
++                              hn_file_done_fn done,
++                              void* ctx);
++  /* Closes the panel; |done| gets HN_CANCEL unless it already ran. */
++  void (*file_panel_cancel)(uint64_t id);
++  /* Process shutdown (from AtExitManager): no callback runs after this
++   * returns. Open panels are not deleted here (too late, libtracker walks
++   * x512's dying windows); process exit takes them down. */
++  void (*shutdown)(void);
++} hn_api;
++
++/* The only exported symbol. Returns NULL if |requested_version| is newer than
++ * the library. */
++typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* UI_HAIKU_NATIVE_HAIKU_NATIVE_API_H_ */
+diff --git a/ui/haiku_native/select_file_dialog_haiku_unittest.cc b/ui/haiku_native/select_file_dialog_haiku_unittest.cc
+new file mode 100644
+index 00000000000..ab21fb3aa39
+--- /dev/null
++++ b/ui/haiku_native/select_file_dialog_haiku_unittest.cc
+@@ -0,0 +1,228 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/shell_dialogs/select_file_dialog_haiku.h"
++
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "base/compiler_specific.h"
++#include "base/files/file_path.h"
++#include "base/memory/raw_ptr_exclusion.h"
++#include "base/run_loop.h"
++#include "base/test/task_environment.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/shell_dialogs/select_file_policy.h"
++#include "ui/shell_dialogs/selected_file_info.h"
++
++namespace ui {
++namespace {
++
++// A fake shim: records the request and lets the test answer it from another
++// thread, like the shim's BLooper does.
++struct FakeShim {
++  int kind = 0;
++  std::string title;
++  std::string default_path;
++  std::vector<std::string> groups;
++  hn_file_done_fn done = nullptr;
++  // Opaque Chromium-side context handed through the C interface.
++  RAW_PTR_EXCLUSION void* ctx = nullptr;
++  uint64_t next_id = 1;
++  uint64_t last_id = 0;
++  std::vector<uint64_t> cancelled;
++  bool accept = true;
++};
++FakeShim* g_shim = nullptr;
++
++int FakeReady() {
++  return 1;
++}
++uint64_t FakeShow(const hn_file_request* r, hn_file_done_fn done, void* ctx) {
++  if (!g_shim->accept) {
++    return 0;
++  }
++  g_shim->kind = r->kind;
++  g_shim->title = r->title ? r->title : "";
++  g_shim->default_path = r->default_path ? r->default_path : "";
++  g_shim->groups.clear();
++  for (int i = 0; i < r->ext_group_count; ++i) {
++    // SAFETY: ext_groups has ext_group_count entries (interface contract).
++    g_shim->groups.emplace_back(UNSAFE_BUFFERS(r->ext_groups[i]));
++  }
++  g_shim->done = done;
++  g_shim->ctx = ctx;
++  return g_shim->last_id = g_shim->next_id++;
++}
++void FakeCancel(uint64_t id) {
++  g_shim->cancelled.push_back(id);
++}
++void FakeShutdown() {}
++
++const hn_api kFakeApi = {sizeof(hn_api), HN_API_VERSION, &FakeReady,
++                         &FakeShow,      &FakeCancel,    &FakeShutdown};
++
++// Answers the pending request from a separate thread.
++void Answer(int status, std::vector<std::string> paths) {
++  std::thread t([status, paths] {
++    std::vector<const char*> p;
++    for (const auto& s : paths) {
++      p.push_back(s.c_str());
++    }
++    hn_file_result r = {g_shim->last_id, status, p.data(),
++                        static_cast<int>(p.size())};
++    g_shim->done(g_shim->ctx, &r);
++  });
++  t.join();
++}
++
++class Listener : public SelectFileDialog::Listener {
++ public:
++  void FileSelected(const SelectedFileInfo& file, int index) override {
++    selected.push_back(file.file_path.value());
++    last_index = index;
++  }
++  void MultiFilesSelected(const std::vector<SelectedFileInfo>& files) override {
++    for (const auto& f : files) {
++      selected.push_back(f.file_path.value());
++    }
++    multi = true;
++  }
++  void FileSelectionCanceled() override { ++cancelled; }
++
++  std::vector<std::string> selected;
++  int last_index = -1;
++  bool multi = false;
++  int cancelled = 0;
++};
++
++class SelectFileDialogHaikuTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    g_shim = &shim_;
++    haiku_native::SetApiForTesting(&kFakeApi);
++    dialog_ = SelectFileDialog::Create(&listener_, nullptr);
++  }
++  void TearDown() override {
++    dialog_->ListenerDestroyed();
++    dialog_ = nullptr;
++    base::RunLoop().RunUntilIdle();
++    haiku_native::SetApiForTesting(nullptr);
++    g_shim = nullptr;
++  }
++  void Select(SelectFileDialog::Type type,
++              const base::FilePath& path,
++              const SelectFileDialog::FileTypeInfo* types = nullptr,
++              const std::string& ext = "") {
++    dialog_->SelectFile(type, u"Title", path, types, 1, ext, nullptr);
++  }
++
++  base::test::TaskEnvironment env_;
++  FakeShim shim_;
++  Listener listener_;
++  scoped_refptr<SelectFileDialog> dialog_;
++};
++
++TEST_F(SelectFileDialogHaikuTest, OpenMapsRequestAndResult) {
++  SelectFileDialog::FileTypeInfo types(
++      std::vector<std::vector<std::string>>{{"htm", "html"}, {"txt"}});
++  Select(SelectFileDialog::SELECT_OPEN_FILE, base::FilePath("/boot/home/a"),
++         &types);
++  EXPECT_EQ(HN_OPEN_FILE, shim_.kind);
++  EXPECT_EQ("Title", shim_.title);
++  EXPECT_EQ("/boot/home/a", shim_.default_path);
++  EXPECT_EQ((std::vector<std::string>{"htm,html", "txt"}), shim_.groups);
++  EXPECT_TRUE(dialog_->HasMultipleFileTypeChoices());
++  EXPECT_TRUE(dialog_->IsRunning(nullptr));
++  Answer(HN_OK, {"/boot/home/x.html"});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ((std::vector<std::string>{"/boot/home/x.html"}), listener_.selected);
++  EXPECT_EQ(1, listener_.last_index);
++  EXPECT_FALSE(dialog_->IsRunning(nullptr));
++}
++
++TEST_F(SelectFileDialogHaikuTest, MultiKeepsOrder) {
++  Select(SelectFileDialog::SELECT_OPEN_MULTI_FILE, base::FilePath());
++  EXPECT_EQ(HN_OPEN_MULTI, shim_.kind);
++  Answer(HN_OK, {"/a/1", "/a/2", "/a/3"});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(listener_.multi);
++  EXPECT_EQ((std::vector<std::string>{"/a/1", "/a/2", "/a/3"}),
++            listener_.selected);
++}
++
++TEST_F(SelectFileDialogHaikuTest, FolderKinds) {
++  Select(SelectFileDialog::SELECT_UPLOAD_FOLDER, base::FilePath());
++  EXPECT_EQ(HN_OPEN_FOLDER, shim_.kind);
++  Answer(HN_OK, {"/boot/home/dir"});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ((std::vector<std::string>{"/boot/home/dir"}), listener_.selected);
++}
++
++TEST_F(SelectFileDialogHaikuTest, SaveAddsDefaultExtensionAndNoFilter) {
++  SelectFileDialog::FileTypeInfo types(
++      std::vector<std::vector<std::string>>{{"html"}});
++  Select(SelectFileDialog::SELECT_SAVEAS_FILE,
++         base::FilePath("/boot/home/page.html"), &types, "html");
++  EXPECT_EQ(HN_SAVE_FILE, shim_.kind);
++  EXPECT_TRUE(shim_.groups.empty());
++  Answer(HN_OK, {"/boot/home/page"});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ((std::vector<std::string>{"/boot/home/page.html"}),
++            listener_.selected);
++  // The next relative save starts in the directory used last time.
++  Select(SelectFileDialog::SELECT_SAVEAS_FILE, base::FilePath("b.txt"));
++  EXPECT_EQ("/boot/home/b.txt", shim_.default_path);
++}
++
++TEST_F(SelectFileDialogHaikuTest, CancelAndError) {
++  Select(SelectFileDialog::SELECT_OPEN_FILE, base::FilePath());
++  Answer(HN_CANCEL, {});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(1, listener_.cancelled);
++  Select(SelectFileDialog::SELECT_OPEN_FILE, base::FilePath());
++  Answer(HN_ERROR, {});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(2, listener_.cancelled);
++  EXPECT_TRUE(listener_.selected.empty());
++}
++
++TEST_F(SelectFileDialogHaikuTest, NotAcceptedCancelsAsynchronously) {
++  shim_.accept = false;
++  Select(SelectFileDialog::SELECT_OPEN_FILE, base::FilePath());
++  EXPECT_EQ(0, listener_.cancelled);
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(1, listener_.cancelled);
++}
++
++TEST_F(SelectFileDialogHaikuTest, ListenerDestroyedBeforeResult) {
++  Select(SelectFileDialog::SELECT_OPEN_FILE, base::FilePath());
++  uint64_t id = shim_.last_id;
++  dialog_->ListenerDestroyed();
++  EXPECT_EQ((std::vector<uint64_t>{id}), shim_.cancelled);
++  Answer(HN_OK, {"/x"});
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(listener_.selected.empty());
++  EXPECT_EQ(0, listener_.cancelled);
++}
++
++TEST_F(SelectFileDialogHaikuTest, NoShimCancels) {
++  dialog_->ListenerDestroyed();
++  haiku_native::SetApiForTesting(nullptr);
++  setenv("CHROMIUM_HAIKU_NATIVE", "/nonexistent/libchromium_haiku_native.so",
++         1);
++  Listener other;
++  auto dialog = SelectFileDialog::Create(&other, nullptr);
++  dialog->SelectFile(SelectFileDialog::SELECT_OPEN_FILE, u"", base::FilePath(),
++                     nullptr, 0, "", nullptr);
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(1, other.cancelled);
++  dialog->ListenerDestroyed();
++  haiku_native::SetApiForTesting(&kFakeApi);
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/shell_dialogs/BUILD.gn b/ui/shell_dialogs/BUILD.gn
+index 14f339741f3..5afa798e86f 100644
+--- a/ui/shell_dialogs/BUILD.gn
++++ b/ui/shell_dialogs/BUILD.gn
+@@ -45,10 +45,20 @@ component("shell_dialogs") {
+     "//url",
+   ]
+ 
+-  if (is_chromeos || is_castos || is_haiku) {
++  if (is_chromeos || is_castos) {
+     sources += [ "shell_dialog_stub.cc" ]
+   }
+ 
++  if (is_haiku) {
++    # Native BFilePanel through the Haiku-native shim (stage 6.2a).
++    sources += [
++      "select_file_dialog_haiku.cc",
++      "select_file_dialog_haiku.h",
++      "shell_dialog_haiku.cc",
++    ]
++    deps += [ "//ui/haiku_native" ]
++  }
++
+   if (is_linux && !is_castos) {
+     sources += [
+       "select_file_dialog_linux.cc",
+diff --git a/ui/shell_dialogs/DEPS b/ui/shell_dialogs/DEPS
+index 05c3e1d2cb0..3265b2bb71b 100644
+--- a/ui/shell_dialogs/DEPS
++++ b/ui/shell_dialogs/DEPS
+@@ -8,6 +8,7 @@ include_rules = [
+   "+ui/aura",
+   "+ui/base",
+   "+ui/gfx",
++  "+ui/haiku_native",
+   "+ui/linux",
+   "+ui/platform_window",
+   "+ui/strings/grit/ui_strings.h",
+diff --git a/ui/shell_dialogs/select_file_dialog_haiku.cc b/ui/shell_dialogs/select_file_dialog_haiku.cc
+new file mode 100644
+index 00000000000..8ab5576d384
+--- /dev/null
++++ b/ui/shell_dialogs/select_file_dialog_haiku.cc
+@@ -0,0 +1,257 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/shell_dialogs/select_file_dialog_haiku.h"
++
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/shell_dialogs/select_file_policy.h"
++#include "ui/shell_dialogs/selected_file_info.h"
++#include "ui/strings/grit/ui_strings.h"
++
++namespace ui {
++
++namespace {
++
++// Directory of the last successful selection, like SelectFileDialogLinux.
++// UI thread only.
++base::FilePath& LastOpenedDir() {
++  static base::NoDestructor<base::FilePath> dir;
++  return *dir;
++}
++base::FilePath& LastSavedDir() {
++  static base::NoDestructor<base::FilePath> dir;
++  return *dir;
++}
++
++int ToKind(SelectFileDialog::Type type) {
++  switch (type) {
++    case SelectFileDialog::SELECT_FOLDER:
++    case SelectFileDialog::SELECT_UPLOAD_FOLDER:
++    case SelectFileDialog::SELECT_EXISTING_FOLDER:
++      return HN_OPEN_FOLDER;
++    case SelectFileDialog::SELECT_SAVEAS_FILE:
++      return HN_SAVE_FILE;
++    case SelectFileDialog::SELECT_OPEN_MULTI_FILE:
++      return HN_OPEN_MULTI;
++    case SelectFileDialog::SELECT_OPEN_FILE:
++    case SelectFileDialog::SELECT_NONE:
++      return HN_OPEN_FILE;
++  }
++  return HN_OPEN_FILE;
++}
++
++// Same defaults as the other desktop file dialogs (BFilePanel would say
++// "<app>: Open").
++int DefaultTitleId(SelectFileDialog::Type type) {
++  switch (type) {
++    case SelectFileDialog::SELECT_FOLDER:
++    case SelectFileDialog::SELECT_EXISTING_FOLDER:
++      return IDS_SELECT_FOLDER_DIALOG_TITLE;
++    case SelectFileDialog::SELECT_UPLOAD_FOLDER:
++      return IDS_SELECT_UPLOAD_FOLDER_DIALOG_TITLE;
++    case SelectFileDialog::SELECT_SAVEAS_FILE:
++      return IDS_SAVE_AS_DIALOG_TITLE;
++    case SelectFileDialog::SELECT_OPEN_MULTI_FILE:
++      return IDS_OPEN_FILES_DIALOG_TITLE;
++    case SelectFileDialog::SELECT_OPEN_FILE:
++    case SelectFileDialog::SELECT_NONE:
++      return IDS_OPEN_FILE_DIALOG_TITLE;
++  }
++  return IDS_OPEN_FILE_DIALOG_TITLE;
++}
++
++}  // namespace
++
++// Owned by the shim between file_panel_show and the callback.
++struct SelectFileDialogHaiku::Pending {
++  scoped_refptr<SelectFileDialogHaiku> dialog;
++  scoped_refptr<base::SequencedTaskRunner> task_runner;
++};
++
++SelectFileDialogHaiku::SelectFileDialogHaiku(
++    Listener* listener,
++    std::unique_ptr<SelectFilePolicy> policy)
++    : SelectFileDialog(listener, std::move(policy)),
++      api_(haiku_native::GetApi()) {}
++
++SelectFileDialogHaiku::~SelectFileDialogHaiku() = default;
++
++bool SelectFileDialogHaiku::IsRunning(gfx::NativeWindow parent_window) const {
++  for (const auto& [id, window] : running_) {
++    if (window == parent_window) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void SelectFileDialogHaiku::ListenerDestroyed() {
++  listener_ = nullptr;
++  // Results still in flight are dropped in Complete().
++  if (api_) {
++    for (const auto& [id, window] : running_) {
++      api_->file_panel_cancel(id);
++    }
++  }
++}
++
++bool SelectFileDialogHaiku::HasMultipleFileTypeChoicesImpl() {
++  return has_multiple_file_type_choices_;
++}
++
++void SelectFileDialogHaiku::CancelSoon() {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&SelectFileDialogHaiku::Complete,
++                     scoped_refptr<SelectFileDialogHaiku>(this), uint64_t{0},
++                     int{HN_CANCEL}, std::vector<std::string>()));
++}
++
++void SelectFileDialogHaiku::SelectFileImpl(
++    Type type,
++    const std::u16string& title,
++    const base::FilePath& default_path,
++    const FileTypeInfo* file_types,
++    int file_type_index,
++    const base::FilePath::StringType& default_extension,
++    gfx::NativeWindow owning_window,
++    const GURL* caller) {
++  has_multiple_file_type_choices_ =
++      file_types && file_types->extensions.size() > 1;
++  if (!api_) {
++    CancelSoon();
++    return;
++  }
++
++  // A bare file name or no path: start in the last used directory.
++  base::FilePath path = default_path;
++  const base::FilePath& last_dir =
++      type == SELECT_SAVEAS_FILE ? LastSavedDir() : LastOpenedDir();
++  if (!path.IsAbsolute() && !last_dir.empty()) {
++    path = path.empty() ? last_dir : last_dir.Append(path);
++  }
++
++  std::string title_utf8 = title.empty()
++                               ? l10n_util::GetStringUTF8(DefaultTitleId(type))
++                               : base::UTF16ToUTF8(title);
++  std::vector<std::string> groups;
++  if (file_types && type != SELECT_SAVEAS_FILE) {
++    for (const auto& group : file_types->extensions) {
++      if (!group.empty()) {
++        groups.push_back(base::JoinString(group, ","));
++      }
++    }
++  }
++  std::vector<const char*> group_ptrs;
++  for (const auto& g : groups) {
++    group_ptrs.push_back(g.c_str());
++  }
++
++  hn_file_request request = {};
++  request.struct_size = sizeof(request);
++  request.kind = ToKind(type);
++  request.title = title_utf8.empty() ? nullptr : title_utf8.c_str();
++  request.default_path = path.empty() ? nullptr : path.value().c_str();
++  request.ext_groups = group_ptrs.empty() ? nullptr : group_ptrs.data();
++  request.ext_group_count = static_cast<int>(group_ptrs.size());
++  request.parent_hint = HN_PARENT_NONE;
++
++  auto* pending = new Pending{scoped_refptr<SelectFileDialogHaiku>(this),
++                              base::SequencedTaskRunner::GetCurrentDefault()};
++  uint64_t id = api_->file_panel_show(&request, &OnPanelDone, pending);
++  if (!id) {
++    // Not accepted (be_app not up yet): the callback will never run.
++    delete pending;
++    LOG(WARNING) << "Haiku file panel not available yet";
++    CancelSoon();
++    return;
++  }
++  running_[id] = owning_window;
++  info_[id] = RequestInfo{type, file_type_index, default_extension};
++}
++
++// static
++void SelectFileDialogHaiku::OnPanelDone(void* ctx,
++                                        const hn_file_result* result) {
++  std::unique_ptr<Pending> pending(static_cast<Pending*>(ctx));
++  std::vector<std::string> paths;
++  if (result->status == HN_OK && result->paths && result->path_count > 0) {
++    // SAFETY: the shim's contract (haiku_native_api.h) is that |paths| has
++    // |path_count| entries, valid during this callback.
++    auto in = UNSAFE_BUFFERS(
++        base::span(result->paths, static_cast<size_t>(result->path_count)));
++    for (const char* p : in) {
++      if (p) {
++        paths.emplace_back(p);
++      }
++    }
++  }
++  pending->task_runner->PostTask(
++      FROM_HERE,
++      base::BindOnce(&SelectFileDialogHaiku::Complete,
++                     std::move(pending->dialog), result->id, result->status,
++                     std::move(paths)));
++}
++
++void SelectFileDialogHaiku::Complete(uint64_t id,
++                                     int status,
++                                     std::vector<std::string> paths) {
++  RequestInfo info{SELECT_OPEN_FILE, 0, {}};
++  if (id) {
++    running_.erase(id);
++    auto it = info_.find(id);
++    if (it != info_.end()) {
++      info = std::move(it->second);
++      info_.erase(it);
++    }
++  }
++  if (!listener_) {
++    return;
++  }
++  if (status != HN_OK || paths.empty()) {
++    if (status == HN_ERROR) {
++      LOG(WARNING) << "Haiku file panel failed";
++    }
++    listener_->FileSelectionCanceled();
++    return;
++  }
++
++  if (info.type == SELECT_OPEN_MULTI_FILE) {
++    std::vector<SelectedFileInfo> files;
++    for (const auto& p : paths) {
++      files.emplace_back(base::FilePath(p));
++    }
++    LastOpenedDir() = files.front().file_path.DirName();
++    listener_->MultiFilesSelected(files);
++    return;
++  }
++
++  base::FilePath path(paths.front());
++  if (info.type == SELECT_SAVEAS_FILE) {
++    if (path.Extension().empty() && !info.default_extension.empty()) {
++      path = path.AddExtension(info.default_extension);
++    }
++    LastSavedDir() = path.DirName();
++  } else if (info.type == SELECT_OPEN_FILE) {
++    LastOpenedDir() = path.DirName();
++  } else {
++    LastOpenedDir() = path;
++  }
++  // One combined filter: the type the caller asked for is the one in effect.
++  listener_->FileSelected(SelectedFileInfo(path), info.file_type_index);
++}
++
++}  // namespace ui
+diff --git a/ui/shell_dialogs/select_file_dialog_haiku.h b/ui/shell_dialogs/select_file_dialog_haiku.h
+new file mode 100644
+index 00000000000..fe4b9ec0288
+--- /dev/null
++++ b/ui/shell_dialogs/select_file_dialog_haiku.h
+@@ -0,0 +1,78 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_SHELL_DIALOGS_SELECT_FILE_DIALOG_HAIKU_H_
++#define UI_SHELL_DIALOGS_SELECT_FILE_DIALOG_HAIKU_H_
++
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/memory/raw_ptr.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/shell_dialogs/select_file_dialog.h"
++#include "ui/shell_dialogs/shell_dialogs_export.h"
++
++namespace ui {
++
++// Native Haiku file panels (BFilePanel) through the Haiku-native shim
++// (ui/haiku_native). Every BeAPI object lives in the shim; this class only
++// maps Chromium's request to hn_file_request and the result back. Without the
++// shim every request is cancelled asynchronously (stage 6.1 behaviour, but no
++// null dialog for callers that do not expect one).
++class SHELL_DIALOGS_EXPORT SelectFileDialogHaiku : public SelectFileDialog {
++ public:
++  SelectFileDialogHaiku(Listener* listener,
++                        std::unique_ptr<SelectFilePolicy> policy);
++
++  SelectFileDialogHaiku(const SelectFileDialogHaiku&) = delete;
++  SelectFileDialogHaiku& operator=(const SelectFileDialogHaiku&) = delete;
++
++  // BaseShellDialog:
++  bool IsRunning(gfx::NativeWindow parent_window) const override;
++  void ListenerDestroyed() override;
++
++ protected:
++  ~SelectFileDialogHaiku() override;
++
++  // SelectFileDialog:
++  void SelectFileImpl(Type type,
++                      const std::u16string& title,
++                      const base::FilePath& default_path,
++                      const FileTypeInfo* file_types,
++                      int file_type_index,
++                      const base::FilePath::StringType& default_extension,
++                      gfx::NativeWindow owning_window,
++                      const GURL* caller) override;
++  bool HasMultipleFileTypeChoicesImpl() override;
++
++ private:
++  struct Pending;
++
++  // Shim thread.
++  static void OnPanelDone(void* ctx, const hn_file_result* result);
++
++  // UI thread.
++  void Complete(uint64_t id, int status, std::vector<std::string> paths);
++  void CancelSoon();
++
++  raw_ptr<const hn_api> api_;
++  bool has_multiple_file_type_choices_ = false;
++  // Requests whose panel is open, with the window they belong to.
++  std::map<uint64_t, gfx::NativeWindow> running_;
++  // Per-request data needed when the result arrives (keyed like running_).
++  struct RequestInfo {
++    Type type;
++    int file_type_index;
++    base::FilePath::StringType default_extension;
++  };
++  std::map<uint64_t, RequestInfo> info_;
++};
++
++}  // namespace ui
++
++#endif  // UI_SHELL_DIALOGS_SELECT_FILE_DIALOG_HAIKU_H_
+diff --git a/ui/shell_dialogs/shell_dialog_haiku.cc b/ui/shell_dialogs/shell_dialog_haiku.cc
+new file mode 100644
+index 00000000000..fe4e2b0d583
+--- /dev/null
++++ b/ui/shell_dialogs/shell_dialog_haiku.cc
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/shell_dialogs/select_file_dialog_haiku.h"
++#include "ui/shell_dialogs/select_file_policy.h"
++
++namespace ui {
++
++SelectFileDialog* CreateSelectFileDialog(
++    SelectFileDialog::Listener* listener,
++    std::unique_ptr<SelectFilePolicy> policy) {
++  return new SelectFileDialogHaiku(listener, std::move(policy));
++}
++
++}  // namespace ui
+-- 
+2.53.0
+

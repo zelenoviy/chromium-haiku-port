@@ -1,0 +1,131 @@
+From 04470b13b4d86f86c0db54e9e8cd328d702a87a5 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 04:34:49 +0700
+Subject: [PATCH 040/129] Haiku: platform arms in components pulled in by
+ content_shell (variations, flags, content_settings, sync, trusted_vault,
+ feature_engagement, signin) (step 4.1)
+
+(cherry picked from commit 6db3e5b70c3e53bc77ec914fcc0cc5d3fbcff84d)
+---
+ .../content_settings/core/browser/website_settings_registry.cc | 3 ++-
+ components/feature_engagement/public/feature_constants.cc      | 3 ++-
+ components/feature_engagement/public/feature_constants.h       | 3 ++-
+ .../identity_manager/profile_oauth2_token_service_builder.cc   | 1 +
+ components/sync_device_info/local_device_info_util.cc          | 3 +++
+ components/trusted_vault/trusted_vault_connection_impl.cc      | 3 +++
+ components/variations/service/variations_service.cc            | 3 ++-
+ components/webui/flags/flags_state.cc                          | 2 +-
+ 8 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/components/content_settings/core/browser/website_settings_registry.cc b/components/content_settings/core/browser/website_settings_registry.cc
+index f643eee848a..d2f0b4a060a 100644
+--- a/components/content_settings/core/browser/website_settings_registry.cc
++++ b/components/content_settings/core/browser/website_settings_registry.cc
+@@ -66,7 +66,8 @@ const WebsiteSettingsInfo* WebsiteSettingsRegistry::Register(
+ #if BUILDFLAG(IS_WIN)
+   if (!(platform & PLATFORM_WINDOWS))
+     return nullptr;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
++  // Haiku gets the desktop (Linux) set of settings.
+   if (!(platform & PLATFORM_LINUX))
+     return nullptr;
+ #elif BUILDFLAG(IS_MAC)
+diff --git a/components/feature_engagement/public/feature_constants.cc b/components/feature_engagement/public/feature_constants.cc
+index 8307d3d7e20..1084ec46b99 100644
+--- a/components/feature_engagement/public/feature_constants.cc
++++ b/components/feature_engagement/public/feature_constants.cc
+@@ -1045,7 +1045,8 @@ BASE_FEATURE(kIPHiOSActiveDaysTrackingFeature,
+ #endif  // BUILDFLAG(IS_IOS)
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+ BASE_FEATURE(kIPHAutofillAtMemoryFeature,
+              "IPH_AutofillAtMemory",
+              base::FEATURE_DISABLED_BY_DEFAULT);
+diff --git a/components/feature_engagement/public/feature_constants.h b/components/feature_engagement/public/feature_constants.h
+index 87f63049342..eb11c90d893 100644
+--- a/components/feature_engagement/public/feature_constants.h
++++ b/components/feature_engagement/public/feature_constants.h
+@@ -473,7 +473,8 @@ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHiOSActiveDaysTrackingFeature);
+ #endif  // BUILDFLAG(IS_IOS)
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHAutofillAtMemoryFeature);
+ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHAutofillBnplAffirmOrZipSuggestionFeature);
+ FEATURE_CONSTANTS_DECLARE_FEATURE(
+diff --git a/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc b/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc
+index 0c26172d8a4..a91920ee810 100644
+--- a/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc
++++ b/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc
+@@ -10,6 +10,7 @@
+ #include "build/build_config.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/signin/internal/identity_manager/profile_oauth2_token_service.h"
++#include "components/signin/internal/identity_manager/profile_oauth2_token_service_delegate.h"
+ #include "components/signin/public/base/device_id_helper.h"
+ #include "components/signin/public/base/signin_client.h"
+ #include "components/signin/public/base/signin_switches.h"
+diff --git a/components/sync_device_info/local_device_info_util.cc b/components/sync_device_info/local_device_info_util.cc
+index f57a6f5b1ca..0b48ce9f511 100644
+--- a/components/sync_device_info/local_device_info_util.cc
++++ b/components/sync_device_info/local_device_info_util.cc
+@@ -126,6 +126,9 @@ DeviceInfo::OsType GetLocalDeviceOSType() {
+   return DeviceInfo::OsType::kWindows;
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return DeviceInfo::OsType::kFuchsia;
++#elif BUILDFLAG(IS_HAIKU)
++  // No Haiku OS type; do not claim to be Linux to the sync server.
++  return DeviceInfo::OsType::kUnknown;
+ #else
+ #error Please handle your new device OS here.
+ #endif
+diff --git a/components/trusted_vault/trusted_vault_connection_impl.cc b/components/trusted_vault/trusted_vault_connection_impl.cc
+index a5b4b6bd1b8..5a38fdfcc34 100644
+--- a/components/trusted_vault/trusted_vault_connection_impl.cc
++++ b/components/trusted_vault/trusted_vault_connection_impl.cc
+@@ -125,6 +125,9 @@ GetLocalPhysicalDeviceType() {
+ #elif BUILDFLAG(IS_FUCHSIA)
+   // Not used in Fuchsia.
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_UNKNOWN;
++#elif BUILDFLAG(IS_HAIKU)
++  // No Haiku device type; do not claim to be Linux to the server.
++  return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_UNKNOWN;
+ #else
+ #error Please handle your new device OS here.
+ #endif
+diff --git a/components/variations/service/variations_service.cc b/components/variations/service/variations_service.cc
+index b65a0d35536..27509136b9f 100644
+--- a/components/variations/service/variations_service.cc
++++ b/components/variations/service/variations_service.cc
+@@ -166,7 +166,8 @@ std::string GetPlatformString() {
+                                                   : "android";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "fuchsia";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_BSD) || BUILDFLAG(IS_SOLARIS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_BSD) || BUILDFLAG(IS_SOLARIS) || \
++    BUILDFLAG(IS_HAIKU)
+   // Default BSD and SOLARIS to Linux to not break those builds, although these
+   // platforms are not officially supported by Chrome.
+   return "linux";
+diff --git a/components/webui/flags/flags_state.cc b/components/webui/flags/flags_state.cc
+index a42ceee9769..f0b0fd58215 100644
+--- a/components/webui/flags/flags_state.cc
++++ b/components/webui/flags/flags_state.cc
+@@ -794,7 +794,7 @@ unsigned short FlagsState::GetCurrentPlatform() {
+   return kOsWin;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   return kOsCrOS;
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OPENBSD)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OPENBSD) || BUILDFLAG(IS_HAIKU)
+   return kOsLinux;
+ #elif BUILDFLAG(IS_ANDROID)
+   return kOsAndroid;
+-- 
+2.53.0
+

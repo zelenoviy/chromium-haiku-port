@@ -1,0 +1,19 @@
+# Extra HaikuPorts packages for the Haiku sysroot (make-sysroot.sh). Pinned by file name and SHA-256.
+# kind: devel = extracted into <sysroot>/boot/system (headers, develop/lib links);
+#       runtime = must already be installed in the guest with exactly this hash (its libs come from the guest).
+# Repo: https://eu.hpkg.haiku-os.org/haikuports/master/x86_64/current/packages/<file>
+# kind     file                                       sha256
+runtime    fontconfig-2.18.2-2-x86_64.hpkg            53ad150fcc55095df9da5bab3b62c59b2965b9dd938c5fd96af3bdcae707c6c4
+devel      fontconfig_devel-2.18.2-2-x86_64.hpkg      a63f76d2a8cf4dff9585565b6f96adf4c5aa6bbe154b021e5edc9d460528fac6
+# Wayland stack for stage 5 (ADR-0016 D2): in-process x512 server + patched libwayland (wayland 1.21.0~git is the x512 fork).
+# These are installed in the guest, so their headers, libs and .pc files reach the sysroot through the guest copy; the rows pin
+# the exact versions (make-sysroot.sh fails if the guest differs; tools/guest-install-pinned.sh installs them into a guest).
+runtime    wayland-1.21.0~git-4-x86_64.hpkg           4fc7cfa39ed25a79dcd88e5119f24c47ec122194ab1a24b6c162ecc3d298a523
+runtime    wayland_devel-1.21.0~git-4-x86_64.hpkg     811fb4838c1ade764c996debc9eef03a565bef5f56ad4a26ecfcf5bc24b4a48e
+runtime    wayland_protocols-1.49-1-any.hpkg          ca39a07af51d50a3097e96ca15a9b8d7302d7a920c341c07910f757ed14ea21d
+runtime    wayland_server-0.1.20251004-1-x86_64.hpkg  d00d4410f18c140a9ea9bb7e9a544b82a07260274cffad869db65421fdf1c3c0
+runtime    libxkbcommon-1.13.2-1-x86_64.hpkg          43e3f19f563592af5ab9eab7b71ccb16ac34c20a84b67afa58490b4e1728375d
+runtime    libxkbcommon_devel-1.13.2-1-x86_64.hpkg    9a82578a1f0fb4b29267b0047f7cea444c3e705c6fcc3538b53e774f8cd81e22
+runtime    libffi-3.4.6-1-x86_64.hpkg                 9f3788e433701498e4409f2d7e2f8aec38d608af05b8391a79947145ab576685
+runtime    libffi_devel-3.4.6-1-x86_64.hpkg           162165235ff6cb2c5b74d0955d9117152587ad441bd949d1d519ecfd73ae4f89
+runtime    xkeyboard_config-2.41-1-x86_64.hpkg        6206bf0c08840873d9912bcb74cc16bf5811527c992349f8b30cd5cf3e495f05

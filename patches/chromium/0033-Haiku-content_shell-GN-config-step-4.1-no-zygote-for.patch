@@ -1,0 +1,188 @@
+From dceede52823b9150c550d12113086fcd8c2f76c7 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 02:45:18 +0700
+Subject: [PATCH 033/129] Haiku: content_shell GN config (step 4.1): no zygote
+ (fork+exec), mojom is_haiku feature, no ALSA/PulseAudio, no crashpad in
+ content_shell (like Fuchsia), tools/haiku_stage4 root group
+
+(cherry picked from commit df0e5d3398d0cf16c12bfa66219717a0eda0391f)
+---
+ content/public/common/zygote/features.gni |  4 +++-
+ content/shell/BUILD.gn                    | 15 +++++++++++++--
+ content/shell/app/shell_main_delegate.cc  | 12 ++++++++----
+ media/media_options.gni                   |  6 ++++--
+ mojo/public/tools/bindings/mojom.gni      |  3 +++
+ tools/haiku_stage4/BUILD.gn               | 14 ++++++++++++++
+ 6 files changed, 45 insertions(+), 9 deletions(-)
+ create mode 100644 tools/haiku_stage4/BUILD.gn
+
+diff --git a/content/public/common/zygote/features.gni b/content/public/common/zygote/features.gni
+index 5f8775d5780..97e18b534d9 100644
+--- a/content/public/common/zygote/features.gni
++++ b/content/public/common/zygote/features.gni
+@@ -2,4 +2,6 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-use_zygote = is_posix && !is_android && !is_apple
++# Haiku: no zygote, children are started with fork+exec (base::LaunchProcess), as on the BSDs.
++use_zygote = is_posix && !is_android && !is_apple && !is_haiku
++
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 1afecb8edd1..26a66aa21bb 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -90,6 +90,15 @@ static_library("content_shell_app") {
+     "app/shell_main_delegate.cc",
+     "app/shell_main_delegate.h",
+   ]
++  if (is_haiku) {
++    # Haiku: no crashpad port yet, crash reporting is left out like on Fuchsia.
++    sources -= [
++      "app/shell_crash_reporter_client.cc",
++      "app/shell_crash_reporter_client.h",
++    ]
++  }
++
++
+   deps = [
+     ":content_shell_lib",
+     "//components/crash/core/common:crash_key",
+@@ -105,12 +114,13 @@ static_library("content_shell_app") {
+       "//ui/native_theme",
+     ]
+   }
+-  if (!is_fuchsia) {
++  if (!is_fuchsia && !is_haiku) {
+     deps += [
+       "//components/crash/core/app",
+       "//components/crash/core/app:test_support",
+     ]
+   }
++
+   if (is_apple) {
+     sources += [
+       "app/paths_apple.h",
+@@ -390,13 +400,14 @@ static_library("content_shell_lib") {
+       "browser/fuchsia_view_presenter.h",
+     ]
+     deps += [ "//third_party/fuchsia-sdk/sdk/fidl/fuchsia.element:fuchsia.element_hlcpp" ]
+-  } else {
++  } else if (!is_haiku) {
+     deps += [
+       "//components/crash/content/browser",
+       "//components/crash/core/app",
+     ]
+   }
+ 
++
+   if (enable_plugins) {
+     sources += [
+       "browser/shell_plugin_service_filter.cc",
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+index b7c740fa457..5216c483b47 100644
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -32,7 +32,10 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/main_function_params.h"
+ #include "content/public/common/url_constants.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "content/shell/app/shell_crash_reporter_client.h"
++#endif
++
+ #include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/common/shell_content_client.h"
+ #include "content/shell/common/shell_paths.h"
+@@ -57,7 +60,7 @@
+ #include "content/shell/android/shell_descriptors.h"
+ #endif
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+ #include "components/crash/core/app/crashpad.h"  // nogncheck
+ #endif
+ 
+@@ -104,7 +107,7 @@ enum class LoggingDest {
+ #endif
+ };
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+ content::ShellCrashReporterClient& GetShellCrashReporterClient() {
+   static base::NoDestructor<content::ShellCrashReporterClient>
+       shell_crash_client;
+@@ -295,7 +298,8 @@ void ShellMainDelegate::PreSandboxStartup() {
+ // Disable platform crash handling and initialize the crash reporter, if
+ // requested.
+ // TODO(crbug.com/40188745): Implement crash reporter integration for Fuchsia.
+-#if !BUILDFLAG(IS_FUCHSIA)
++// Haiku: no crashpad port yet.
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kEnableCrashReporter)) {
+     std::string process_type =
+@@ -311,7 +315,7 @@ void ShellMainDelegate::PreSandboxStartup() {
+ #endif
+     }
+   }
+-#endif  // !BUILDFLAG(IS_FUCHSIA)
++#endif  // !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+ 
+   crash_reporter::InitializeCrashKeys();
+ 
+diff --git a/media/media_options.gni b/media/media_options.gni
+index 4c6d6e79aed..96b141af59e 100644
+--- a/media/media_options.gni
++++ b/media/media_options.gni
+@@ -228,8 +228,10 @@ declare_args() {
+   #
+   # TODO(crbug.com/1336055): Remove legacy target_cpu hack used for targeting
+   # desktop Chromecast builds.
+-  if (is_posix && !is_android && !is_apple &&
+-      (!is_castos || (target_cpu == "x86" || target_cpu == "x64"))) {
++  # Haiku is POSIX but has neither ALSA nor PulseAudio (its audio is the Media Kit).
++  if (is_posix && !is_android && !is_apple && !is_haiku &&
++      (!is_castos
++ || (target_cpu == "x86" || target_cpu == "x64"))) {
+     use_alsa = true
+ 
+     # Pulse is not supported on Chromecast platforms.
+diff --git a/mojo/public/tools/bindings/mojom.gni b/mojo/public/tools/bindings/mojom.gni
+index a05e25c1e56..482dd8bcf2f 100644
+--- a/mojo/public/tools/bindings/mojom.gni
++++ b/mojo/public/tools/bindings/mojom.gni
+@@ -758,7 +758,10 @@ template("mojom") {
+       enabled_features += [ "is_chromeos" ]
+     } else if (is_fuchsia) {
+       enabled_features += [ "is_fuchsia" ]
++    } else if (is_haiku) {
++      enabled_features += [ "is_haiku" ]
+     } else if (is_ios) {
++
+       enabled_features += [ "is_ios" ]
+     } else if (is_linux) {
+       enabled_features += [ "is_linux" ]
+diff --git a/tools/haiku_stage4/BUILD.gn b/tools/haiku_stage4/BUILD.gn
+new file mode 100644
+index 00000000000..2e452a526b5
+--- /dev/null
++++ b/tools/haiku_stage4/BUILD.gn
+@@ -0,0 +1,14 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++# Root group for the Haiku stage 4 build (content_shell, headless Ozone).
++# gn gen --root-target=//tools/haiku_stage4 --root-pattern=//tools/haiku_stage4
++# defines only these targets and their deps, so //chrome is not loaded.
++group("haiku_stage4") {
++  testonly = true
++  deps = [
++    "//content/shell:content_shell",
++    "//tools/haiku_stage3",
++  ]
++}
+-- 
+2.53.0
+

@@ -1,0 +1,36 @@
+From e409ed4609ce4a258be4c92d5c1dd23abfc20aa8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 15:15:24 +0700
+Subject: [PATCH 101/129] Haiku: Material caption buttons in Chrome's own frame
+
+With browser.custom_chrome_frame the minimize/maximize/close buttons were the
+small classic image buttons pinned to the top edge of the window (the
+GetFrameButtonStyle() branch is #if IS_LINUX only, so Haiku fell to
+kImageButton). Use kMdButton like Linux: full-height buttons centred in the
+tab strip row.
+
+Informed by FreeBSD ports www/chromium (opaque_browser_frame_view.cc:
+IS_BSD returns kMdButton).
+---
+ chrome/browser/ui/views/frame/opaque_browser_frame_view.cc | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc b/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc
+index f826f627b27..ac1de80cbcb 100644
+--- a/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc
++++ b/chrome/browser/ui/views/frame/opaque_browser_frame_view.cc
+@@ -596,7 +596,10 @@ bool OpaqueBrowserFrameView::IsFrameCondensed() const {
+ 
+ OpaqueBrowserFrameView::FrameButtonStyle
+ OpaqueBrowserFrameView::GetFrameButtonStyle() const {
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
++  // Haiku draws the frame itself like Linux without a GTK/Qt theme: the
++  // full-height Material buttons, not the small classic images pinned to the
++  // top edge of the window (FreeBSD does the same for IS_BSD).
+   return FrameButtonStyle::kMdButton;
+ #else
+   return FrameButtonStyle::kImageButton;
+-- 
+2.53.0
+

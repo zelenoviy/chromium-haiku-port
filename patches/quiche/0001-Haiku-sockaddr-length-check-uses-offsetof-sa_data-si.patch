@@ -1,0 +1,38 @@
+From 7d9c2391157412666f352420bd8971cc9c3f2bd4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 00:04:05 +0700
+Subject: [PATCH] Haiku: sockaddr length check uses offsetof(sa_data);
+ sizeof(sockaddr)==sizeof(sockaddr_in) there
+
+(cherry picked from commit 0354b954b0323c139ccd23351ed03b6ebf60dc23)
+---
+ quiche/common/quiche_socket_address.cc | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/quiche/common/quiche_socket_address.cc b/quiche/common/quiche_socket_address.cc
+index b615007cf..ffe552bae 100644
+--- a/quiche/common/quiche_socket_address.cc
++++ b/quiche/common/quiche_socket_address.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "quiche/common/quiche_socket_address.h"
+ 
++#include <cstddef>
+ #include <cstring>
+ #include <limits>
+ #include <string>
+@@ -60,7 +61,10 @@ QuicheSocketAddress::QuicheSocketAddress(const sockaddr* saddr, socklen_t len) {
+   sockaddr_storage storage;
+   static_assert(std::numeric_limits<socklen_t>::max() >= sizeof(storage),
+                 "Cannot cast sizeof(storage) to socklen_t as it does not fit");
+-  if (len < static_cast<socklen_t>(sizeof(sockaddr)) ||
++  // Only the family field has to be readable here; the per-family checks below
++  // give the real minimum. sizeof(sockaddr) is not a lower bound: Haiku's
++  // struct sockaddr (32 bytes) is larger than sockaddr_in6 (28 bytes).
++  if (len < static_cast<socklen_t>(offsetof(sockaddr, sa_data)) ||
+       (saddr->sa_family == AF_INET &&
+        len < static_cast<socklen_t>(sizeof(sockaddr_in))) ||
+       (saddr->sa_family == AF_INET6 &&
+-- 
+2.53.0
+

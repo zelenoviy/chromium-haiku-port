@@ -1,0 +1,49 @@
+From 2dc74195b2393d9a7ad53f0785d083d57bae6637 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 23:45:53 +0700
+Subject: [PATCH 105/129] Haiku: report the signal number as the exit code of a
+ signalled child
+
+Haiku's <sys/wait.h> keeps the terminating signal in bits 8-15 of the wait
+status (WTERMSIG(s) = (s >> 8) & 0xff), where Linux keeps it in bits 0-6.
+GetTerminationStatusImpl() returns the raw status as |exit_code|, and the
+sad tab prints it through content::CrashExitCodeToString(), so a renderer
+killed by SIGILL showed "Error code: 1024" (SIGSEGV: 2816) instead of 4
+(11) as on Linux. The termination status itself was already right, since
+the WIFSIGNALED/WTERMSIG macros decode Haiku's layout.
+
+For a signalled child on Haiku, return WTERMSIG(status). Exit codes are
+already in the low byte (WEXITSTATUS(s) = s & 0xff), so they are unchanged.
+
+Based on: nothing (own code).
+Informed by: Haiku headers/posix/sys/wait.h. FreeBSD ports www/chromium,
+R Chromium (Renku) and qtwebengine-haiku have no change here (BSD uses the
+Linux layout; the Haiku ports did not touch it).
+---
+ base/process/kill_posix.cc | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/base/process/kill_posix.cc b/base/process/kill_posix.cc
+index 846605f5028..e042a404958 100644
+--- a/base/process/kill_posix.cc
++++ b/base/process/kill_posix.cc
+@@ -41,6 +41,16 @@ TerminationStatus GetTerminationStatusImpl(ProcessHandle handle,
+   }
+ 
+   *exit_code = status;
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku keeps the signal number in bits 8-15 of the wait status
++  // (<sys/wait.h>: WTERMSIG(s) = (s >> 8) & 0xff), Linux in bits 0-6. Callers
++  // show |exit_code| as is (sad tab "Error code", content::CrashExitCodeToString)
++  // and compare it with signal numbers, so report the signal itself, as Linux
++  // does for a signalled child. Exit codes are already in the low byte.
++  if (WIFSIGNALED(status)) {
++    *exit_code = WTERMSIG(status);
++  }
++#endif
+ 
+   if (WIFSIGNALED(status)) {
+     switch (WTERMSIG(status)) {
+-- 
+2.53.0
+

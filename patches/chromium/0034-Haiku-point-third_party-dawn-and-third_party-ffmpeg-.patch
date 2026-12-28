@@ -1,0 +1,29 @@
+From 87ab502ef0341408ae187145474dc194454bb935 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 02:45:19 +0700
+Subject: [PATCH 034/129] Haiku: point third_party/dawn and third_party/ffmpeg
+ at their haiku-port branches (local gitlinks)
+
+(cherry picked from commit f8fc1e2508297c60666ccfc55bcbe0c159b24197)
+---
+ third_party/dawn   | 2 +-
+ third_party/ffmpeg | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/third_party/dawn b/third_party/dawn
+index 0538bada48b..7d73b2b1f4d 160000
+--- a/third_party/dawn
++++ b/third_party/dawn
+@@ -1 +1 @@
+-Subproject commit 0538bada48babf48af3401c0a34706536fd46a3d
++Subproject commit 7d73b2b1f4d3508eee088bdf378a1da8fc0a4be8
+diff --git a/third_party/ffmpeg b/third_party/ffmpeg
+index 69fcec9338c..db24090adf7 160000
+--- a/third_party/ffmpeg
++++ b/third_party/ffmpeg
+@@ -1 +1 @@
+-Subproject commit 69fcec9338cdd9f1c48ee80851c2edbb337328b7
++Subproject commit db24090adf7e43d02e4df8bf4cd754f4d728e967
+-- 
+2.53.0
+

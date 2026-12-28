@@ -1,0 +1,271 @@
+From d51a7502bcb7b7f8d8fe1964c7a30f1c8e3d3117 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 22:52:06 +0700
+Subject: [PATCH 126/129] haiku-native: reattach torn-off tabs, show split view
+ drop zones, keep nested menus open until release
+
+GetLocalProcessWidgetAtPoint dropped the result when the topmost window at
+the point was the dragged window itself, so a torn-off tab window, which
+follows the pointer, hid the window underneath. Tab reattach and the split
+view drop zones never saw the target window. Search skips ignored windows
+and walks an explicit stacking order instead of creation order.
+
+In nested menus Haiku delivered a press over a submenu twice, and the copy
+that reached the parent menu closed the whole chain on mouse down. Pointer
+events over a submenu are passed to the submenu, the duplicate copy is
+dropped, and a capture move inside the same menu chain no longer reports
+capture loss to the parent menu.
+---
+ ui/ozone/platform/haiku/haiku_screen.cc |  13 ++-
+ ui/ozone/platform/haiku/haiku_window.cc | 109 +++++++++++++++++++++---
+ ui/ozone/platform/haiku/haiku_window.h  |  11 ++-
+ 3 files changed, 118 insertions(+), 15 deletions(-)
+
+diff --git a/ui/ozone/platform/haiku/haiku_screen.cc b/ui/ozone/platform/haiku/haiku_screen.cc
+index 45f54059781..a5365b576da 100644
+--- a/ui/ozone/platform/haiku/haiku_screen.cc
++++ b/ui/ozone/platform/haiku/haiku_screen.cc
+@@ -228,10 +228,17 @@ gfx::AcceleratedWidget HaikuScreen::GetLocalProcessWidgetAtPoint(
+   // whether the tab stays in its strip. The default implementation returns
+   // no window, so every tab drag looked like it left the strip and tore the
+   // tab off into a new window.
+-  gfx::AcceleratedWidget widget = GetAcceleratedWidgetAtScreenPoint(point);
+-  if (widget == gfx::kNullAcceleratedWidget || ignore.contains(widget))
++  // Skip the ignored windows (the dragged one) while searching, instead of
++  // dropping the result when the topmost window is ignored. Otherwise a
++  // torn-off tab window, which follows the pointer and covers the point,
++  // hid the window underneath, so the tab could never be reattached and the
++  // split view drop zones never appeared.
++  gfx::Point px(static_cast<int>(std::lround(point.x() * scale_)),
++                static_cast<int>(std::lround(point.y() * scale_)));
++  if (!window_manager_)
+     return gfx::kNullAcceleratedWidget;
+-  return widget;
++  HaikuWindow* window = window_manager_->WindowAtScreenPx(px, ignore);
++  return window ? window->widget() : gfx::kNullAcceleratedWidget;
+ }
+ 
+ display::Display HaikuScreen::GetDisplayNearestPoint(
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 2767e4af9d4..825412110f1 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -150,12 +150,20 @@ gfx::AcceleratedWidget HaikuWindowManager::AllocateWidget() {
+ void HaikuWindowManager::Register(gfx::AcceleratedWidget id,
+                                   HaikuWindow* window) {
+   windows_[id] = window;
++  // A newly created window is placed on top by Haiku.
++  RaiseInStacking(id);
++}
++
++void HaikuWindowManager::RaiseInStacking(gfx::AcceleratedWidget id) {
++  std::erase(stacking_, id);
++  stacking_.push_back(id);
+ }
+ 
+ void HaikuWindowManager::Unregister(gfx::AcceleratedWidget id) {
+   auto it = windows_.find(id);
+   if (it != windows_.end())
+     windows_.erase(it);
++  std::erase(stacking_, id);
+ }
+ 
+ HaikuWindow* HaikuWindowManager::Find(gfx::AcceleratedWidget id) const {
+@@ -165,15 +173,28 @@ HaikuWindow* HaikuWindowManager::Find(gfx::AcceleratedWidget id) const {
+ 
+ HaikuWindow* HaikuWindowManager::WindowAtScreenPx(
+     const gfx::Point& point_px) const {
+-  HaikuWindow* found = nullptr;
+-  for (const auto& entry : windows_) {
+-    HaikuWindow* window = entry.second;
+-    if (window && window->IsVisible() &&
+-        window->GetBoundsInPixels().Contains(point_px)) {
+-      found = window;
++  return WindowAtScreenPx(point_px, {});
++}
++
++HaikuWindow* HaikuWindowManager::WindowAtScreenPx(
++    const gfx::Point& point_px,
++    const std::set<gfx::AcceleratedWidget>& ignore) const {
++  // Walk the windows from top to bottom in stacking order and return the first
++  // visible, non-ignored one that contains the point. Callers that want the
++  // window underneath a dragged window (a torn-off tab follows the pointer and
++  // covers the point) pass the dragged window in |ignore|.
++  //
++  // Creation order is not the stacking order: a window clicked or activated
++  // later is raised above newer windows.
++  for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it) {
++    HaikuWindow* window = Find(*it);
++    if (!window || !window->IsVisible() || ignore.contains(*it) ||
++        !window->GetBoundsInPixels().Contains(point_px)) {
++      continue;
+     }
++    return window;
+   }
+-  return found;
++  return nullptr;
+ }
+ 
+ void HaikuWindowManager::SetCaret(gfx::AcceleratedWidget widget,
+@@ -187,8 +208,16 @@ void HaikuWindowManager::SetCaptureWindow(HaikuWindow* window) {
+     return;
+   HaikuWindow* previous = capture_;
+   capture_ = window;
+-  if (previous)
+-    previous->ForceReleaseCapture(false);
++  if (previous) {
++    // A submenu that is pressed takes the mouse capture from its parent menu.
++    // The capture only moved to another popup of the same menu chain, so the
++    // parent menu must not be told that it lost the mouse: MenuHost closes the
++    // whole menu on capture loss, which closed the chain on mouse down in a
++    // submenu before the release that activates the submenu item.
++    bool moved_within_chain =
++        window && popups_.IsDescendant(window->widget(), previous->widget());
++    previous->ForceReleaseCapture(false, /*notify=*/!moved_within_chain);
++  }
+ }
+ 
+ void HaikuWindowManager::NoteCaptureLost(HaikuWindow* window) {
+@@ -222,6 +251,8 @@ void HaikuWindowManager::DismissTransientChildren(
+ void HaikuWindowManager::OnWindowActivation(HaikuWindow* window, bool active) {
+   if (active) {
+     active_widget_ = window->widget();
++    // Haiku raises a window when it is activated, so it becomes the topmost.
++    RaiseInStacking(window->widget());
+     return;
+   }
+   if (active_widget_ == window->widget())
+@@ -333,6 +364,61 @@ void HaikuWindowManager::Dispatch(
+   HaikuWindow* window = Find(event.window_id);
+   if (!window)
+     return;
++  // While a menu holds the mouse, Haiku keeps sending the pointer events to
++  // the menu's view, also when the pointer is over a submenu that belongs to
++  // the same menu chain. Those events then carry coordinates relative to the
++  // menu, so a move over a submenu item looked like a move over the item of
++  // the parent menu underneath (which closed the submenu), and a press there
++  // was treated as a press outside the menu and closed the whole chain before
++  // the release that activates the submenu item. Pass such events on to the
++  // deepest popup of the chain that is under the pointer, with coordinates
++  // relative to that popup.
++  if ((event.kind == HN_WINDOW_EVENT_POINTER ||
++       event.kind == HN_WINDOW_EVENT_WHEEL) &&
++      capture_ && capture_ == window) {
++    gfx::Point screen(window->GetBoundsInPixels().x() + event.x,
++                      window->GetBoundsInPixels().y() + event.y);
++    HaikuWindow* target = nullptr;
++    for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
++      HaikuWindow* candidate = it->second;
++      if (!candidate || candidate == window || !candidate->IsVisible() ||
++          !candidate->GetBoundsInPixels().Contains(screen) ||
++          !popups_.IsDescendant(candidate->widget(), window->widget())) {
++        continue;
++      }
++      target = candidate;
++      break;
++    }
++    if (target) {
++      hn_window_event redirected = event;
++      redirected.window_id = target->widget();
++      redirected.x = screen.x() - target->GetBoundsInPixels().x();
++      redirected.y = screen.y() - target->GetBoundsInPixels().y();
++      redirected.transit = 1;
++      target->OnShimEvent(redirected, text, parts, paths);
++      return;
++    }
++  }
++  // A press over a submenu is delivered twice by Haiku: first to the submenu
++  // under the pointer, then to the parent menu, which holds the pointer event
++  // mask because it has capture. The submenu takes capture on its press, so by
++  // the time the copy reaches the parent menu the capture belongs to the
++  // submenu, and the copy looked like a press on the parent while the submenu
++  // held the mouse: the whole chain closed on mouse down, before the release
++  // that activates the submenu item. Drop pointer events that an ancestor menu
++  // receives while a descendant popup holds capture and the pointer is over
++  // that popup.
++  if ((event.kind == HN_WINDOW_EVENT_POINTER ||
++       event.kind == HN_WINDOW_EVENT_WHEEL) &&
++      capture_ && capture_ != window &&
++      popups_.IsDescendant(capture_->widget(), window->widget())) {
++    gfx::Point screen(window->GetBoundsInPixels().x() + event.x,
++                      window->GetBoundsInPixels().y() + event.y);
++    if (capture_->IsVisible() &&
++        capture_->GetBoundsInPixels().Contains(screen)) {
++      return;
++    }
++  }
+   // Haiku delivers a press to the window under the pointer. A menu holds
+   // Chromium capture, but the press on the parent never reaches the menu, so
+   // MenuController would not see it. Drop capture first (MenuHost closes the
+@@ -673,7 +759,7 @@ bool HaikuWindow::HasCapture() const {
+   return capture_;
+ }
+ 
+-void HaikuWindow::ForceReleaseCapture(bool from_shim) {
++void HaikuWindow::ForceReleaseCapture(bool from_shim, bool notify) {
+   if (!capture_)
+     return;
+   capture_ = false;
+@@ -683,7 +769,8 @@ void HaikuWindow::ForceReleaseCapture(bool from_shim) {
+     if (const hn_window_api* api = WindowApi())
+       api->window_set_capture(widget_, 0);
+   }
+-  delegate_->OnLostCapture();
++  if (notify)
++    delegate_->OnLostCapture();
+ }
+ 
+ void HaikuWindow::RememberRestoredBounds() {
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index 2ef700eceef..9f0081c4e76 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -6,6 +6,7 @@
+ #define UI_OZONE_PLATFORM_HAIKU_HAIKU_WINDOW_H_
+ 
+ #include <map>
++#include <set>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -58,6 +59,9 @@ class HaikuWindowManager {
+   void Unregister(gfx::AcceleratedWidget id);
+   HaikuWindow* Find(gfx::AcceleratedWidget id) const;
+   HaikuWindow* WindowAtScreenPx(const gfx::Point& point_px) const;
++  HaikuWindow* WindowAtScreenPx(
++      const gfx::Point& point_px,
++      const std::set<gfx::AcceleratedWidget>& ignore) const;
+   void SetCaret(gfx::AcceleratedWidget widget, const gfx::Rect& caret_screen);
+ 
+   // Moves capture to |window|. The previous owner gets OnLostCapture.
+@@ -67,6 +71,8 @@ class HaikuWindowManager {
+ 
+   void TrackWindow(HaikuWindow* window);
+   void UntrackWindow(gfx::AcceleratedWidget id);
++  // Moves |id| to the top of the stacking order.
++  void RaiseInStacking(gfx::AcceleratedWidget id);
+   const HaikuPopupGraph& popups() const { return popups_; }
+ 
+   // Close transient descendants of |parent|, deepest first. Modal dialogs stay.
+@@ -107,6 +113,9 @@ class HaikuWindowManager {
+   gfx::Size screen_size_;
+   uint32_t next_widget_ = 1;
+   std::map<gfx::AcceleratedWidget, raw_ptr<HaikuWindow>> windows_;
++  // Window ids from bottom to top, as Haiku stacks them: a new window goes on
++  // top, and an activated window is raised to the top.
++  std::vector<gfx::AcceleratedWidget> stacking_;
+   raw_ptr<HaikuWindow> capture_ = nullptr;
+   HaikuPopupGraph popups_;
+   gfx::AcceleratedWidget active_widget_ = gfx::kNullAcceleratedWidget;
+@@ -222,7 +231,7 @@ class HaikuWindow : public PlatformWindow,
+   bool IsClientControlledWindowMovementSupported() const override;
+ 
+   // Another window took capture, or the shim reported it lost.
+-  void ForceReleaseCapture(bool from_shim);
++  void ForceReleaseCapture(bool from_shim, bool notify = true);
+ 
+   gfx::AcceleratedWidget parent_widget() const { return parent_widget_; }
+   uint32_t window_kind() const { return window_kind_; }
+-- 
+2.53.0
+

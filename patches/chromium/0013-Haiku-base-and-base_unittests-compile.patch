@@ -1,0 +1,711 @@
+From 15f6237f8b653195c52c0754b46464b15b7cfe64 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 14:09:59 +0700
+Subject: [PATCH 013/129] Haiku: //base and base_unittests compile
+
+* BUILD.gn: use_epoll on Haiku; Haiku sources process_metrics_haiku.cc,
+  platform_thread_metrics_haiku.cc, debug/elf_reader; Linux-only signal
+  stack copier / ThreadDelegatePosix not built.
+* No sys/syscall.h on Haiku (uses are Linux-only).
+* Thread id = find_thread(); PlatformThreadMetrics::CreateFromId via
+  get_thread_info(); ProcessMetrics via get_team_usage_info() and areas;
+  SystemMemoryInfo via get_system_info().
+* POSIX gaps: ftruncate (64-bit off_t), futimens, CLOCK_MONOTONIC_COARSE,
+  RLIMIT_NICE, SO_PASSCRED/SCM_CREDENTIALS (as on macOS), PF_EXECUTE,
+  kFDDir=/dev/fd, no mincore/mallinfo/setproctitle (stubbed like Fuchsia).
+* Sign/width casts for fsblkcnt_t and socklen_t.
+* Unittests: Haiku expectations for environment_config/process creation
+  time, uc_mcontext.rip, no settimeofday test.
+* perfetto gitlink: vm_test_utils without mincore.
+
+(cherry picked from commit 01e8fbdcda31496a7f53539c48c3f04dddef9a38)
+---
+ base/BUILD.gn                                 | 42 +++++++--
+ base/debug/stack_trace_posix.cc               |  2 +
+ base/files/drive_info_posix.cc                |  4 +
+ base/files/file_posix.cc                      |  5 +-
+ base/logging_unittest.cc                      |  2 +
+ base/memory/platform_shared_memory_region.h   |  2 +-
+ .../platform_shared_memory_region_posix.cc    |  2 +
+ base/posix/can_lower_nice_to.cc               |  5 +
+ base/posix/unix_domain_socket.cc              | 13 ++-
+ base/process/launch_posix.cc                  |  4 +-
+ base/process/process_metrics.h                |  2 +-
+ base/process/process_metrics_haiku.cc         | 91 +++++++++++++++++++
+ base/process/process_metrics_posix.cc         |  5 +-
+ base/process/process_unittest.cc              |  3 +
+ base/process/set_process_title.cc             |  2 +-
+ base/profiler/module_cache_posix.cc           |  5 +
+ base/rand_util_posix.cc                       |  2 +
+ .../condition_variable_unittest.cc            |  2 +-
+ base/system/sys_info_posix.cc                 |  6 +-
+ .../environment_config_unittest.cc            |  5 +-
+ base/threading/platform_thread_metrics.cc     |  2 +-
+ base/threading/platform_thread_metrics.h      |  5 +-
+ .../platform_thread_metrics_haiku.cc          | 26 ++++++
+ base/threading/platform_thread_posix.cc       |  7 ++
+ base/time/time_now_posix.cc                   |  4 +
+ base/trace_event/malloc_dump_provider.cc      |  5 +-
+ base/trace_event/process_memory_dump.cc       |  3 +-
+ 27 files changed, 224 insertions(+), 32 deletions(-)
+ create mode 100644 base/process/process_metrics_haiku.cc
+ create mode 100644 base/threading/platform_thread_metrics_haiku.cc
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 76fb572811d..5997a76012e 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -172,7 +172,8 @@ buildflag_header("ios_cronet_buildflags") {
+   flags = [ "CRONET_BUILD=$is_cronet_build" ]
+ }
+ 
+-use_epoll = is_linux || is_chromeos || is_android
++# Haiku has no epoll; MessagePumpEpoll runs on its poll() path there.
++use_epoll = is_linux || is_chromeos || is_android || is_haiku
+ 
+ generate_allowlist_from_histograms_file("memory_dump_provider_name_variants") {
+   namespace = "trace_event_metrics"
+@@ -1787,6 +1788,24 @@ component("base") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [
++      "debug/elf_reader.cc",
++      "debug/elf_reader.h",
++      "process/process_metrics_haiku.cc",
++      "threading/platform_thread_metrics_haiku.cc",
++    ]
++
++    # Linux-only signal-based stack copier; the POSIX StackSampler returns
++    # nullptr outside ChromeOS anyway.
++    sources -= [
++      "profiler/stack_copier_signal.cc",
++      "profiler/stack_copier_signal.h",
++      "profiler/thread_delegate_posix.cc",
++      "profiler/thread_delegate_posix.h",
++    ]
++  }
++
+   if (is_posix && !is_android) {
+     sources += [ "debug/stack_trace_posix.cc" ]
+   }
+@@ -2465,6 +2484,9 @@ component("base") {
+       "message_loop/message_pump_epoll.cc",
+       "message_loop/message_pump_epoll.h",
+     ]
++    if (is_haiku) {
++      sources += [ "message_loop/epoll_types_haiku.h" ]
++    }
+   }
+ 
+   # Android and MacOS have their own custom shared memory handle
+@@ -4505,14 +4527,16 @@ test("base_unittests") {
+       "posix/unix_domain_socket_unittest.cc",
+     ]
+     if (!is_apple) {
+-      sources += [
+-        "process/internal_linux_unittest.cc",
+-        "process/process_handle_linux_unittest.cc",
+-        "process/process_iterator_linux_unittest.cc",
+-        "profiler/stack_base_address_posix_unittest.cc",
+-        "profiler/stack_copier_signal_unittest.cc",
+-        "profiler/thread_delegate_posix_unittest.cc",
+-      ]
++      sources += [ "profiler/stack_base_address_posix_unittest.cc" ]
++      if (!is_haiku) {
++        sources += [
++          "process/internal_linux_unittest.cc",
++          "process/process_handle_linux_unittest.cc",
++          "process/process_iterator_linux_unittest.cc",
++          "profiler/stack_copier_signal_unittest.cc",
++          "profiler/thread_delegate_posix_unittest.cc",
++        ]
++      }
+     }
+   }
+ 
+diff --git a/base/debug/stack_trace_posix.cc b/base/debug/stack_trace_posix.cc
+index d4b6111077b..efa5d8241f9 100644
+--- a/base/debug/stack_trace_posix.cc
++++ b/base/debug/stack_trace_posix.cc
+@@ -14,7 +14,9 @@
+ #include <string.h>
+ #include <sys/param.h>
+ #include <sys/stat.h>
++#if !defined(__HAIKU__)  // Haiku has no sys/syscall.h; its uses are Linux-only.
+ #include <sys/syscall.h>
++#endif
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+diff --git a/base/files/drive_info_posix.cc b/base/files/drive_info_posix.cc
+index 486f8f93b2e..3bef39481bc 100644
+--- a/base/files/drive_info_posix.cc
++++ b/base/files/drive_info_posix.cc
+@@ -30,6 +30,10 @@ std::optional<DriveInfo> GetFileDriveInfo(const FilePath& file_path) {
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
+   drive_info.has_seek_penalty = false;
+   return drive_info;
++#elif BUILDFLAG(IS_HAIKU)
++  // TODO(haiku): fs_stat_dev() knows B_FS_IS_REMOVABLE; nothing knows seek
++  // penalty. Unknown for now.
++  return std::nullopt;
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   constexpr char kRotationalFormat[] =
+       "/sys/dev/block/%lu:%lu/queue/rotational";
+diff --git a/base/files/file_posix.cc b/base/files/file_posix.cc
+index c0097f4b6e2..c5f82123b9f 100644
+--- a/base/files/file_posix.cc
++++ b/base/files/file_posix.cc
+@@ -96,7 +96,8 @@ bool IsOpenAppend(PlatformFile file) {
+ }
+ 
+ int CallFtruncate(PlatformFile file, int64_t length) {
+-#if BUILDFLAG(IS_BSD) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_BSD) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+   return HANDLE_EINTR(ftruncate(file, length));
+ #else
+   return HANDLE_EINTR(ftruncate64(file, length));
+@@ -104,7 +105,7 @@ int CallFtruncate(PlatformFile file, int64_t length) {
+ }
+ 
+ int CallFutimes(PlatformFile file, const std::array<struct timeval, 2> times) {
+-#ifdef __USE_XOPEN2K8
++#if defined(__USE_XOPEN2K8) || BUILDFLAG(IS_HAIKU)
+   // futimens should be available, but futimes might not be
+   // http://pubs.opengroup.org/onlinepubs/9699919799/
+ 
+diff --git a/base/logging_unittest.cc b/base/logging_unittest.cc
+index b40b0be45a3..692a561470f 100644
+--- a/base/logging_unittest.cc
++++ b/base/logging_unittest.cc
+@@ -627,6 +627,8 @@ void CheckCrashTestSighandler(int, siginfo_t* info, void* context_ptr) {
+   ucontext_t* context = reinterpret_cast<ucontext_t*>(context_ptr);
+ #if defined(ARCH_CPU_X86)
+   crash_addr = static_cast<uintptr_t>(context->uc_mcontext.gregs[REG_EIP]);
++#elif defined(ARCH_CPU_X86_64) && BUILDFLAG(IS_HAIKU)
++  crash_addr = static_cast<uintptr_t>(context->uc_mcontext.rip);
+ #elif defined(ARCH_CPU_X86_64)
+   crash_addr = static_cast<uintptr_t>(context->uc_mcontext.gregs[REG_RIP]);
+ #elif defined(ARCH_CPU_ARMEL)
+diff --git a/base/memory/platform_shared_memory_region.h b/base/memory/platform_shared_memory_region.h
+index 2208550e769..2b4cd05383f 100644
+--- a/base/memory/platform_shared_memory_region.h
++++ b/base/memory/platform_shared_memory_region.h
+@@ -104,7 +104,7 @@ class BASE_EXPORT PlatformSharedMemoryRegion {
+ #if BUILDFLAG(IS_FUCHSIA)
+     kNotVmo,
+ #endif
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+     kFcntlFailed,
+     kReadOnlyFdNotReadOnly,
+     kUnexpectedReadOnlyFd,
+diff --git a/base/memory/platform_shared_memory_region_posix.cc b/base/memory/platform_shared_memory_region_posix.cc
+index d878fd30ef9..a721c94513d 100644
+--- a/base/memory/platform_shared_memory_region_posix.cc
++++ b/base/memory/platform_shared_memory_region_posix.cc
+@@ -6,7 +6,9 @@
+ 
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#if !defined(__HAIKU__)  // Haiku has no sys/syscall.h; its uses are Linux-only.
+ #include <sys/syscall.h>
++#endif
+ #include <unistd.h>
+ 
+ #include <atomic>
+diff --git a/base/posix/can_lower_nice_to.cc b/base/posix/can_lower_nice_to.cc
+index d9117138b44..943d150c41b 100644
+--- a/base/posix/can_lower_nice_to.cc
++++ b/base/posix/can_lower_nice_to.cc
+@@ -46,6 +46,7 @@ bool CanLowerNiceTo(int nice_value) {
+   // lower niceness anywhere within the [-10, 19] range (20 - 30 = -10).
+   //
+   // So, we are allowed to reduce niceness to a minimum of NZERO - rlimit:
++#if defined(RLIMIT_NICE) && defined(NZERO)
+   struct rlimit rlim;
+   if (getrlimit(RLIMIT_NICE, &rlim) != 0) {
+     return false;
+@@ -55,6 +56,10 @@ bool CanLowerNiceTo(int nice_value) {
+   // And lowering niceness to |nice_value| is allowed if it is greater than or
+   // equal to the limit:
+   return nice_value >= lowest_nice_allowed;
++#else
++  // No RLIMIT_NICE (e.g. Haiku): only root may lower the nice value.
++  return false;
++#endif
+ }
+ 
+ }  // namespace base::internal
+diff --git a/base/posix/unix_domain_socket.cc b/base/posix/unix_domain_socket.cc
+index 0490c594038..b1702303517 100644
+--- a/base/posix/unix_domain_socket.cc
++++ b/base/posix/unix_domain_socket.cc
+@@ -42,11 +42,11 @@ bool CreateSocketPair(ScopedFD* one, ScopedFD* two) {
+ 
+ // static
+ bool UnixDomainSocket::EnableReceiveProcessId(int fd) {
+-#if !BUILDFLAG(IS_APPLE)
++#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)
+   const int enable = 1;
+   return setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)) == 0;
+ #else
+-  // SO_PASSCRED is not supported on macOS.
++  // SO_PASSCRED is not supported on macOS or Haiku.
+   return true;
+ #endif  // BUILDFLAG(IS_APPLE)
+ }
+@@ -69,7 +69,7 @@ bool UnixDomainSocket::SendMsg(int fd,
+ 
+     struct cmsghdr* cmsg;
+     msg.msg_control = control_buffer;
+-#if BUILDFLAG(IS_APPLE)
++#if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_HAIKU)
+     msg.msg_controllen = checked_cast<socklen_t>(control_len);
+ #else
+     msg.msg_controllen = control_len;
+@@ -79,6 +79,9 @@ bool UnixDomainSocket::SendMsg(int fd,
+     cmsg->cmsg_type = SCM_RIGHTS;
+ #if BUILDFLAG(IS_APPLE)
+     cmsg->cmsg_len = checked_cast<u_int>(CMSG_LEN(sizeof(int) * fds.size()));
++#elif BUILDFLAG(IS_HAIKU)
++    cmsg->cmsg_len =
++        checked_cast<socklen_t>(CMSG_LEN(sizeof(int) * fds.size()));
+ #else
+     cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+ #endif
+@@ -156,8 +159,8 @@ ssize_t UnixDomainSocket::RecvMsgWithFlags(int fd,
+         wire_fds = reinterpret_cast<int*>(UNSAFE_TODO(CMSG_DATA(cmsg)));
+         wire_fds_len = payload_len / sizeof(int);
+       }
+-#if !BUILDFLAG(IS_APPLE)
+-      // macOS does not support SCM_CREDENTIALS.
++#if !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)
++      // macOS and Haiku do not support SCM_CREDENTIALS.
+       if (cmsg->cmsg_level == SOL_SOCKET &&
+           cmsg->cmsg_type == SCM_CREDENTIALS) {
+         DCHECK_EQ(payload_len, sizeof(struct ucred));
+diff --git a/base/process/launch_posix.cc b/base/process/launch_posix.cc
+index 99427d53017..0e5e5d14d42 100644
+--- a/base/process/launch_posix.cc
++++ b/base/process/launch_posix.cc
+@@ -14,7 +14,9 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <sys/resource.h>
++#if !defined(__HAIKU__)  // Haiku has no sys/syscall.h; its uses are Linux-only.
+ #include <sys/syscall.h>
++#endif
+ #include <sys/time.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+@@ -204,7 +206,7 @@ typedef std::unique_ptr<DIR, ScopedDIRClose> ScopedDIR;
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_AIX)
+ static const char kFDDir[] = "/proc/self/fd";
+-#elif BUILDFLAG(IS_SOLARIS)
++#elif BUILDFLAG(IS_SOLARIS) || BUILDFLAG(IS_HAIKU)
+ static const char kFDDir[] = "/dev/fd";
+ #elif BUILDFLAG(IS_FREEBSD)
+ static const char kFDDir[] = "/dev/fd";
+diff --git a/base/process/process_metrics.h b/base/process/process_metrics.h
+index 1c7e8f3d168..1da5ff24fcb 100644
+--- a/base/process/process_metrics.h
++++ b/base/process/process_metrics.h
+@@ -311,7 +311,7 @@ BASE_EXPORT void IncreaseFdLimitTo(unsigned int max_descriptors);
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) ||      \
+     BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_AIX) || \
+-    BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+ // Data about system-wide memory consumption. Available on Windows, Mac, Linux,
+ // Android and Chrome OS.
+ //
+diff --git a/base/process/process_metrics_haiku.cc b/base/process/process_metrics_haiku.cc
+new file mode 100644
+index 00000000000..4864a2c0ca4
+--- /dev/null
++++ b/base/process/process_metrics_haiku.cc
+@@ -0,0 +1,91 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/process/process_metrics.h"
++
++#include <OS.h>
++
++#include <memory>
++
++#include "base/memory/ptr_util.h"
++#include "base/notimplemented.h"
++#include "base/process/process_handle.h"
++#include "base/time/time.h"
++
++namespace base {
++
++namespace {
++
++team_id TeamFor(ProcessHandle process) {
++  return process == kNullProcessHandle ? B_CURRENT_TEAM : process;
++}
++
++}  // namespace
++
++ProcessMetrics::ProcessMetrics(ProcessHandle process) : process_(process) {}
++
++// static
++std::unique_ptr<ProcessMetrics> ProcessMetrics::CreateProcessMetrics(
++    ProcessHandle process) {
++  return WrapUnique(new ProcessMetrics(process));
++}
++
++base::expected<TimeDelta, ProcessCPUUsageError>
++ProcessMetrics::GetCumulativeCPUUsage() {
++  team_usage_info usage;
++  if (get_team_usage_info(TeamFor(process_), B_TEAM_USAGE_SELF, &usage) !=
++      B_OK) {
++    return base::unexpected(ProcessCPUUsageError::kProcessNotFound);
++  }
++  // bigtime_t is in microseconds.
++  return Microseconds(usage.user_time + usage.kernel_time);
++}
++
++base::expected<ProcessMemoryInfo, ProcessUsageError>
++ProcessMetrics::GetMemoryInfo() const {
++  // Resident set = the RAM committed to the team's areas.
++  const team_id team = TeamFor(process_);
++  ProcessMemoryInfo info;
++  ssize_t cookie = 0;
++  area_info area;
++  bool any = false;
++  while (get_next_area_info(team, &cookie, &area) == B_OK) {
++    info.resident_set_bytes += area.ram_size;
++    any = true;
++  }
++  if (!any) {
++    return base::unexpected(ProcessUsageError::kProcessNotFound);
++  }
++  return info;
++}
++
++size_t GetSystemCommitCharge() {
++  system_info info;
++  if (get_system_info(&info) != B_OK) {
++    return 0;
++  }
++  // In KiB, like the other platforms. needed_memory is what is committed.
++  return static_cast<size_t>(info.needed_memory / 1024);
++}
++
++bool GetSystemMemoryInfo(SystemMemoryInfo* meminfo) {
++  system_info info;
++  if (get_system_info(&info) != B_OK) {
++    return false;
++  }
++  const uint64_t page_size = B_PAGE_SIZE;
++  meminfo->total = ByteSize(info.max_pages * page_size);
++  // free_memory is the memory not yet committed; reclaimable caches count as
++  // free there.
++  meminfo->free = ByteSize(info.free_memory);
++  meminfo->swap_total = ByteSize(info.max_swap_pages * page_size);
++  meminfo->swap_free = ByteSize(info.free_swap_pages * page_size);
++  return true;
++}
++
++ByteSize SystemMemoryInfo::GetAvailablePhysicalMemory() const {
++  return free;
++}
++
++}  // namespace base
+diff --git a/base/process/process_metrics_posix.cc b/base/process/process_metrics_posix.cc
+index 205200021c6..9f239a2a692 100644
+--- a/base/process/process_metrics_posix.cc
++++ b/base/process/process_metrics_posix.cc
+@@ -58,6 +58,8 @@ static const rlim_t kSystemDefaultMaxFds = 256;
+ static const rlim_t kSystemDefaultMaxFds = 1024;
+ #elif BUILDFLAG(IS_AIX)
+ static const rlim_t kSystemDefaultMaxFds = 8192;
++#elif BUILDFLAG(IS_HAIKU)
++static const rlim_t kSystemDefaultMaxFds = 1024;
+ #endif
+ 
+ size_t GetMaxFds() {
+@@ -136,8 +138,9 @@ size_t ProcessMetrics::GetMallocUsage() {
+   return stats.size_in_use;
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+   return GetMallocUsageMallinfo();
+-#elif BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   // TODO(fuchsia): Not currently exposed. https://crbug.com/735087.
++  // Haiku has no mallinfo().
+   return 0;
+ #endif
+ }
+diff --git a/base/process/process_unittest.cc b/base/process/process_unittest.cc
+index 2a3657ee8a8..82fc82a0db3 100644
+--- a/base/process/process_unittest.cc
++++ b/base/process/process_unittest.cc
+@@ -160,6 +160,9 @@ TEST_F(ProcessTest, CreationTimeOtherProcess) {
+ #elif BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_FUCHSIA)
+       // On Mac and Fuchsia, process creation time should be very precise.
+       Milliseconds(0);
++#elif BUILDFLAG(IS_HAIKU)
++      // TODO(haiku): measure; same tolerance as Linux for now.
++      Milliseconds(1100);
+ #else
+ #error Unsupported platform
+ #endif
+diff --git a/base/process/set_process_title.cc b/base/process/set_process_title.cc
+index aacd4a841f3..2e4e30e1ccb 100644
+--- a/base/process/set_process_title.cc
++++ b/base/process/set_process_title.cc
+@@ -44,7 +44,7 @@ namespace base {
+ 
+ // TODO(jrg): Find out if setproctitle or equivalent is available on Android.
+ #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_SOLARIS) && \
+-    !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA)
++    !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU)
+ 
+ void SetProcessTitleFromCommandLine(const char** main_argv) {
+   // Build a single string which consists of all the arguments separated
+diff --git a/base/profiler/module_cache_posix.cc b/base/profiler/module_cache_posix.cc
+index de9d22366bc..7b8b7e1bf0b 100644
+--- a/base/profiler/module_cache_posix.cc
++++ b/base/profiler/module_cache_posix.cc
+@@ -14,6 +14,11 @@
+ #include "base/debug/elf_reader.h"
+ #include "build/build_config.h"
+ 
++#if !defined(PF_X) && defined(PF_EXECUTE)
++// Haiku's <elf.h> spells it PF_EXECUTE.
++#define PF_X PF_EXECUTE
++#endif
++
+ #if BUILDFLAG(IS_ANDROID)
+ extern "C" {
+ // &__executable_start is the start address of the current module.
+diff --git a/base/rand_util_posix.cc b/base/rand_util_posix.cc
+index 71bb35a2ffd..9ba66ffd646 100644
+--- a/base/rand_util_posix.cc
++++ b/base/rand_util_posix.cc
+@@ -21,7 +21,9 @@
+ #else
+ #include <errno.h>
+ #include <fcntl.h>
++#if !defined(__HAIKU__)  // Haiku has no sys/syscall.h; its uses are Linux-only.
+ #include <sys/syscall.h>
++#endif
+ #include <unistd.h>
+ 
+ #include "base/files/file_util.h"
+diff --git a/base/synchronization/condition_variable_unittest.cc b/base/synchronization/condition_variable_unittest.cc
+index 3cccfded006..0e01554f66f 100644
+--- a/base/synchronization/condition_variable_unittest.cc
++++ b/base/synchronization/condition_variable_unittest.cc
+@@ -194,7 +194,7 @@ TEST_F(ConditionVariableTest, TimeoutTest) {
+   lock.Release();
+ }
+ 
+-#if BUILDFLAG(IS_POSIX)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_HAIKU)  // Haiku has no settimeofday().
+ const int kDiscontinuitySeconds = 2;
+ 
+ void BackInTime(Lock* lock) {
+diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
+index 5460a7f35e4..3d7ed5c87b6 100644
+--- a/base/system/sys_info_posix.cc
++++ b/base/system/sys_info_posix.cc
+@@ -210,11 +210,13 @@ std::optional<SysInfo::DiskSpaceInfo> SysInfo::AmountOfDiskSpace(
+   int64_t available_bytes =
+       zero_size_means_unlimited
+           ? std::numeric_limits<int64_t>::max()
+-          : base::saturated_cast<int64_t>(stats.f_bavail * stats.f_frsize);
++          : base::saturated_cast<int64_t>(
++                static_cast<uint64_t>(stats.f_bavail) * stats.f_frsize);
+   int64_t total_bytes =
+       zero_size_means_unlimited
+           ? std::numeric_limits<int64_t>::max()
+-          : base::saturated_cast<int64_t>(stats.f_blocks * stats.f_frsize);
++          : base::saturated_cast<int64_t>(
++                static_cast<uint64_t>(stats.f_blocks) * stats.f_frsize);
+   return DiskSpaceInfo{
+       .total = ByteSize(static_cast<uint64_t>(total_bytes)),
+       .available = ByteSize(static_cast<uint64_t>(available_bytes))};
+diff --git a/base/task/thread_pool/environment_config_unittest.cc b/base/task/thread_pool/environment_config_unittest.cc
+index 52b0fff1b19..79caaac6b74 100644
+--- a/base/task/thread_pool/environment_config_unittest.cc
++++ b/base/task/thread_pool/environment_config_unittest.cc
+@@ -14,7 +14,7 @@ TEST(ThreadPoolEnvironmentConfig, CanUseBackgroundPriorityForWorker) {
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+   EXPECT_TRUE(CanUseBackgroundThreadTypeForWorkerThread());
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   EXPECT_FALSE(CanUseBackgroundThreadTypeForWorkerThread());
+ #else
+ #error Platform doesn't match any block
+@@ -22,7 +22,8 @@ TEST(ThreadPoolEnvironmentConfig, CanUseBackgroundPriorityForWorker) {
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_ANDROID)
+   EXPECT_TRUE(CanUseUtilityThreadTypeForWorkerThread());
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CHROMEOS) || \
++    BUILDFLAG(IS_HAIKU)
+   EXPECT_FALSE(CanUseUtilityThreadTypeForWorkerThread());
+ #else
+ #error Platform doesn't match any block
+diff --git a/base/threading/platform_thread_metrics.cc b/base/threading/platform_thread_metrics.cc
+index 1e1ead4d24c..469b855ff03 100644
+--- a/base/threading/platform_thread_metrics.cc
++++ b/base/threading/platform_thread_metrics.cc
+@@ -54,7 +54,7 @@ PlatformThreadMetrics::CreateForCurrentThread() {
+ }
+ 
+ #elif BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_LINUX)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ // static
+ std::unique_ptr<PlatformThreadMetrics>
+diff --git a/base/threading/platform_thread_metrics.h b/base/threading/platform_thread_metrics.h
+index f51333e43c6..10d9fa4eeee 100644
+--- a/base/threading/platform_thread_metrics.h
++++ b/base/threading/platform_thread_metrics.h
+@@ -68,7 +68,8 @@ class BASE_EXPORT PlatformThreadMetrics {
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_HAIKU)
+   static std::unique_ptr<PlatformThreadMetrics> CreateFromId(
+       PlatformThreadId tid);
+ #endif
+@@ -109,7 +110,7 @@ class BASE_EXPORT PlatformThreadMetrics {
+ 
+   PlatformThreadHandle handle_;
+ #elif BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_LINUX)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   explicit PlatformThreadMetrics(PlatformThreadId tid) : tid_(tid) {}
+ 
+   PlatformThreadId tid_;
+diff --git a/base/threading/platform_thread_metrics_haiku.cc b/base/threading/platform_thread_metrics_haiku.cc
+new file mode 100644
+index 00000000000..76a2bd21365
+--- /dev/null
++++ b/base/threading/platform_thread_metrics_haiku.cc
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/threading/platform_thread_metrics.h"
++
++#include <OS.h>
++
++#include <optional>
++
++#include "base/time/time.h"
++#include "base/trace_event/trace_event.h"
++
++namespace base {
++
++std::optional<TimeDelta> PlatformThreadMetrics::GetCumulativeCPUUsage() {
++  TRACE_EVENT("base", "Thread::GetCumulativeCPUUsage");
++  thread_info info;
++  if (get_thread_info(static_cast<thread_id>(tid_.raw()), &info) != B_OK) {
++    return std::nullopt;
++  }
++  // bigtime_t is in microseconds.
++  return Microseconds(info.user_time + info.kernel_time);
++}
++
++}  // namespace base
+diff --git a/base/threading/platform_thread_posix.cc b/base/threading/platform_thread_posix.cc
+index d6655846a04..7ca66b1cdbc 100644
+--- a/base/threading/platform_thread_posix.cc
++++ b/base/threading/platform_thread_posix.cc
+@@ -42,6 +42,10 @@
+ #include <atomic>
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++#include <OS.h>
++#endif
++
+ #if BUILDFLAG(IS_FUCHSIA)
+ #include <lib/zx/thread.h>
+ 
+@@ -279,6 +283,9 @@ PlatformThreadId PlatformThreadBase::CurrentId() {
+   thread_local static zx_koid_t id =
+       GetKoid(*zx::thread::self()).value_or(ZX_KOID_INVALID);
+   return PlatformThreadId(id);
++#elif BUILDFLAG(IS_HAIKU)
++  // Kernel thread id; pthread_t is a pointer on Haiku.
++  return PlatformThreadId(find_thread(nullptr));
+ #elif BUILDFLAG(IS_SOLARIS) || BUILDFLAG(IS_QNX)
+   return PlatformThreadId(pthread_self());
+ 
+diff --git a/base/time/time_now_posix.cc b/base/time/time_now_posix.cc
+index 70252d7230a..e5f5802272b 100644
+--- a/base/time/time_now_posix.cc
++++ b/base/time/time_now_posix.cc
+@@ -110,7 +110,11 @@ std::optional<TimeTicks> MaybeTimeTicksNowIgnoringOverride() {
+ }
+ 
+ TimeTicks TimeTicksLowResolutionNowIgnoringOverride() {
++#if defined(CLOCK_MONOTONIC_COARSE)
+   return TimeTicks() + Microseconds(ClockNow(CLOCK_MONOTONIC_COARSE));
++#else
++  return TimeTicks() + Microseconds(ClockNow(CLOCK_MONOTONIC));
++#endif
+ }
+ }  // namespace subtle
+ 
+diff --git a/base/trace_event/malloc_dump_provider.cc b/base/trace_event/malloc_dump_provider.cc
+index 28f93a642e3..d805801242a 100644
+--- a/base/trace_event/malloc_dump_provider.cc
++++ b/base/trace_event/malloc_dump_provider.cc
+@@ -315,7 +315,7 @@ void ReportAppleAllocStats(size_t* total_virtual_size,
+ 
+ #if (PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC) && BUILDFLAG(IS_ANDROID)) || \
+     (!PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC) && !BUILDFLAG(IS_WIN) &&    \
+-     !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_FUCHSIA))
++     !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_HAIKU))
+ void ReportMallinfoStats(ProcessMemoryDump* pmd,
+                          MemoryDumpLevelOfDetail level_of_detail,
+                          size_t* total_virtual_size,
+@@ -625,8 +625,9 @@ bool MallocDumpProvider::OnMemoryDump(const MemoryDumpArgs& args,
+   ReportWinHeap(pmd, args.level_of_detail, &total_virtual_size, &resident_size,
+                 &allocated_objects_size, &allocated_objects_count,
+                 &excluded_waste);
+-#elif BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+ // TODO(fuchsia): Port, see https://crbug.com/706592.
++// Haiku has no mallinfo().
+ #else
+   ReportMallinfoStats(pmd, args.level_of_detail, &total_virtual_size,
+                       &resident_size, &allocated_objects_size,
+diff --git a/base/trace_event/process_memory_dump.cc b/base/trace_event/process_memory_dump.cc
+index 659dda87a85..306d682b5be 100644
+--- a/base/trace_event/process_memory_dump.cc
++++ b/base/trace_event/process_memory_dump.cc
+@@ -161,8 +161,9 @@ std::optional<size_t> ProcessMemoryDump::CountResidentBytes(
+     for (size_t i = 0; i < page_count; i++) {
+       accumulate_page_if_resident(i, vec[i].VirtualAttributes.Valid);
+     }
+-#elif BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+     // TODO(crbug.com/42050620): Implement counting resident bytes.
++    // Haiku has no mincore(); area_info::ram_size is per area, not per page.
+     // For now, log and avoid unused variable warnings.
+     NOTIMPLEMENTED_LOG_ONCE();
+     std::ignore = chunk_start;
+-- 
+2.53.0
+

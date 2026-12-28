@@ -1,0 +1,57 @@
+From b1fe1ba27e2d312f1d615fc2c16a3d14eaf2d993 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 04:23:16 +0700
+Subject: [PATCH 2/2] libc++: undefine Haiku's <ctype.h> function-like macros
+ in <cctype>
+
+Haiku's <ctype.h> defines isalpha, toupper and friends as function-like
+macros with no __cplusplus guard. Upstream libc++ dropped its own
+<ctype.h> wrapper that used to #undef them, so they now expand inside
+std::ctype's member declarations (ctype::toupper) and inside llvm-libc's
+ctype_utils.h. Drop them in <cctype> on Haiku only; the real functions
+are still declared and the using-declarations refer to them.
+
+Same approach as the R Chromium port (rainygirl) and libstdc++'s <cctype>.
+The proper long-term fix is a __cplusplus guard in Haiku's <ctype.h>.
+
+(cherry picked from commit 984ce84ad4e32d4f3aa33186c08fd3943ca7f047)
+---
+ include/cctype | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/include/cctype b/include/cctype
+index f97cfefee2..c5eff12b1a 100644
+--- a/include/cctype
++++ b/include/cctype
+@@ -46,6 +46,28 @@ int toupper(int c);
+ #    endif
+ #  endif
+ 
++// Haiku's <ctype.h> defines the classification and case-mapping functions as
++// function-like macros even in C++. They would expand inside std::ctype's
++// member declarations (ctype::toupper etc.), so drop them; the real
++// functions are still declared by <ctype.h> and are what the using
++// declarations below refer to.
++#  if defined(__HAIKU__)
++#    undef isalnum
++#    undef isalpha
++#    undef isblank
++#    undef iscntrl
++#    undef isdigit
++#    undef isgraph
++#    undef islower
++#    undef isprint
++#    undef ispunct
++#    undef isspace
++#    undef isupper
++#    undef isxdigit
++#    undef tolower
++#    undef toupper
++#  endif
++
+ #  if !defined(_LIBCPP_HAS_NO_PRAGMA_SYSTEM_HEADER)
+ #    pragma GCC system_header
+ #  endif
+-- 
+2.53.0
+

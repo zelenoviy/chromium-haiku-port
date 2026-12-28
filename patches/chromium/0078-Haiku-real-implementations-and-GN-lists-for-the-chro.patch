@@ -1,0 +1,464 @@
+From e8c39993661edb5380d4b003b8a75838dbcd8187 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 22:41:28 +0700
+Subject: [PATCH 078/129] Haiku: real implementations and GN lists for the
+ chrome link (stage 6.1 round 4)
+
+ProcessIterator over get_next_team_info, cpu times from get_cpu_info, sync device name, first-run prefs path,
+upgrade_util_linux, device signals browser utils, startup hard-fault count, CdmHelper, widget occlusion helper for PiP,
+window icons, version updater, pdfium fxge platform file (submodule pdfium haiku-port-158), no basic print dialog,
+no thread-delegate sampling in tracing, device_info_fetcher list.
+---
+ base/BUILD.gn                                 |  1 +
+ base/process/process_iterator.h               |  2 +
+ base/process/process_iterator_haiku.cc        | 42 +++++++++++++++++++
+ .../enterprise/signals/device_info_fetcher.cc |  2 +-
+ chrome/browser/first_run/BUILD.gn             | 10 ++++-
+ .../first_run/first_run_internal_haiku.cc     | 23 ++++++++++
+ .../browser/first_run/upgrade_util_linux.cc   |  2 +
+ chrome/browser/media/webrtc/BUILD.gn          |  2 +-
+ chrome/browser/picture_in_picture/BUILD.gn    |  2 +-
+ chrome/browser/ui/webui/help/BUILD.gn         |  2 +-
+ .../device_signals/core/browser/BUILD.gn      |  2 +-
+ .../core/browser/browser_utils.h              |  4 +-
+ .../core/browser/linux/browser_utils_linux.cc |  2 +-
+ .../browser/startup_metric_utils.cc           |  2 +-
+ components/sync_device_info/BUILD.gn          |  4 ++
+ .../local_device_info_util_haiku.cc           | 24 +++++++++++
+ content/browser/BUILD.gn                      |  2 +-
+ content/public/browser/BUILD.gn               |  2 +-
+ extensions/browser/api/system_cpu/BUILD.gn    |  4 ++
+ .../api/system_cpu/cpu_info_provider_haiku.cc | 42 +++++++++++++++++++
+ printing/buildflags/buildflags.gni            |  2 +-
+ .../tracing_sampler_profiler.cc               |  3 +-
+ third_party/pdfium                            |  2 +-
+ 23 files changed, 168 insertions(+), 15 deletions(-)
+ create mode 100644 base/process/process_iterator_haiku.cc
+ create mode 100644 chrome/browser/first_run/first_run_internal_haiku.cc
+ create mode 100644 components/sync_device_info/local_device_info_util_haiku.cc
+ create mode 100644 extensions/browser/api/system_cpu/cpu_info_provider_haiku.cc
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 3e66b307d92..7f911352b56 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -1798,6 +1798,7 @@ component("base") {
+       "process/memory_haiku.cc",
+       "process/process_haiku.cc",
+       "process/process_handle_haiku.cc",
++      "process/process_iterator_haiku.cc",
+       "process/process_metrics_haiku.cc",
+       "system/sys_info_haiku.cc",
+       "threading/platform_thread_haiku.cc",
+diff --git a/base/process/process_iterator.h b/base/process/process_iterator.h
+index 537482c7ad8..719ab3027cd 100644
+--- a/base/process/process_iterator.h
++++ b/base/process/process_iterator.h
+@@ -120,6 +120,8 @@ class BASE_EXPORT ProcessIterator {
+ #elif BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_BSD)
+   std::vector<kinfo_proc> kinfo_procs_;
+   size_t index_of_kinfo_proc_ = 0;
++#elif BUILDFLAG(IS_HAIKU)
++  int32_t team_cookie_ = 0;
+ #elif BUILDFLAG(IS_POSIX)
+   struct DIRClose {
+     inline void operator()(DIR* x) const {
+diff --git a/base/process/process_iterator_haiku.cc b/base/process/process_iterator_haiku.cc
+new file mode 100644
+index 00000000000..1c5236ca5f6
+--- /dev/null
++++ b/base/process/process_iterator_haiku.cc
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <OS.h>
++#include <image.h>
++
++#include <string>
++
++#include "base/process/process_iterator.h"
++#include "base/strings/string_split.h"
++
++namespace base {
++
++ProcessIterator::ProcessIterator(const ProcessFilter* filter)
++    : filter_(filter) {}
++
++ProcessIterator::~ProcessIterator() = default;
++
++bool ProcessIterator::CheckForNextProcess() {
++  team_info info;
++  while (get_next_team_info(&team_cookie_, &info) == B_OK) {
++    entry_.pid_ = info.team;
++    entry_.ppid_ = info.parent;
++    entry_.gid_ = info.group_id;
++
++    // The first image of a team is its executable; team_info only keeps 64
++    // characters of the arguments.
++    entry_.exe_file_ = info.name;
++    int32 image_cookie = 0;
++    image_info image;
++    if (get_next_image_info(info.team, &image_cookie, &image) == B_OK) {
++      entry_.exe_file_ = image.name;
++    }
++    entry_.cmd_line_args_ = SplitString(info.args, " ", KEEP_WHITESPACE,
++                                        SPLIT_WANT_NONEMPTY);
++    return true;
++  }
++  return false;
++}
++
++}  // namespace base
+diff --git a/chrome/browser/enterprise/signals/device_info_fetcher.cc b/chrome/browser/enterprise/signals/device_info_fetcher.cc
+index 81674b9bcf9..47b3465adf3 100644
+--- a/chrome/browser/enterprise/signals/device_info_fetcher.cc
++++ b/chrome/browser/enterprise/signals/device_info_fetcher.cc
+@@ -77,7 +77,7 @@ std::unique_ptr<DeviceInfoFetcher> DeviceInfoFetcher::CreateInstance() {
+ }
+ 
+ #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN) && \
+-    !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++    !(BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_CHROMEOS))
+ // static
+ std::unique_ptr<DeviceInfoFetcher> DeviceInfoFetcher::CreateInstanceInternal() {
+   return std::make_unique<StubDeviceFetcher>();
+diff --git a/chrome/browser/first_run/BUILD.gn b/chrome/browser/first_run/BUILD.gn
+index a2f0f0df2eb..b3248d1cacd 100644
+--- a/chrome/browser/first_run/BUILD.gn
++++ b/chrome/browser/first_run/BUILD.gn
+@@ -28,7 +28,7 @@ source_set("first_run") {
+       public += [ "upgrade_util.h" ]
+     }
+ 
+-    if (is_linux) {
++    if (is_linux || is_haiku) {
+       public += [ "upgrade_util_linux.h" ]
+     }
+ 
+@@ -114,6 +114,14 @@ source_set("impl") {
+       deps += [ "//chrome/browser/mac" ]
+     }
+ 
++    if (is_haiku) {
++      # Haiku: the generic relaunch / mtime code of the Linux file; no EULA dialog.
++      sources += [
++        "first_run_internal_haiku.cc",
++        "upgrade_util_linux.cc",
++      ]
++    }
++
+     if (is_linux) {
+       sources += [
+         "first_run_internal_linux.cc",
+diff --git a/chrome/browser/first_run/first_run_internal_haiku.cc b/chrome/browser/first_run/first_run_internal_haiku.cc
+new file mode 100644
+index 00000000000..5f2ca421715
+--- /dev/null
++++ b/chrome/browser/first_run/first_run_internal_haiku.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/path_service.h"
++#include "chrome/browser/first_run/first_run_internal.h"
++#include "chrome/installer/util/initial_preferences.h"
++
++namespace first_run::internal {
++
++// As on Linux: the initial preferences file lives next to the chrome binary.
++// The Linux EULA dialog is not part of the Haiku port.
++base::FilePath InitialPrefsPath() {
++  base::FilePath dir_exe;
++  if (!base::PathService::Get(base::DIR_EXE, &dir_exe)) {
++    return base::FilePath();
++  }
++  return installer::InitialPreferences::Path(dir_exe);
++}
++
++}  // namespace first_run::internal
+diff --git a/chrome/browser/first_run/upgrade_util_linux.cc b/chrome/browser/first_run/upgrade_util_linux.cc
+index 659a2a31b31..ebb86dcfec7 100644
+--- a/chrome/browser/first_run/upgrade_util_linux.cc
++++ b/chrome/browser/first_run/upgrade_util_linux.cc
+@@ -23,8 +23,10 @@ namespace upgrade_util {
+ 
+ bool RelaunchChromeBrowserImpl(const base::CommandLine& command_line) {
+   base::LaunchOptions options;
++#if !BUILDFLAG(IS_HAIKU)  // No NO_NEW_PRIVS on Haiku.
+   // Don't set NO_NEW_PRIVS on the relaunched browser process.
+   options.allow_new_privs = true;
++#endif
+   return base::LaunchProcess(command_line, options).IsValid();
+ }
+ 
+diff --git a/chrome/browser/media/webrtc/BUILD.gn b/chrome/browser/media/webrtc/BUILD.gn
+index fe7a92368ca..73893ee0c69 100644
+--- a/chrome/browser/media/webrtc/BUILD.gn
++++ b/chrome/browser/media/webrtc/BUILD.gn
+@@ -303,7 +303,7 @@ source_set("webrtc") {
+     deps += [ "//components/remote_cocoa/browser" ]
+   }
+ 
+-  if (is_linux && use_ozone) {
++  if ((is_linux || is_haiku) && use_ozone) {
+     sources += [ "window_icon_util_ozone.cc" ]
+     deps += [ "//ui/ozone" ]
+   }
+diff --git a/chrome/browser/picture_in_picture/BUILD.gn b/chrome/browser/picture_in_picture/BUILD.gn
+index 59a48ba2bd3..54d1f432a5c 100644
+--- a/chrome/browser/picture_in_picture/BUILD.gn
++++ b/chrome/browser/picture_in_picture/BUILD.gn
+@@ -11,7 +11,7 @@ assert(is_win || is_mac || is_linux || is_chromeos || is_android || is_haiku)
+ # since it depends on aura::WindowOcclusionTracker which is not
+ # supported on Linux.
+ use_web_contents_occlusion_helper = is_win || is_chromeos || is_mac
+-use_widget_occlusion_helper = is_linux
++use_widget_occlusion_helper = is_linux || is_haiku
+ use_stub_occlusion_helper = is_android
+ 
+ source_set("picture_in_picture") {
+diff --git a/chrome/browser/ui/webui/help/BUILD.gn b/chrome/browser/ui/webui/help/BUILD.gn
+index 45aa60407f8..2ea1e0898c8 100644
+--- a/chrome/browser/ui/webui/help/BUILD.gn
++++ b/chrome/browser/ui/webui/help/BUILD.gn
+@@ -70,7 +70,7 @@ source_set("help") {
+     }
+   }
+ 
+-  if (is_linux) {
++  if (is_linux || is_haiku) {
+     sources = [ "version_updater_basic.cc" ]
+   }
+ }
+diff --git a/components/device_signals/core/browser/BUILD.gn b/components/device_signals/core/browser/BUILD.gn
+index 6309e122e9a..3ad86fe842d 100644
+--- a/components/device_signals/core/browser/BUILD.gn
++++ b/components/device_signals/core/browser/BUILD.gn
+@@ -113,7 +113,7 @@ static_library("browser") {
+     sources += [ "mac/browser_utils_mac.cc" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_haiku || is_chromeos) {
+     sources += [ "linux/browser_utils_linux.cc" ]
+   }
+ 
+diff --git a/components/device_signals/core/browser/browser_utils.h b/components/device_signals/core/browser/browser_utils.h
+index 59cce6388c0..aa512e8d5ce 100644
+--- a/components/device_signals/core/browser/browser_utils.h
++++ b/components/device_signals/core/browser/browser_utils.h
+@@ -48,10 +48,10 @@ SettingValue GetOSFirewall();
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || 
+         // BUILDFLAG(IS_CHROMEOS)
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ // Returns the path to the ufw configuration file.
+ const char** GetUfwConfigPath();
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ #if BUILDFLAG(IS_WIN)
+ // Returns the domain of the current Windows user.
+diff --git a/components/device_signals/core/browser/linux/browser_utils_linux.cc b/components/device_signals/core/browser/linux/browser_utils_linux.cc
+index f48f33a7c90..3c2526aa60d 100644
+--- a/components/device_signals/core/browser/linux/browser_utils_linux.cc
++++ b/components/device_signals/core/browser/linux/browser_utils_linux.cc
+@@ -81,7 +81,7 @@ SettingValue GetOSFirewall() {
+ #endif
+ }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ const char** GetUfwConfigPath() {
+   static const char* path = "/etc/ufw/ufw.conf";
+   return &path;
+diff --git a/components/startup_metric_utils/browser/startup_metric_utils.cc b/components/startup_metric_utils/browser/startup_metric_utils.cc
+index d70708331f0..67c036e5946 100644
+--- a/components/startup_metric_utils/browser/startup_metric_utils.cc
++++ b/components/startup_metric_utils/browser/startup_metric_utils.cc
+@@ -301,7 +301,7 @@ BrowserStartupMetricRecorder::GetHardFaultCountForCurrentProcess() {
+   }
+   return base::saturated_cast<uint32_t>(events_info.pageins);
+ }
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ std::optional<uint32_t>
+ BrowserStartupMetricRecorder::GetHardFaultCountForCurrentProcess() {
+   struct rusage usage;
+diff --git a/components/sync_device_info/BUILD.gn b/components/sync_device_info/BUILD.gn
+index 4183b4f9bdd..b1a25b50256 100644
+--- a/components/sync_device_info/BUILD.gn
++++ b/components/sync_device_info/BUILD.gn
+@@ -76,6 +76,10 @@ static_library("sync_device_info") {
+     sources += [ "local_device_info_util_ios.mm" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "local_device_info_util_haiku.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [ "local_device_info_util_linux.cc" ]
+   }
+diff --git a/components/sync_device_info/local_device_info_util_haiku.cc b/components/sync_device_info/local_device_info_util_haiku.cc
+new file mode 100644
+index 00000000000..9b1d67a4752
+--- /dev/null
++++ b/components/sync_device_info/local_device_info_util_haiku.cc
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <limits.h>
++#include <unistd.h>
++
++#include <string>
++
++namespace syncer {
++
++std::string GetPersonalizableDeviceNameInternal() {
++  char hostname[HOST_NAME_MAX + 1] = {};
++  if (gethostname(hostname, HOST_NAME_MAX) == 0) {
++    std::string hostname_str(hostname);
++    if (!hostname_str.empty() && hostname_str != "localhost" &&
++        hostname_str != "localhost.localdomain") {
++      return hostname_str;
++    }
++  }
++  return "Haiku";
++}
++
++}  // namespace syncer
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 5ed10cf90ac..fab5f1c35ce 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2416,7 +2416,7 @@ source_set("browser") {
+     ]
+   }
+ 
+-  if (is_linux || is_mac) {
++  if (is_linux || is_haiku || is_mac) {
+     sources += [
+       "media/cdm_helper_impl.cc",
+       "media/cdm_helper_impl.h",
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+index 08510753e67..ce50c25f4d0 100644
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -566,7 +566,7 @@ source_set("browser_sources") {
+     sources += [ "provision_fetcher_factory.h" ]
+   }
+ 
+-  if (is_linux || is_mac) {
++  if (is_linux || is_haiku || is_mac) {
+     sources += [
+       "cdm_helper.cc",
+       "cdm_helper.h",
+diff --git a/extensions/browser/api/system_cpu/BUILD.gn b/extensions/browser/api/system_cpu/BUILD.gn
+index 77342100214..9fdb92f0196 100644
+--- a/extensions/browser/api/system_cpu/BUILD.gn
++++ b/extensions/browser/api/system_cpu/BUILD.gn
+@@ -37,6 +37,10 @@ source_set("system_cpu") {
+     sources += [ "cpu_info_provider_linux.cc" ]
+   }
+ 
++  if (is_haiku) {
++    sources += [ "cpu_info_provider_haiku.cc" ]
++  }
++
+   if (is_win) {
+     sources += [ "cpu_info_provider_win.cc" ]
+     libs += [ "ntdll.lib" ]
+diff --git a/extensions/browser/api/system_cpu/cpu_info_provider_haiku.cc b/extensions/browser/api/system_cpu/cpu_info_provider_haiku.cc
+new file mode 100644
+index 00000000000..386272eae70
+--- /dev/null
++++ b/extensions/browser/api/system_cpu/cpu_info_provider_haiku.cc
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <OS.h>
++
++#include <vector>
++
++#include "base/check.h"
++#include "extensions/browser/api/system_cpu/cpu_info_provider.h"
++
++namespace extensions {
++
++// Haiku has no /proc/stat. get_cpu_info() reports the time each CPU was active
++// since boot; the kernel does not split it into user and system time, so all of
++// it is reported as user time and the rest of the uptime as idle.
++bool CpuInfoProvider::QueryCpuTimePerProcessor(
++    std::vector<api::system_cpu::ProcessorInfo>* infos) {
++  DCHECK(infos);
++
++  system_info sys_info;
++  if (get_system_info(&sys_info) != B_OK || sys_info.cpu_count == 0) {
++    return false;
++  }
++  std::vector<::cpu_info> cpus(sys_info.cpu_count);
++  if (get_cpu_info(0, sys_info.cpu_count, cpus.data()) != B_OK) {
++    return false;
++  }
++
++  const double uptime = static_cast<double>(system_time());
++  for (size_t i = 0; i < infos->size() && i < cpus.size(); ++i) {
++    const double active = static_cast<double>(cpus[i].active_time);
++    api::system_cpu::ProcessorInfo& info = (*infos)[i];
++    info.usage.kernel = 0;
++    info.usage.user = active;
++    info.usage.idle = uptime > active ? uptime - active : 0;
++    info.usage.total = uptime;
++  }
++  return true;
++}
++
++}  // namespace extensions
+diff --git a/printing/buildflags/buildflags.gni b/printing/buildflags/buildflags.gni
+index 8194f3f242c..3a243172bd4 100644
+--- a/printing/buildflags/buildflags.gni
++++ b/printing/buildflags/buildflags.gni
+@@ -31,7 +31,7 @@ declare_args() {
+ 
+   # Enables the printing system dialog for platforms that support printing
+   # and have a system dialog.
+-  enable_basic_print_dialog = enable_printing && !is_chromeos
++  enable_basic_print_dialog = enable_printing && !is_chromeos && !is_haiku
+ 
+   if (use_fuzzing_engine && (is_linux || is_chromeos)) {
+     # For fuzzing, just restrict to chromeos and linux.
+diff --git a/services/tracing/public/cpp/stack_sampling/tracing_sampler_profiler.cc b/services/tracing/public/cpp/stack_sampling/tracing_sampler_profiler.cc
+index 5d589dad5bd..9d57b24e8b2 100644
+--- a/services/tracing/public/cpp/stack_sampling/tracing_sampler_profiler.cc
++++ b/services/tracing/public/cpp/stack_sampling/tracing_sampler_profiler.cc
+@@ -44,7 +44,8 @@
+ #include "third_party/perfetto/protos/perfetto/trace/track_event/process_descriptor.pbzero.h"
+ #include "third_party/perfetto/protos/perfetto/trace/track_event/thread_descriptor.pbzero.h"
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE)
++// Haiku: thread_delegate_posix.cc is not built (no signal-based stack copier).
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_HAIKU)
+ #include "base/profiler/thread_delegate_posix.h"
+ #define INITIALIZE_THREAD_DELEGATE_POSIX 1
+ #else  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE)
+diff --git a/third_party/pdfium b/third_party/pdfium
+index 0e1e2a6f7b7..d1bdea1da39 160000
+--- a/third_party/pdfium
++++ b/third_party/pdfium
+@@ -1 +1 @@
+-Subproject commit 0e1e2a6f7b72d979f6771d922c61c3c52323632a
++Subproject commit d1bdea1da39db2e1e1ff71740a22d782d74cbc18
+-- 
+2.53.0
+

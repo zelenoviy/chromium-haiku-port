@@ -1,0 +1,41 @@
+From 982ec441d90bc75f8c137266a3a4918256ba26f8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 07:48:10 +0700
+Subject: [PATCH 096/129] Haiku: link executables with RPATH $ORIGIN/lib for
+ the bundled Wayland set
+
+chrome ships the whole Wayland set of one version in lib/ next to the
+binary: libwayland-client, libwayland-cursor, libwayland-egl,
+libwayland-server (from the HaikuPorts wayland 1.21.0~git-4 package) and
+the in-process Wayland server wayland-server-inproc.so. The Haiku
+runtime_loader honours DT_RPATH/DT_RUNPATH with $ORIGIN before
+LIBRARY_PATH, so chrome's NEEDED libwayland-* resolve to the bundle and
+the bare-name dlopen("wayland-server-inproc.so") in libwayland-client
+finds lib/ through the standard %A/lib entry. This replaces the earlier
+preload of the server by full path and the CHROMIUM_WAYLAND_SERVER
+switch (stage 6.5e, docs/adr/0018).
+---
+ build/config/haiku/BUILD.gn | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/build/config/haiku/BUILD.gn b/build/config/haiku/BUILD.gn
+index fc8cfe0b8d2..bcd253544f7 100644
+--- a/build/config/haiku/BUILD.gn
++++ b/build/config/haiku/BUILD.gn
+@@ -34,6 +34,13 @@ config("compiler") {
+ config("executable_config") {
+   # clang's Haiku driver links executables as position independent shared
+   # objects with start_dyn.o, like Haiku's gcc, so no -pie here.
++
++  # chrome ships its own Wayland set (libwayland-client/-cursor/-egl/-server
++  # and the in-process Wayland server wayland-server-inproc.so) in lib/ next
++  # to the binary; the Haiku runtime_loader expands $ORIGIN in DT_RPATH.
++  # Want to pass "\$". GN will re-escape as required for ninja.
++  ldflags = [ "-Wl,-rpath=\$ORIGIN/lib" ]
++
+   if (is_component_build) {
+     configs = [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+   }
+-- 
+2.53.0
+

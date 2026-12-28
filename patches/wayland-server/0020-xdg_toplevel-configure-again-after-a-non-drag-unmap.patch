@@ -1,0 +1,53 @@
+From 66196efd4eb55d4917726e1e3bb88c02045d83d4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 05:51:40 +0700
+Subject: [PATCH] xdg_toplevel: configure again after a non-drag unmap
+
+Chromium clears its configure latch when it attaches a null buffer and will not map again until a new xdg configure. The initial configure was sent only once, so a hidden Picture-in-Picture window stayed blank on the next Show. A minimized window is not hidden here: BWindow::Hide unminimizes and a raised show level drops the Deskbar entry.
+---
+ HaikuXdgToplevel.cpp | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index b33bf46..960c62a 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -704,14 +704,33 @@ void HaikuXdgToplevel::NoteBufferCommitted()
+ 	if (fWindow == NULL || fXdgSurface == NULL || fXdgSurface->Surface() == NULL)
+ 		return;
+ 	bool hasBuffer = fXdgSurface->Surface()->Bitmap() != NULL;
+-	// A null buffer on a window that is on screen is an unmap: detach, and show again if a buffer returns.
++	// A null buffer during a drag is an unmap of the dragged window. Hide it
++	// and show it again when a buffer returns. Do not send another configure:
++	// the drag session owns that remap.
+ 	if (!hasBuffer && fDrag != NULL && !fWindow->IsHidden()) {
+ 		fDrag->DetachUnmapped();
+ 		fWindow->RequestHide();
+ 		fShowOnNextBuffer = true;
+ 		return;
+ 	}
+-	if (hasBuffer && fShowOnNextBuffer && fWindow->IsHidden()) {
++	// A null buffer after the initial configure is an unmap. Chromium's
++	// WaylandWindow::Hide clears received_configure_event_ and will not attach
++	// a buffer until a new xdg configure. This server used to send that
++	// configure only once (fConfigureCalled), so the next Show never painted.
++	// A minimized window must not go through BWindow::Hide: Hide unminimizes
++	// when fShowLevel is 0, and a show level above 0 drops the Deskbar entry.
++	// BWindow::IsHidden() stays false while minimized (Minimize does not bump
++	// fShowLevel), so the suspended bit is the test, not IsHidden().
++	if (!hasBuffer && fDrag == NULL && fXdgSurface->ConfigureCalled()) {
++		if (!fState.suspended && !fWindow->IsHidden()) {
++			fWindow->RequestHide();
++			fShowOnNextBuffer = true;
++		}
++		DoSendConfigure();
++		fXdgSurface->SendConfigure(fXdgSurface->NextSerial());
++		return;
++	}
++	if (hasBuffer && fShowOnNextBuffer && fWindow->IsHidden() && !fState.suspended) {
+ 		fShowOnNextBuffer = false;
+ 		fWindow->RequestShow();
+ 	}
+-- 
+2.53.0
+

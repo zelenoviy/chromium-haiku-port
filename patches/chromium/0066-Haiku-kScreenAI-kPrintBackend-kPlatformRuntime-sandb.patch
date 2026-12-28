@@ -1,0 +1,102 @@
+From e5987bcbc78eb34eb809e673928b379ca8040599 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 21:26:45 +0700
+Subject: [PATCH 066/129] Haiku: kScreenAI, kPrintBackend, kPlatformRuntime
+ sandbox types exist on Haiku
+
+//chrome forces Screen AI on (GN asserts), and its mojom interfaces carry
+[ServiceSandbox=kScreenAI]; without the enum value content::ServiceProcessHost::Launch fails its
+static_assert. The three types share one desktop list in sandbox.mojom, sandbox_type.cc and
+utility_sandbox_delegate.cc; Haiku joins it (Haiku utilities run unsandboxed, as before).
+---
+ content/browser/service_host/utility_sandbox_delegate.cc | 4 ++--
+ sandbox/policy/mojom/sandbox.mojom                       | 6 +++---
+ sandbox/policy/sandbox_type.cc                           | 8 ++++----
+ 3 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/content/browser/service_host/utility_sandbox_delegate.cc b/content/browser/service_host/utility_sandbox_delegate.cc
+index 1d4538f01f1..a1f3639e444 100644
+--- a/content/browser/service_host/utility_sandbox_delegate.cc
++++ b/content/browser/service_host/utility_sandbox_delegate.cc
+@@ -107,7 +107,7 @@ UtilitySandboxedProcessLauncherDelegate::
+       sandbox_type_ == sandbox::mojom::Sandbox::kTts ||
+       sandbox_type_ == sandbox::mojom::Sandbox::kNearby ||
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+       sandbox_type_ == sandbox::mojom::Sandbox::kScreenAI ||
+       sandbox_type_ == sandbox::mojom::Sandbox::kPrintBackend ||
+@@ -181,7 +181,7 @@ ZygoteCommunication* UtilitySandboxedProcessLauncherDelegate::GetZygote() {
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+       sandbox_type_ == sandbox::mojom::Sandbox::kShapeDetection ||
+ #endif
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+       sandbox_type_ == sandbox::mojom::Sandbox::kPrintBackend ||
+       sandbox_type_ == sandbox::mojom::Sandbox::kScreenAI ||
+diff --git a/sandbox/policy/mojom/sandbox.mojom b/sandbox/policy/mojom/sandbox.mojom
+index 2e237d70bf2..11c6bc66255 100644
+--- a/sandbox/policy/mojom/sandbox.mojom
++++ b/sandbox/policy/mojom/sandbox.mojom
+@@ -90,13 +90,13 @@ enum Sandbox {
+   [EnableIf=is_win] kPdfConversion,
+ 
+   // Interfaces with operating system print drivers.
+-  [EnableIf=is_chromeos|is_linux|is_mac|is_win] kPrintBackend,
++  [EnableIf=is_chromeos|is_linux|is_mac|is_win|is_haiku] kPrintBackend,
+ 
+   // Like kUtility but allows loading of screen AI library.
+-  [EnableIf=is_chromeos|is_linux|is_mac|is_win] kScreenAI,
++  [EnableIf=is_chromeos|is_linux|is_mac|is_win|is_haiku] kScreenAI,
+ 
+   // Like kUtility but allows loading of platform runtime library.
+-  [EnableIf=is_chromeos|is_linux|is_mac|is_win] kPlatformRuntime,
++  [EnableIf=is_chromeos|is_linux|is_mac|is_win|is_haiku] kPlatformRuntime,
+ 
+   // |kXrCompositing| hosts the XR Device Service on Windows and Linux.
+   [EnableIf=is_win|is_linux] kXrCompositing,
+diff --git a/sandbox/policy/sandbox_type.cc b/sandbox/policy/sandbox_type.cc
+index 2d61c0c52ec..5e3c84fee2f 100644
+--- a/sandbox/policy/sandbox_type.cc
++++ b/sandbox/policy/sandbox_type.cc
+@@ -34,7 +34,7 @@ constexpr char kServiceSandbox[] = "service";
+ constexpr char kServiceSandboxWithJit[] = "service_with_jit";
+ constexpr char kSpeechRecognitionSandbox[] = "speech_recognition";
+ 
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+ constexpr char kPrintBackendSandbox[] = "print_backend";
+ constexpr char kScreenAISandbox[] = "screen_ai";
+@@ -175,7 +175,7 @@ void SetCommandLineFlagsForSandboxType(base::CommandLine* command_line,
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+     case Sandbox::kWebNNModelCompilation:
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE)
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+     case Sandbox::kPrintBackend:
+     case Sandbox::kScreenAI:
+@@ -275,7 +275,7 @@ std::string StringFromUtilitySandboxType(Sandbox sandbox_type) {
+       return kServiceSandboxWithJit;
+     case Sandbox::kSpeechRecognition:
+       return kSpeechRecognitionSandbox;
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+     case Sandbox::kPrintBackend:
+       return kPrintBackendSandbox;
+@@ -417,7 +417,7 @@ sandbox::mojom::Sandbox UtilitySandboxTypeFromString(
+   if (sandbox_string == kSpeechRecognitionSandbox) {
+     return Sandbox::kSpeechRecognition;
+   }
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+   if (sandbox_string == kPrintBackendSandbox) {
+     return Sandbox::kPrintBackend;
+-- 
+2.53.0
+

@@ -1,0 +1,41 @@
+From 15c93cb083f571a43dcddcf531d38656699cafe4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 19:22:47 +0700
+Subject: [PATCH 103/129] Haiku: tabs detach again (drop the 0097
+ kNotDetachable guard)
+
+Patch 0097 kept tabs in their strip on Haiku because the bundled Wayland
+server had no xdg_toplevel_drag_v1: a detached tab landed in a browser window
+that was never mapped and the tab vanished. The server now implements the
+protocol (wayland-server patch 0008: the attached toplevel is shown and moved
+with the pointer during the drag), so remove the IS_HAIKU block and use the
+same detach behaviour as desktop Linux (kWaylandXdgToplevelDrag is on by
+default, no other change is needed).
+
+Requires the wayland-server-inproc.so built with wayland-server patch 0008;
+with an older server a detached tab would vanish again.
+---
+ .../browser/ui/views/tabs/dragging/tab_drag_controller.cc  | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+index 442d502a598..c97c1b0973d 100644
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -531,13 +531,6 @@ TabDragController::Liveness TabDragController::Init(
+       ref->detach_behavior_ = DetachBehavior::kNotDetachable;
+     }
+   }
+-#if BUILDFLAG(IS_HAIKU)
+-  // Haiku: the Wayland server has no xdg_toplevel_drag_v1 yet, so a detached
+-  // tab would land in a browser window that is never mapped and the tab
+-  // would vanish. Keep tabs in their strip (reordering still works) until
+-  // the server implements the window-drag protocol (PLAN 6.5c follow-up).
+-  ref->detach_behavior_ = DetachBehavior::kNotDetachable;
+-#endif
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+   ref->source_context_emptiness_tracker_ =
+-- 
+2.53.0
+

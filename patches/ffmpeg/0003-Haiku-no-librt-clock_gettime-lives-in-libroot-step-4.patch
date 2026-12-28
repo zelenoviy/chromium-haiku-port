@@ -1,0 +1,29 @@
+From db24090adf7e43d02e4df8bf4cd754f4d728e967 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 07:16:14 +0700
+Subject: [PATCH 3/3] Haiku: no librt, clock_gettime lives in libroot (step
+ 4.2)
+
+(cherry picked from commit 444c5956e3c46097e89e7f8e53223713f63d5c43)
+---
+ BUILD.gn | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/BUILD.gn b/BUILD.gn
+index d4a3c8f219..83f5ae5c4a 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -401,6 +401,10 @@ target(link_target_type, "ffmpeg_internal") {
+         "z",
+         "rt",
+       ]
++      if (is_haiku) {
++        # Haiku has no librt: clock_gettime and friends live in libroot.
++        libs -= [ "rt" ]
++      }
+     }
+     if (is_component_ffmpeg) {
+       # Export all symbols when building as component.
+-- 
+2.53.0
+

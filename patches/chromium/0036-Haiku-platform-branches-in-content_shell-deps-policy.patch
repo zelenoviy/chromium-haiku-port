@@ -1,0 +1,170 @@
+From d94e6958fa075bb9039e688305847bb8f901d336 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 03:24:58 +0700
+Subject: [PATCH 036/129] Haiku: platform branches in content_shell deps
+ (policy, update_client, clipboard, dragdrop, keycodes, video capture, socket
+ broker, native handles) (step 4.1)
+
+(cherry picked from commit 371d3ff7cc0b8e02dead4d172500eb8a41345195)
+---
+ components/policy/core/common/cloud/cloud_policy_util.cc | 7 ++++---
+ components/update_client/update_query_params.cc          | 2 ++
+ media/capture/video/fake_video_capture_device_factory.cc | 2 +-
+ services/network/public/cpp/socket_broker_impl.cc        | 4 +++-
+ ui/base/clipboard/clipboard_constants.h                  | 5 +++--
+ ui/base/dragdrop/os_exchange_data_provider_factory.cc    | 5 +++--
+ ui/events/keycodes/dom/keycode_converter.cc              | 3 ++-
+ ui/gfx/mojom/native_handle_types_mojom_traits.cc         | 4 ++++
+ 8 files changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/components/policy/core/common/cloud/cloud_policy_util.cc b/components/policy/core/common/cloud/cloud_policy_util.cc
+index db4c6462b22..4ce897c9657 100644
+--- a/components/policy/core/common/cloud/cloud_policy_util.cc
++++ b/components/policy/core/common/cloud/cloud_policy_util.cc
+@@ -24,7 +24,8 @@
+ #include "base/win/wincred_shim.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+ #include <pwd.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -109,7 +110,7 @@ const int kMinimumVersionForExtensionInstallPolicy = 146;
+ }  // namespace
+ 
+ std::string GetMachineName() {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   char hostname[HOST_NAME_MAX];
+   if (gethostname(hostname, HOST_NAME_MAX) == 0)  // Success.
+     return hostname;
+@@ -182,7 +183,7 @@ std::string GetMachineName() {
+ 
+ std::string GetOSVersion() {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_APPLE) || \
+-    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   return base::SysInfo::OperatingSystemVersion();
+ #elif BUILDFLAG(IS_WIN)
+   base::win::OSInfo::VersionNumber version_number =
+diff --git a/components/update_client/update_query_params.cc b/components/update_client/update_query_params.cc
+index b865f09a022..8cbe35f787e 100644
+--- a/components/update_client/update_query_params.cc
++++ b/components/update_client/update_query_params.cc
+@@ -39,6 +39,8 @@ constexpr std::string_view kOs =
+     "fuchsia";
+ #elif BUILDFLAG(IS_OPENBSD)
+     "openbsd";
++#elif BUILDFLAG(IS_HAIKU)
++    "haiku";
+ #else
+ #error "unknown os"
+ #endif
+diff --git a/media/capture/video/fake_video_capture_device_factory.cc b/media/capture/video/fake_video_capture_device_factory.cc
+index 920c9d32678..a922680ba22 100644
+--- a/media/capture/video/fake_video_capture_device_factory.cc
++++ b/media/capture/video/fake_video_capture_device_factory.cc
+@@ -232,7 +232,7 @@ void FakeVideoCaptureDeviceFactory::GetDevicesInfo(
+     VideoCaptureApi api =
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+         VideoCaptureApi::LINUX_V4L2_SINGLE_PLANE;
+-#elif BUILDFLAG(IS_IOS)
++#elif BUILDFLAG(IS_IOS) || BUILDFLAG(IS_HAIKU)
+         VideoCaptureApi::UNKNOWN;
+ #elif BUILDFLAG(IS_MAC)
+         VideoCaptureApi::MACOSX_AVFOUNDATION;
+diff --git a/services/network/public/cpp/socket_broker_impl.cc b/services/network/public/cpp/socket_broker_impl.cc
+index c3c0892ebd8..df68c060150 100644
+--- a/services/network/public/cpp/socket_broker_impl.cc
++++ b/services/network/public/cpp/socket_broker_impl.cc
+@@ -102,7 +102,9 @@ std::pair<ScopedSocketDescriptor, int> CreateSocket(
+   }
+   const int sock_type = type == SocketType::kStream ? SOCK_STREAM : SOCK_DGRAM;
+   int ip_protocol = type == SocketType::kStream ? IPPROTO_TCP : IPPROTO_UDP;
+-  if (address_family == AF_UNIX) {
++  // net::AddressFamily has no AF_UNIX member; compare as int so the check is
++  // well-typed where AF_UNIX is outside the enum's range (Haiku: 9).
++  if (static_cast<int>(address_family) == AF_UNIX) {
+     ip_protocol = 0;
+   }
+   ScopedSocketDescriptor socket(net::CreatePlatformSocket(
+diff --git a/ui/base/clipboard/clipboard_constants.h b/ui/base/clipboard/clipboard_constants.h
+index 5d306919731..25157206d29 100644
+--- a/ui/base/clipboard/clipboard_constants.h
++++ b/ui/base/clipboard/clipboard_constants.h
+@@ -46,7 +46,8 @@ inline constexpr char kMimeTypeWindowDrag[] = "chromium/x-window-drag";
+ 
+ // ----- LINUX & CHROMEOS & FUCHSIA MIME TYPES -----
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+ inline constexpr char kMimeTypeLinuxUtf8String[] = "UTF8_STRING";
+ inline constexpr char kMimeTypeLinuxString[] = "STRING";
+ inline constexpr char kMimeTypeLinuxText[] = "TEXT";
+@@ -64,7 +65,7 @@ inline constexpr char kMimeTypePortalFiles[] = "application/vnd.portal.files";
+         // BUILDFLAG(IS_FUCHSIA)
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
+-    BUILDFLAG(IS_ANDROID)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
+ inline constexpr char kMimeTypeSourceUrl[] = "chromium/x-source-url";
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) ||
+         // BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ANDROID)
+diff --git a/ui/base/dragdrop/os_exchange_data_provider_factory.cc b/ui/base/dragdrop/os_exchange_data_provider_factory.cc
+index 4f3f3f53982..182a7ea7c6c 100644
+--- a/ui/base/dragdrop/os_exchange_data_provider_factory.cc
++++ b/ui/base/dragdrop/os_exchange_data_provider_factory.cc
+@@ -7,7 +7,8 @@
+ #include "base/notreached.h"
+ #include "build/build_config.h"
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_HAIKU)
+ #include "ui/base/dragdrop/os_exchange_data_provider_factory_ozone.h"
+ #include "ui/base/dragdrop/os_exchange_data_provider_non_backed.h"
+ #elif BUILDFLAG(IS_APPLE)
+@@ -21,7 +22,7 @@ namespace ui {
+ // static
+ std::unique_ptr<OSExchangeDataProvider>
+ OSExchangeDataProviderFactory::CreateProvider() {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   // The instance can be nullptr in tests that do not instantiate the platform,
+   // or on platforms that do not implement specific drag'n'drop.  For them,
+   // falling back to the Aura provider should be fine.
+diff --git a/ui/events/keycodes/dom/keycode_converter.cc b/ui/events/keycodes/dom/keycode_converter.cc
+index c69dd14536d..1c96fb181ac 100644
+--- a/ui/events/keycodes/dom/keycode_converter.cc
++++ b/ui/events/keycodes/dom/keycode_converter.cc
+@@ -37,7 +37,8 @@ namespace {
+ #elif BUILDFLAG(IS_ANDROID)
+ #define DOM_CODE(usb, evdev, xkb, win, mac, code, id) \
+   { usb, evdev, code }
+-#elif BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
++// Haiku: native codes are USB HID usages (identity), as on Fuchsia.
+ #define DOM_CODE(usb, evdev, xkb, win, mac, code, id) \
+   { usb, usb, code }
+ #else
+diff --git a/ui/gfx/mojom/native_handle_types_mojom_traits.cc b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+index 22313e64a52..d4b00ece301 100644
+--- a/ui/gfx/mojom/native_handle_types_mojom_traits.cc
++++ b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+@@ -88,6 +88,10 @@ mojo::PlatformHandle StructTraits<
+   return mojo::PlatformHandle(std::move(plane.fd));
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return mojo::PlatformHandle(std::move(plane.vmo));
++#elif BUILDFLAG(IS_HAIKU)
++  // Haiku planes carry no memory handle (software rendering, ADR-0006), so
++  // no native pixmap is ever sent.
++  NOTREACHED();
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ }
+ 
+-- 
+2.53.0
+

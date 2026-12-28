@@ -1,0 +1,35 @@
+From 83b046bb5fdb90302a35073b322a92c9a9a8f8e8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Sat, 12 Dec 2026 01:59:04 +0700
+Subject: [PATCH 109/129] Haiku: use_dbus defaults to false
+
+use_dbus defaulted to is_linux || is_chromeos, and is_linux is true for
+Haiku, so every Haiku build dir that did not pass use_dbus = false got
+the D-Bus clients (notifications, Secret Service, MPRIS, BlueZ, portals,
+memory pressure). Haiku has no desktop session bus; with the HaikuPorts
+dbus package installed, chrome could even connect to a bus nobody
+serves. Native paths (BNotification bridge, BKeyStore, file panel shim)
+cover these features.
+
+Default use_dbus to false on Haiku. The minimal chrome already passed
+use_dbus = false, so its graph does not change; Linux keeps true.
+---
+ build/config/features.gni | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/build/config/features.gni b/build/config/features.gni
+index 2579a2befc3..44d4ffd8991 100644
+--- a/build/config/features.gni
++++ b/build/config/features.gni
+@@ -34,7 +34,7 @@ declare_args() {
+   # libudev usage. This currently only affects the content layer.
+   use_udev = (is_linux && !is_castos) || is_chromeos
+ 
+-  use_dbus = is_linux || is_chromeos
++  use_dbus = (is_linux && !is_haiku) || is_chromeos
+ 
+   use_gio = is_linux && !is_castos && target_os != "android"
+ 
+-- 
+2.53.0
+

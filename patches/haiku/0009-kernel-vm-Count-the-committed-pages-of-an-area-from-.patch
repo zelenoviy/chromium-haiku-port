@@ -1,0 +1,300 @@
+From e4b0948770e8ad40b4ea248e5744fa1938e5a22a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 20:54:18 +0700
+Subject: [PATCH 09/11] kernel/vm: Count the committed pages of an area from
+ the chunks.
+
+compute_area_page_commitment() looked at every page of the area: the
+page's protection, the cache, and the store of the cache. For a 1 TB
+reservation that is 268 million iterations, with a swap lookup in each,
+for every cut of the area.
+
+Count the pages whose protection needs commitment with
+VMAreaPageProtections::CountPages(), which only visits the chunks that
+exist, add the pages that are in the cache (a walk of the cached pages,
+not of the area), and only look for pages in the store of an anonymous
+cache that has swap space allocated at all (VMAnonymousCache::
+HasSwappedPages()); a page can only be in the store if it was stored
+before.
+
+The store lookup still walked every page of the area for vnode caches
+and for anonymous caches that had any page in swap, which made forking
+and cutting large areas slow. Instead, count the pages of a vnode store
+from its contiguous range [virtual_base, virtual_end) with
+VMAreaPageProtections::CountPages(), and walk the swap blocks of an
+anonymous cache (VMAnonymousCache::CountSwappedPages()) instead of its
+pages. Caches without a store need no store lookup at all.
+---
+ src/system/kernel/vm/VMAnonymousCache.cpp     | 51 +++++++++++
+ src/system/kernel/vm/VMAnonymousCache.h       |  6 ++
+ .../kernel/vm/VMAreaPageProtections.cpp       | 41 +++++++++
+ src/system/kernel/vm/VMAreaPageProtections.h  |  2 +
+ src/system/kernel/vm/vm.cpp                   | 91 +++++++++++++++++--
+ 5 files changed, 182 insertions(+), 9 deletions(-)
+
+diff --git a/src/system/kernel/vm/VMAnonymousCache.cpp b/src/system/kernel/vm/VMAnonymousCache.cpp
+index 53c213d5970..cdb7807e5a0 100644
+--- a/src/system/kernel/vm/VMAnonymousCache.cpp
++++ b/src/system/kernel/vm/VMAnonymousCache.cpp
+@@ -17,6 +17,7 @@
+ 
+ 
+ #include "VMAnonymousCache.h"
++#include "VMAreaPageProtections.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -812,6 +813,56 @@ VMAnonymousCache::StoreHasPage(off_t offset)
+ }
+ 
+ 
++/*!	Counts the pages with offsets in [\a startOffset, \a endOffset) that are
++	in the swap space of this cache, are not in the cache itself, and whose
++	protection in \a protections doesn't have any of the bits in
++	\a commitProtection. \a areaBase is the address in the area of the page
++	at \a startOffset. Walks the swap blocks of this cache instead of looking
++	up every page of the range.
++*/
++size_t
++VMAnonymousCache::CountSwappedPages(off_t startOffset, off_t endOffset,
++	addr_t areaBase, const VMAreaPageProtections* protections,
++	uint8 commitProtection)
++{
++	if (fAllocatedSwapSize == 0 || startOffset >= endOffset)
++		return 0;
++
++	const off_t firstPage = startOffset >> PAGE_SHIFT;
++	const off_t endPage = endOffset >> PAGE_SHIFT;
++
++	size_t count = 0;
++	ReadLocker locker(sSwapHashLock);
++	for (SwapHashTable::Iterator it = sSwapHashTable.GetIterator();
++			swap_block* swap = it.Next();) {
++		if (swap->key.cache != this)
++			continue;
++
++		const off_t blockStart = swap->key.page_index;
++		if (blockStart + SWAP_BLOCK_PAGES <= firstPage || blockStart >= endPage)
++			continue;
++
++		for (uint32 i = 0; i < SWAP_BLOCK_PAGES; i++) {
++			const off_t pageIndex = blockStart + i;
++			if (pageIndex < firstPage || pageIndex >= endPage
++					|| swap->swap_slots[i] == SWAP_SLOT_NONE) {
++				continue;
++			}
++
++			const off_t pageOffset = pageIndex << PAGE_SHIFT;
++			const addr_t address
++				= areaBase + (addr_t)(pageOffset - startOffset);
++			if ((protections->Get(address) & commitProtection) == 0
++					&& LookupPage(pageOffset) == NULL) {
++				count++;
++			}
++		}
++	}
++
++	return count;
++}
++
++
+ bool
+ VMAnonymousCache::DebugStoreHasPage(off_t offset)
+ {
+diff --git a/src/system/kernel/vm/VMAnonymousCache.h b/src/system/kernel/vm/VMAnonymousCache.h
+index 8072713efc0..b5bc1f3b994 100644
+--- a/src/system/kernel/vm/VMAnonymousCache.h
++++ b/src/system/kernel/vm/VMAnonymousCache.h
+@@ -10,6 +10,8 @@
+ #define _KERNEL_VM_STORE_ANONYMOUS_H
+ 
+ 
++class VMAreaPageProtections;
++
+ #include <vm/VMCache.h>
+ 
+ 
+@@ -54,6 +56,10 @@ public:
+ 	virtual	void				TakeCommitmentFrom(VMCache* from, off_t commitment);
+ 
+ 	virtual	bool				StoreHasPage(off_t offset);
++			size_t				CountSwappedPages(off_t startOffset,
++									off_t endOffset, addr_t areaBase,
++									const VMAreaPageProtections* protections,
++									uint8 commitProtection);
+ 	virtual	bool				DebugStoreHasPage(off_t offset);
+ 
+ 	virtual	int32				GuardSize()	{ return fGuardedSize; }
+diff --git a/src/system/kernel/vm/VMAreaPageProtections.cpp b/src/system/kernel/vm/VMAreaPageProtections.cpp
+index 0c3a3c30cc3..9325dee378a 100644
+--- a/src/system/kernel/vm/VMAreaPageProtections.cpp
++++ b/src/system/kernel/vm/VMAreaPageProtections.cpp
+@@ -199,6 +199,47 @@ VMAreaPageProtections::AnyPageHas(addr_t address, size_t size,
+ }
+ 
+ 
++/*!	Returns the number of pages in the given range that have any of the
++	protection bits in \a protectionMask.
++*/
++size_t
++VMAreaPageProtections::CountPages(addr_t address, size_t size,
++	uint8 protectionMask) const
++{
++	if (size == 0)
++		return 0;
++
++	const page_num_t firstPage = _Page(address);
++	const page_num_t lastPage = firstPage + size / B_PAGE_SIZE - 1;
++	const size_t end = _LowerBound(_LastChunk(address, size) + 1);
++
++	size_t count = 0, inChunks = 0;
++	for (size_t i = _LowerBound(_FirstChunk(address)); i < end; i++) {
++		const Chunk* chunk = fChunks[i];
++		page_num_t page = chunk->index << kChunkShift;
++		page_num_t chunkLast = page + kChunkPages - 1;
++		if (page < firstPage)
++			page = firstPage;
++		if (chunkLast > lastPage)
++			chunkLast = lastPage;
++
++		inChunks += chunkLast - page + 1;
++		for (; page <= chunkLast; page++) {
++			const uint32 entry = page % kChunkPages;
++			uint8 protection = chunk->entries[entry / 2];
++			protection = (entry % 2 == 0) ? (protection & 0x0f) : (protection >> 4);
++			if ((protection & protectionMask) != 0)
++				count++;
++		}
++	}
++
++	if ((fDefault & protectionMask) != 0)
++		count += lastPage - firstPage + 1 - inChunks;
++
++	return count;
++}
++
++
+ /*!	Frees all chunks that don't intersect with the given range. */
+ void
+ VMAreaPageProtections::Trim(addr_t address, size_t size,
+diff --git a/src/system/kernel/vm/VMAreaPageProtections.h b/src/system/kernel/vm/VMAreaPageProtections.h
+index da08363babb..7b94635c73e 100644
+--- a/src/system/kernel/vm/VMAreaPageProtections.h
++++ b/src/system/kernel/vm/VMAreaPageProtections.h
+@@ -49,6 +49,8 @@ public:
+ 
+ 			bool				AnyPageHas(addr_t address, size_t size,
+ 									uint8 protectionMask) const;
++			size_t				CountPages(addr_t address, size_t size,
++									uint8 protectionMask) const;
+ 
+ 			void				Trim(addr_t address, size_t size,
+ 									uint32 allocationFlags);
+diff --git a/src/system/kernel/vm/vm.cpp b/src/system/kernel/vm/vm.cpp
+index c371934292a..603e8dc99b6 100644
+--- a/src/system/kernel/vm/vm.cpp
++++ b/src/system/kernel/vm/vm.cpp
+@@ -574,18 +574,91 @@ compute_area_page_commitment(VMArea* area)
+ 		return area->cache->page_count;
+ 	}
+ 
+-	const size_t pageCount = area->Size() / B_PAGE_SIZE;
+-	size_t pages = 0;
+-	for (size_t i = 0; i < pageCount; i++) {
+-		const off_t pageOffset = area->cache_offset + i * B_PAGE_SIZE;
+-		if (area->cache->LookupPage(pageOffset) != NULL
+-				|| area->cache->StoreHasPage(pageOffset)) {
+-			pages++;
+-		} else if ((get_area_page_protection(area, area->Base() + i * B_PAGE_SIZE)
+-				& commitProtection) != 0) {
++	// All pages whose protection needs commitment...
++	VMAreaPageProtections* protections = area->page_protections;
++	const uint8 userCommitProtection
++		= commitProtection & (B_READ_AREA | B_WRITE_AREA);
++	size_t pages = protections->CountPages(area->Base(), area->Size(),
++		userCommitProtection);
++
++	// ... plus all other pages that are present in the cache or its store.
++	// Neither of these walks looks at every page of the area: the cache is
++	// walked by its pages, a vnode store holds every page of one contiguous
++	// range, and the swap space of an anonymous cache is walked by its swap
++	// blocks.
++	VMCache* cache = area->cache;
++	const off_t areaStart = area->cache_offset;
++	const off_t areaEnd = areaStart + area->Size();
++	const page_num_t firstPage = areaStart >> PAGE_SHIFT;
++	const page_num_t pageCount = area->Size() / B_PAGE_SIZE;
++
++	if (cache->type == CACHE_TYPE_VNODE) {
++		// VMVnodeCache::StoreHasPage() is true for the pages in
++		// [virtual_base, virtual_end), so every page of the area in that
++		// range is committed, whether or not it is in the cache.
++		const off_t storeStart = ROUNDUP(cache->virtual_base, B_PAGE_SIZE);
++		const off_t storeEnd = ROUNDUP(cache->virtual_end, B_PAGE_SIZE);
++		const off_t from = std::max(areaStart, storeStart);
++		const off_t to = std::min(areaEnd, storeEnd);
++		if (from < to) {
++			const size_t size = to - from;
++			pages += size / B_PAGE_SIZE
++				- protections->CountPages(area->Base() + (from - areaStart),
++					size, userCommitProtection);
++		}
++
++		// Pages in the cache outside of that range.
++		for (VMCachePagesTree::Iterator it = cache->pages.GetIterator(firstPage,
++				true, true); vm_page* page = it.Next();) {
++			if (page->cache_offset >= firstPage + pageCount)
++				break;
++
++			const off_t pageOffset = (off_t)page->cache_offset << PAGE_SHIFT;
++			if (pageOffset >= storeStart && pageOffset < storeEnd)
++				continue;
++
++			const addr_t address
++				= area->Base() + (page->cache_offset - firstPage) * B_PAGE_SIZE;
++			if ((protections->Get(address) & userCommitProtection) == 0)
++				pages++;
++		}
++
++		return pages;
++	}
++
++	for (VMCachePagesTree::Iterator it = cache->pages.GetIterator(firstPage,
++			true, true); vm_page* page = it.Next();) {
++		if (page->cache_offset >= firstPage + pageCount)
++			break;
++
++		const addr_t address
++			= area->Base() + (page->cache_offset - firstPage) * B_PAGE_SIZE;
++		if ((protections->Get(address) & userCommitProtection) == 0)
+ 			pages++;
++	}
++
++	if (cache->type == CACHE_TYPE_RAM) {
++		// Only VMAnonymousCache has a store; VMAnonymousNoSwapCache and its
++		// subclasses don't.
++		VMAnonymousCache* anonymousCache = dynamic_cast<VMAnonymousCache*>(cache);
++		if (anonymousCache != NULL) {
++			pages += anonymousCache->CountSwappedPages(areaStart, areaEnd,
++				area->Base(), protections, userCommitProtection);
++		}
++	} else if (cache->type != CACHE_TYPE_DEVICE
++			&& cache->type != CACHE_TYPE_NULL) {
++		// Unknown cache type: check every page, as before.
++		for (page_num_t i = 0; i < pageCount; i++) {
++			const off_t pageOffset = areaStart + i * B_PAGE_SIZE;
++			if ((protections->Get(area->Base() + i * B_PAGE_SIZE)
++					& userCommitProtection) == 0
++				&& cache->LookupPage(pageOffset) == NULL
++				&& cache->StoreHasPage(pageOffset)) {
++				pages++;
++			}
+ 		}
+ 	}
++
+ 	return pages;
+ }
+ 
+-- 
+2.98.0
+

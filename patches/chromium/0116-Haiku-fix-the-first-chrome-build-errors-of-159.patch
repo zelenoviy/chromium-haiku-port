@@ -1,0 +1,128 @@
+From 2676a1eb75eb8693cc8fd913da2ec0426ee56cef Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 00:21:43 +0700
+Subject: [PATCH 116/129] Haiku: fix the first chrome build errors of 159
+
+- build/config/sanitizers/alloc_token.gni: keep allocation tokens off on
+  Haiku, as PartitionAlloc-Everywhere is disabled there.
+- partition_tls.h: Haiku's SpinningMutex is a 20-byte pthread_mutex_t
+  instead of a 4-byte futex word, so ThreadCache is 1416 bytes instead of
+  1400; add 16 bytes to kThreadCacheStorageSize on POSIX without a Linux
+  kernel (not Apple, not Fuchsia).
+- Settings appearance page: 159 makes themeIdPref_ protected on non-Linux
+  and private on Linux. The Haiku port shows the non-Linux "Reset to
+  default theme" block, whose template reads themeIdPref_, so make the
+  field protected on Haiku too.
+- proxy_config_pref_names.h: 159 moved
+  kEnableProxyOverrideRulesForAllUsers under a platform guard without
+  IS_HAIKU, while its users in proxy_config and the policy handler list
+  include Haiku; add IS_HAIKU to the declaration.
+- webui_location_bar.cc: add Haiku to the Linux branch of
+  PreferredSize() (358 px, the value location_bar.ts already picks for
+  Haiku).
+- chrome_content_browser_client.cc: the new OpenDirectLaunchUrl() helper
+  was guarded without IS_HAIKU, but its caller is compiled on Haiku.
+---
+ .../src/partition_alloc/partition_tls.h                    | 7 +++++++
+ build/config/sanitizers/alloc_token.gni                    | 2 +-
+ chrome/browser/chrome_content_browser_client.cc            | 2 +-
+ .../resources/settings/appearance_page/appearance_page.ts  | 4 ++--
+ chrome/browser/ui/views/location_bar/webui_location_bar.cc | 2 +-
+ components/proxy_config/proxy_config_pref_names.h          | 2 +-
+ 6 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_tls.h b/base/allocator/partition_allocator/src/partition_alloc/partition_tls.h
+index dd7af4f035b..20aa3189d8d 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_tls.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_tls.h
+@@ -101,11 +101,18 @@ constexpr inline uintptr_t kTombstoneMask = ~kTombstone;
+ // `kThreadCacheStorageSize - sizeof(ThreadCache) <= 8`, so any change to
+ // `sizeof(ThreadCache)` triggers a compile-time failure pointing here.
+ #if PA_BUILDFLAG(HAS_64_BIT_POINTERS)
++// Haiku (and other POSIX systems without a Linux kernel) use pthread_mutex_t
++// (20 B on Haiku) instead of a 4 B futex word in SpinningMutex, so ThreadCache
++// is 16 B larger there.
+ constexpr inline size_t kThreadCacheStorageSize =
+     1392 + (PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE) ? 8 : 0) +
+     ((PA_BUILDFLAG(EXPENSIVE_DCHECKS_ARE_ON) ||
+       PA_BUILDFLAG(ENABLE_PARTITION_LOCK_REENTRANCY_CHECK))
+          ? 8
++         : 0) +
++    ((PA_BUILDFLAG(IS_POSIX) && !PA_CONFIG(HAS_LINUX_KERNEL) &&
++      !PA_BUILDFLAG(IS_APPLE) && !PA_BUILDFLAG(IS_FUCHSIA))
++         ? 16
+          : 0);
+ #else
+ constexpr inline size_t kThreadCacheStorageSize =
+diff --git a/build/config/sanitizers/alloc_token.gni b/build/config/sanitizers/alloc_token.gni
+index 477c0c2de8c..94d311d8ebe 100644
+--- a/build/config/sanitizers/alloc_token.gni
++++ b/build/config/sanitizers/alloc_token.gni
+@@ -25,7 +25,7 @@ declare_args() {
+       !optimize_for_size &&
+       # PartitionAlloc-Everywhere is disabled in these configurations.
+       !is_cronet_build && !is_asan && !is_hwasan && !is_lsan && !is_tsan &&
+-      !is_msan && !(is_win && is_debug)
++      !is_msan && !(is_win && is_debug) && !is_haiku
+ }
+ 
+ # PartitionAlloc-Everywhere is disabled in these toolchains, regardless of
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index c5d04a18c04..5bde7d77933 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1238,7 +1238,7 @@ const char kDisableSandboxExternalProtocolSwitch[] =
+ 
+ // Direct launch schemes (google-chrome:, chromium:) are not supported on
+ // Android.
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || \
+     BUILDFLAG(IS_WIN)
+ // Opens the inner URL of a direct launch scheme URL (e.g. google-chrome:) in
+ // `web_contents`, if it still exists.
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+index 80d868b0fb1..1c92712950e 100644
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -215,10 +215,10 @@ export class SettingsAppearancePageElement extends
+       PrefObject<Record<string, boolean>>|undefined = undefined;
+   private accessor sidePanelIsRightAlignedPref_: PrefObject<boolean>|undefined =
+       undefined;
+-  // <if expr="not is_linux">
++  // <if expr="not is_linux or is_haiku">
+   protected accessor themeIdPref_: PrefObject<string>|undefined = undefined;
+   // </if>
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   private accessor themeIdPref_: PrefObject<string>|undefined = undefined;
+   // </if>
+   private accessor themePolicyColorPref_: PrefObject<number>|undefined =
+diff --git a/chrome/browser/ui/views/location_bar/webui_location_bar.cc b/chrome/browser/ui/views/location_bar/webui_location_bar.cc
+index 4788aaf76f4..7bf5d7e66fc 100644
+--- a/chrome/browser/ui/views/location_bar/webui_location_bar.cc
++++ b/chrome/browser/ui/views/location_bar/webui_location_bar.cc
+@@ -639,7 +639,7 @@ gfx::Size WebUILocationBar::PreferredSize() const {
+   constexpr int kPreferredWidth = 258;
+ #elif BUILDFLAG(IS_MAC)
+   constexpr int kPreferredWidth = 292;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   constexpr int kPreferredWidth = 358;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   constexpr int kPreferredWidth = 284;
+diff --git a/components/proxy_config/proxy_config_pref_names.h b/components/proxy_config/proxy_config_pref_names.h
+index b287c69866c..63cb4e7e106 100644
+--- a/components/proxy_config/proxy_config_pref_names.h
++++ b/components/proxy_config/proxy_config_pref_names.h
+@@ -30,7 +30,7 @@ inline constexpr char kProxyOverrideRulesScope[] = "proxy_override_rules_scope";
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) ||
+         // BUILDFLAG(IS_ANDROID)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
+     BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+ // Preference to store the value of the "EnableProxyOverrideRulesForAllUsers"
+ // policy.
+-- 
+2.53.0
+

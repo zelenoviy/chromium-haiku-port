@@ -1,0 +1,32 @@
+From 7bcd7190542f9f183af5b128c57785d592dec022 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 13:46:52 +0700
+Subject: [PATCH 007/129] PartitionAlloc: no allocator shim on Haiku for now
+
+use_allocator_shim_default=false for is_haiku, which also turns off PartitionAlloc-Everywhere and BackupRefPtr by default. Temporary (see haiku-port ADR-0009).
+
+(cherry picked from commit e930c688fba0b8cf5508ec7254edf65f70989e51)
+---
+ build_overrides/partition_alloc.gni | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/build_overrides/partition_alloc.gni b/build_overrides/partition_alloc.gni
+index f08e9173f83..48f3d9b2fc1 100644
+--- a/build_overrides/partition_alloc.gni
++++ b/build_overrides/partition_alloc.gni
+@@ -103,6 +103,12 @@ if (is_cronet_for_aosp_build) {
+   use_allocator_shim_default = false
+ }
+ 
++# Haiku: no allocator shim (and so no PartitionAlloc-Everywhere / BRP) until
++# the port is far enough to bring them up.
++if (is_haiku) {
++  use_allocator_shim_default = false
++}
++
+ shim_supports_sized_dealloc_default = use_sized_deallocation
+ 
+ shim_supports_alloc_token_default = use_alloc_token
+-- 
+2.53.0
+

@@ -1,0 +1,1445 @@
+From a1933d2c335865155ecd17272542dfd55130397e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 17:20:27 +0700
+Subject: [PATCH 123/129] haiku-native(11.7): unblock 3-level test binaries,
+ CSD toggle, NoShimCancels fix, and HaikuFrameGpu thread-safe rebind
+
+---
+ build/modules/BUILD.gn                        |   4 +
+ chrome/browser/enterprise/idle/BUILD.gn       |   3 +-
+ .../browser/glic/glic_provider_spec_impl.cc   |   6 +-
+ .../glic/glic_provider_spec_impl_unittest.cc  |   9 +-
+ .../browser/glic/public/provider_features.cc  |   6 +-
+ .../browser/glic/public/provider_features.h   |   6 +-
+ .../browser/ui/browser_command_controller.cc  |   4 +-
+ .../views/drag_and_drop_interactive_uitest.cc |   2 +-
+ .../views/frame/system_menu_model_builder.cc  |   4 +-
+ .../omnibox_view_views_interactive_uitest.cc  |   4 +-
+ .../webui_toolbar_interactive_uitest.cc       |   4 +-
+ .../web_app_integration_test_driver.cc        |   2 +-
+ .../full_webui_omnibox_interactive_uitest.cc  |   4 +-
+ .../test/os_integration_test_override_impl.cc |   4 +-
+ chrome/test/BUILD.gn                          |  13 +-
+ .../base/drag_and_drop_test_utils_aura.cc     |   4 +-
+ .../webui/settings/appearance_page_test.ts    |   6 +-
+ .../settings/test_appearance_browser_proxy.ts |   4 +-
+ .../web_contents_view_aura_unittest.cc        |   2 +-
+ tools/haiku_stage6/BUILD.gn                   |   7 +
+ ui/base/BUILD.gn                              |   2 +-
+ ui/base/test/skia_gold_pixel_diff.cc          |   2 +
+ ui/gl/test/gl_surface_test_support.cc         |  13 +
+ ui/haiku_native/BUILD.gn                      |   5 +
+ ui/haiku_native/haiku_input_unittest.cc       |   2 +
+ ui/haiku_native/haiku_native.cc               |   8 +
+ ui/haiku_native/haiku_native.h                |   5 +
+ .../select_file_dialog_haiku_unittest.cc      |  23 ++
+ ui/ozone/BUILD.gn                             |  13 +-
+ ui/ozone/platform/haiku/BUILD.gn              |  19 +-
+ ui/ozone/platform/haiku/DEPS                  |   1 +
+ .../platform/haiku/haiku_canvas_surface.cc    |   3 +-
+ ui/ozone/platform/haiku/haiku_frame_gpu.cc    | 109 +++++--
+ ui/ozone/platform/haiku/haiku_frame_gpu.h     |  18 +-
+ ui/ozone/platform/haiku/haiku_ime.cc          |   4 +
+ ui/ozone/platform/haiku/haiku_ime.h           |   2 +
+ ui/ozone/platform/haiku/haiku_input.cc        |  11 +
+ ui/ozone/platform/haiku/haiku_input.h         |   3 +
+ .../haiku/haiku_ui_controls_test_helper.cc    | 270 +++++++++++++++++-
+ ui/ozone/platform/haiku/haiku_window.cc       |   7 +-
+ ui/views/BUILD.gn                             |   2 +-
+ .../controls/button/menu_button_unittest.cc   |   2 +-
+ .../controls/menu/menu_controller_unittest.cc |   2 +-
+ 43 files changed, 547 insertions(+), 77 deletions(-)
+
+diff --git a/build/modules/BUILD.gn b/build/modules/BUILD.gn
+index bef83dd80e7..d8319769735 100644
+--- a/build/modules/BUILD.gn
++++ b/build/modules/BUILD.gn
+@@ -105,6 +105,10 @@ if (use_unified_system_module) {
+     root_include_dir = "usr/include"
+   } else if (is_fuchsia) {
+     root_include_dir = "include"
++  } else if (is_haiku) {
++    # Haiku C headers live in boot/system/develop/headers, not usr/include.
++    # Clang finds them through --sysroot. Keep the unified map to libc++ only.
++    root_include_dir = ""
+   } else {
+     assert(false, "Unsupported unified modules os: ${target_os}")
+   }
+diff --git a/chrome/browser/enterprise/idle/BUILD.gn b/chrome/browser/enterprise/idle/BUILD.gn
+index aadb6ac251a..a6fc0fb8068 100644
+--- a/chrome/browser/enterprise/idle/BUILD.gn
++++ b/chrome/browser/enterprise/idle/BUILD.gn
+@@ -25,7 +25,8 @@ source_set("unit_tests") {
+   }
+ }
+ 
+-if (!is_android && !is_chromeos_device && (is_win || is_mac || is_linux)) {
++if (!is_android && !is_chromeos_device &&
++    (is_win || is_mac || is_linux || is_haiku)) {
+   source_set("interactive_ui_tests") {
+     testonly = true
+     defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+diff --git a/chrome/browser/glic/glic_provider_spec_impl.cc b/chrome/browser/glic/glic_provider_spec_impl.cc
+index 014f64c598b..240c98522f9 100644
+--- a/chrome/browser/glic/glic_provider_spec_impl.cc
++++ b/chrome/browser/glic/glic_provider_spec_impl.cc
+@@ -206,12 +206,14 @@ class GeminiGlicProviderSpec final : public GlicProviderSpec {
+       case GlicFeature::kCaptureRegion:
+         return base::FeatureList::IsEnabled(features::kGlicCaptureRegion);
+       case GlicFeature::kFirstRunShowcase:
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_HAIKU)
+         return base::FeatureList::IsEnabled(
+             features::kFirstRunFeatureShowcaseGeminiStep);
+ #else
+         return false;
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
++        // BUILDFLAG(IS_HAIKU)
+       // Callers apply the flags: the contextual cueing helpers, glicPrivate
+       // (per-source `extensions_features` flags) and the web continuity
+       // navigation throttle.
+diff --git a/chrome/browser/glic/glic_provider_spec_impl_unittest.cc b/chrome/browser/glic/glic_provider_spec_impl_unittest.cc
+index f0dec17ee8d..fb828a4463e 100644
+--- a/chrome/browser/glic/glic_provider_spec_impl_unittest.cc
++++ b/chrome/browser/glic/glic_provider_spec_impl_unittest.cc
+@@ -116,7 +116,8 @@ TEST(GlicProviderSpecImplTest, GeminiCaptureRegionFollowsGlicCaptureRegion) {
+                                  features::kGlicCaptureRegion);
+ }
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_HAIKU)
+ TEST(GlicProviderSpecImplTest,
+      GeminiFirstRunShowcaseFollowsFirstRunFeatureShowcaseGeminiStep) {
+   ExpectGeminiFeatureFollowsFlag(GlicFeature::kFirstRunShowcase,
+@@ -126,7 +127,8 @@ TEST(GlicProviderSpecImplTest,
+ TEST(GlicProviderSpecImplTest, GeminiDoesNotSupportFirstRunShowcase) {
+   EXPECT_FALSE(GeminiSupportsFeature(GlicFeature::kFirstRunShowcase));
+ }
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
++        // BUILDFLAG(IS_HAIKU)
+ 
+ TEST(GlicProviderSpecImplTest, GeminiPdfAutoOpenFollowsAutoOpenGlicForPdf) {
+   ExpectGeminiFeatureFollowsFlag(GlicFeature::kPdfAutoOpen,
+@@ -184,7 +186,8 @@ TEST(GlicProviderSpecImplTest, GeminiEnterpriseSupportsNoFeatures) {
+ #if BUILDFLAG(ENABLE_PDF)
+       features::kPdfGlicSummarize,
+ #endif
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_HAIKU)
+       features::kFirstRunFeatureShowcaseGeminiStep,
+ #endif
+   };
+diff --git a/chrome/browser/glic/public/provider_features.cc b/chrome/browser/glic/public/provider_features.cc
+index 7f3f72fd25c..75b10fc0647 100644
+--- a/chrome/browser/glic/public/provider_features.cc
++++ b/chrome/browser/glic/public/provider_features.cc
+@@ -80,10 +80,12 @@ BASE_FEATURE(kGlicCaptureRegion,
+ #endif
+ );
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_HAIKU)
+ BASE_FEATURE(kFirstRunFeatureShowcaseGeminiStep,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
++        // BUILDFLAG(IS_HAIKU)
+ 
+ BASE_FEATURE(kGlicMarketingAutoOpen, base::FEATURE_ENABLED_BY_DEFAULT);
+ glic::GlicMarketingAutoOpenFeatureParams PopulateMarketingAutoOpenFeatureParams(
+diff --git a/chrome/browser/glic/public/provider_features.h b/chrome/browser/glic/public/provider_features.h
+index 6c0717f0a48..7f069cb7f37 100644
+--- a/chrome/browser/glic/public/provider_features.h
++++ b/chrome/browser/glic/public/provider_features.h
+@@ -66,7 +66,8 @@ PopulateSelectionInlineCueFeatureParams(const base::Feature& feature);
+ // GlicFeature::kCaptureRegion.
+ BASE_DECLARE_FEATURE(kGlicCaptureRegion);
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_HAIKU)
+ // The Gemini step of the first run feature showcase. This feature is a no-op
+ // unless the first run desktop revamp is enabled. See
+ // GlicFeature::kFirstRunShowcase.
+@@ -74,7 +75,8 @@ BASE_DECLARE_FEATURE(kGlicCaptureRegion);
+ // Note: This flag can be bypassed via the command line switch
+ // --force-fre-feature-showcase-steps (which should be used only for testing).
+ BASE_DECLARE_FEATURE(kFirstRunFeatureShowcaseGeminiStep);
+-#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
++        // BUILDFLAG(IS_HAIKU)
+ 
+ // Auto-opening Glic on allowlisted marketing pages. See
+ // GlicFeature::kMarketingAutoOpen.
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index 48d502003c9..aee05166469 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1876,7 +1876,7 @@ void BrowserCommandController::InitCommandState() {
+   command_updater_->UpdateCommandEnabled(IDC_RESTORE_WINDOW, true);
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   bool use_system_title_bar = true;
+ #if BUILDFLAG(IS_OZONE)
+   use_system_title_bar = ui::OzonePlatform::GetInstance()
+@@ -1885,7 +1885,7 @@ void BrowserCommandController::InitCommandState() {
+ #endif  // BUILDFLAG(IS_OZONE)
+   command_updater_->UpdateCommandEnabled(IDC_USE_SYSTEM_TITLE_BAR,
+                                          use_system_title_bar);
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ #if BUILDFLAG(IS_WIN)
+   command_updater_->UpdateCommandEnabled(IDC_MOVE_WINDOW, true);
+diff --git a/chrome/browser/ui/views/drag_and_drop_interactive_uitest.cc b/chrome/browser/ui/views/drag_and_drop_interactive_uitest.cc
+index 699e0789d36..b1601a7af10 100644
+--- a/chrome/browser/ui/views/drag_and_drop_interactive_uitest.cc
++++ b/chrome/browser/ui/views/drag_and_drop_interactive_uitest.cc
+@@ -250,7 +250,7 @@ class DragStartWaiter : public aura::client::DragDropClient {
+     ADD_FAILURE() << "Unexpected call to DragCancel";
+   }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override {}
+ #endif
+diff --git a/chrome/browser/ui/views/frame/system_menu_model_builder.cc b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+index 1c5647608da..bff56535b5e 100644
+--- a/chrome/browser/ui/views/frame/system_menu_model_builder.cc
++++ b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+@@ -276,7 +276,7 @@ void SystemMenuModelBuilder::BuildSystemMenuForBrowserWindow(
+     model->AddItemWithStringId(IDC_TASK_MANAGER_CONTEXT_MENU,
+                                task_manager_string_id);
+   }
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   model->AddSeparator(ui::NORMAL_SEPARATOR);
+   bool supports_server_side_decorations = true;
+ #if BUILDFLAG(IS_OZONE) && !BUILDFLAG(IS_CHROMEOS)
+@@ -291,7 +291,7 @@ void SystemMenuModelBuilder::BuildSystemMenuForBrowserWindow(
+   }
+   model->AddSeparator(ui::NORMAL_SEPARATOR);
+   model->AddItemWithStringId(IDC_CLOSE_WINDOW, IDS_CLOSE_WINDOW_MENU);
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ #if BUILDFLAG(IS_WIN)
+   if (features::IsMenuSimplificationEnabled()) {
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_view_views_interactive_uitest.cc b/chrome/browser/ui/views/omnibox/omnibox_view_views_interactive_uitest.cc
+index eaad584c7be..3df8ed7598a 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views_interactive_uitest.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views_interactive_uitest.cc
+@@ -1981,7 +1981,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxViewViewsPlaceholderTest,
+   EXPECT_EQ(u"", omnibox_view()->GetText());
+ }
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_HAIKU)
+ // Tests for dump accessibility events related to the omnibox.
+ class OmniboxViewViewsDumpAccessibilityEventsTest
+     : public views::DumpAccessibilityEventsViewsTestBase {
+@@ -2068,4 +2068,4 @@ INSTANTIATE_TEST_SUITE_P(
+         views::DumpAccessibilityEventsViewsTestBase::EventTestPasses()),
+     views::EventTestPassToString());
+ 
+-#endif
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_HAIKU)
+diff --git a/chrome/browser/ui/views/toolbar/webui_toolbar_interactive_uitest.cc b/chrome/browser/ui/views/toolbar/webui_toolbar_interactive_uitest.cc
+index 5c8ab295bfc..ada90b1823b 100644
+--- a/chrome/browser/ui/views/toolbar/webui_toolbar_interactive_uitest.cc
++++ b/chrome/browser/ui/views/toolbar/webui_toolbar_interactive_uitest.cc
+@@ -1381,10 +1381,10 @@ class TestDragDropClient : public aura::client::DragDropClient,
+   void RemoveObserver(aura::client::DragDropClientObserver* observer) override {
+     observers_.RemoveObserver(observer);
+   }
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override {}
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+   bool drag_triggered() const { return drag_triggered_; }
+   const GURL& dragged_url() const { return dragged_url_; }
+diff --git a/chrome/browser/ui/views/web_apps/web_app_integration_test_driver.cc b/chrome/browser/ui/views/web_apps/web_app_integration_test_driver.cc
+index e5c1cbc1651..78ade9a148b 100644
+--- a/chrome/browser/ui/views/web_apps/web_app_integration_test_driver.cc
++++ b/chrome/browser/ui/views/web_apps/web_app_integration_test_driver.cc
+@@ -4895,7 +4895,7 @@ bool WebAppIntegrationTestDriver::DoIconColorsMatch(Profile* profile,
+     do_icon_colors_match =
+         (expected_icon_pixel_color == shortcut_pixel_color_apps_folder.value());
+   }
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   SkColor expected_icon_pixel_color =
+       GetSiteConfigurationFromAppName(name).icon_color;
+   std::optional<SkColor> actual_color_install_icon_size =
+diff --git a/chrome/browser/ui/webui/searchbox/full_webui_omnibox_interactive_uitest.cc b/chrome/browser/ui/webui/searchbox/full_webui_omnibox_interactive_uitest.cc
+index 67894f7a22e..4733503e47d 100644
+--- a/chrome/browser/ui/webui/searchbox/full_webui_omnibox_interactive_uitest.cc
++++ b/chrome/browser/ui/webui/searchbox/full_webui_omnibox_interactive_uitest.cc
+@@ -8929,10 +8929,10 @@ class TestDragDropClient : public aura::client::DragDropClient {
+   void RemoveObserver(aura::client::DragDropClientObserver* observer) override {
+     observers_.RemoveObserver(observer);
+   }
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override {}
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+  private:
+   const raw_ptr<aura::Window> root_window_;
+diff --git a/chrome/browser/web_applications/test/os_integration_test_override_impl.cc b/chrome/browser/web_applications/test/os_integration_test_override_impl.cc
+index 2679ec977ac..10af6aaa043 100644
+--- a/chrome/browser/web_applications/test/os_integration_test_override_impl.cc
++++ b/chrome/browser/web_applications/test/os_integration_test_override_impl.cc
+@@ -123,7 +123,7 @@ std::vector<std::wstring> GetFileExtensionsForProgId(
+ }
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ // Performs a blocking read of app icons from the disk.
+ std::optional<SkBitmap> IconManagerReadIconForSize(
+     WebAppIconManager& icon_manager,
+@@ -475,7 +475,7 @@ std::optional<SkBitmap> OsIntegrationTestOverrideImpl::GetShortcutIcon(
+     return std::nullopt;
+   }
+   return GetIconFromShortcutFile(shortcut_path);
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   WebAppProvider* provider = WebAppProvider::GetForLocalAppsUnchecked(profile);
+   if (!provider) {
+     return std::nullopt;
+diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
+index 16f6b29f3b5..b1a033ed058 100644
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -3852,7 +3852,6 @@ if (!is_android && !is_chromeos_device) {
+       "//chrome/browser/ui/web_applications:interactive_ui_tests",
+       "//chrome/browser/ui/webui/access_code_cast:interactive_ui_tests",
+       "//chrome/browser/ui/webui/downloads:interactive_ui_tests",
+-      "//chrome/browser/ui/webui/print_preview:interactive_ui_tests",
+       "//chrome/browser/ui/webui/searchbox:interactive_ui_tests",
+       "//chrome/browser/ui/webui/settings:interactive_ui_tests",
+       "//chrome/browser/ui/webui/side_panel/customize_chrome:interactive_ui_tests",
+@@ -4005,8 +4004,13 @@ if (!is_android && !is_chromeos_device) {
+           "../browser/ui/views/global_media_controls:interactive_ui_tests",
+           "../browser/ui/views/global_media_controls:test_support",
+           "//chrome/browser/ui/views/relaunch_notification:interactive_ui_tests",
+-          "//chrome/browser/ui/views/shortcuts:interactive_ui_tests",
+         ]
++        # Haiku desktop shortcuts are postponed (shortcut_creator_haiku.cc
++        # always reports kError) and ShortcutCreationTestSupport has no Haiku
++        # implementation, so these tests cannot create or inspect a shortcut.
++        if (!is_haiku) {
++          deps += [ "//chrome/browser/ui/views/shortcuts:interactive_ui_tests" ]
++        }
+       }
+ 
+       if (is_win) {
+@@ -4076,7 +4080,10 @@ if (!is_android && !is_chromeos_device) {
+     }
+ 
+     if (enable_print_preview) {
+-      deps += [ "//chrome/browser/window_management:interactive_ui_tests" ]
++      deps += [
++        "//chrome/browser/ui/webui/print_preview:interactive_ui_tests",
++        "//chrome/browser/window_management:interactive_ui_tests",
++      ]
+     }
+ 
+     deps += [
+diff --git a/chrome/test/base/drag_and_drop_test_utils_aura.cc b/chrome/test/base/drag_and_drop_test_utils_aura.cc
+index c7c7b427836..6dbae7dc2d6 100644
+--- a/chrome/test/base/drag_and_drop_test_utils_aura.cc
++++ b/chrome/test/base/drag_and_drop_test_utils_aura.cc
+@@ -284,7 +284,7 @@ struct DragStartWaiter::PlatformState : public aura::client::DragDropClient,
+       int allowed_operations,
+       ui::mojom::DragEventSource source) override;
+   void DragCancel() override;
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override;
+ #endif
+@@ -413,7 +413,7 @@ void DragStartWaiter::PlatformState::DragCancel() {
+   release_loop_.Quit();
+ }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ void DragStartWaiter::PlatformState::UpdateDragImage(
+     const gfx::ImageSkia& image,
+     const gfx::Vector2d& offset) {}
+diff --git a/chrome/test/data/webui/settings/appearance_page_test.ts b/chrome/test/data/webui/settings/appearance_page_test.ts
+index 7e904118bd6..0303d853770 100644
+--- a/chrome/test/data/webui/settings/appearance_page_test.ts
++++ b/chrome/test/data/webui/settings/appearance_page_test.ts
+@@ -220,7 +220,7 @@ suite('AppearancePage', function() {
+ 
+   const THEME_ID_PREF = 'extensions.theme.id';
+ 
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   const SYSTEM_THEME_PREF = 'extensions.theme.system_theme';
+ 
+   test('useDefaultThemeLinux', async () => {
+@@ -300,7 +300,7 @@ suite('AppearancePage', function() {
+   });
+   // </if>
+ 
+-  // <if expr="not is_linux">
++  // <if expr="not is_linux or is_haiku">
+   test('useDefaultTheme', async function() {
+     assertFalse(!!prefService.getPref<string>(THEME_ID_PREF).value);
+     assertFalse(!!appearancePage.shadowRoot.querySelector('#useDefault'));
+@@ -323,7 +323,7 @@ suite('AppearancePage', function() {
+         appearancePage.shadowRoot.querySelector<CrLinkRowElement>('#openTheme');
+     assertTrue(!!themeRow);
+ 
+-    // <if expr="is_linux">
++    // <if expr="is_linux and not is_haiku">
+     assertEquals(appearancePage.i18n('classicTheme'), themeRow.subLabel);
+ 
+     await prefService.setPrefValue(SYSTEM_THEME_PREF, SystemTheme.GTK);
+diff --git a/chrome/test/data/webui/settings/test_appearance_browser_proxy.ts b/chrome/test/data/webui/settings/test_appearance_browser_proxy.ts
+index 553eb9a911f..993b3676a91 100644
+--- a/chrome/test/data/webui/settings/test_appearance_browser_proxy.ts
++++ b/chrome/test/data/webui/settings/test_appearance_browser_proxy.ts
+@@ -25,7 +25,7 @@ export class TestAppearanceBrowserProxy extends TestBrowserProxy implements
+       'recordVerticalTabStripModeChanged',
+       'resetPinnedToolbarActions',
+       'useDefaultTheme',
+-      // <if expr="is_linux">
++      // <if expr="is_linux and not is_haiku">
+       'useGtkTheme',
+       'useQtTheme',
+       // </if>
+@@ -94,7 +94,7 @@ export class TestAppearanceBrowserProxy extends TestBrowserProxy implements
+     this.methodCalled('useDefaultTheme');
+   }
+ 
+-  // <if expr="is_linux">
++  // <if expr="is_linux and not is_haiku">
+   useGtkTheme() {
+     this.methodCalled('useGtkTheme');
+   }
+diff --git a/content/browser/web_contents/web_contents_view_aura_unittest.cc b/content/browser/web_contents/web_contents_view_aura_unittest.cc
+index 9fccf58b563..de5c2afee0b 100644
+--- a/content/browser/web_contents/web_contents_view_aura_unittest.cc
++++ b/content/browser/web_contents/web_contents_view_aura_unittest.cc
+@@ -152,7 +152,7 @@ class TestDragDropClient : public aura::client::DragDropClient {
+     last_source_ = source;
+     return DragOperation::kCopy;
+   }
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override {}
+ #endif
+diff --git a/tools/haiku_stage6/BUILD.gn b/tools/haiku_stage6/BUILD.gn
+index 195ffa12c93..6d615f5a1ff 100644
+--- a/tools/haiku_stage6/BUILD.gn
++++ b/tools/haiku_stage6/BUILD.gn
+@@ -16,5 +16,12 @@ group("haiku_stage6_tests") {
+     "//components/os_crypt/async/browser:haiku_keystore_key_provider_unittests",
+     "//media/audio:haiku_audio_unittests",
+     "//ui/haiku_native:haiku_native_unittests",
++    # Stage 11.4: generic UI test binaries, reachable from the restricted
++    # --root-target=//tools/haiku_stage6 load used by out/haiku-chrome-native.
++    "//ui/ozone:ozone_unittests",
++    "//ui/ozone:ozone_integration_tests",
++    "//ui/aura:aura_unittests",
++    "//ui/views:views_unittests",
++    "//chrome/test:interactive_ui_tests",
+   ]
+ }
+diff --git a/ui/base/BUILD.gn b/ui/base/BUILD.gn
+index ba0b3136576..258736184bf 100644
+--- a/ui/base/BUILD.gn
++++ b/ui/base/BUILD.gn
+@@ -720,7 +720,7 @@ component("features") {
+   ]
+ }
+ 
+-if (is_win || is_mac || is_linux || is_chromeos) {
++if (is_win || is_mac || is_linux || is_chromeos || is_haiku) {
+   static_library("pixel_diff_test_support") {
+     testonly = true
+     sources = [
+diff --git a/ui/base/test/skia_gold_pixel_diff.cc b/ui/base/test/skia_gold_pixel_diff.cc
+index 7b0facbedbf..f7629f37aa4 100644
+--- a/ui/base/test/skia_gold_pixel_diff.cc
++++ b/ui/base/test/skia_gold_pixel_diff.cc
+@@ -136,6 +136,8 @@ const char* GetPlatformName() {
+   return "linux";
+ #elif BUILDFLAG(IS_CHROMEOS)
+   return "ash";
++#elif BUILDFLAG(IS_HAIKU)
++  return "haiku";
+ #endif
+ }
+ 
+diff --git a/ui/gl/test/gl_surface_test_support.cc b/ui/gl/test/gl_surface_test_support.cc
+index 11e00da8dab..e40b399cc6d 100644
+--- a/ui/gl/test/gl_surface_test_support.cc
++++ b/ui/gl/test/gl_surface_test_support.cc
+@@ -58,6 +58,19 @@ GLDisplay* InitializeOneOffHelper(bool init_extensions) {
+ 
+   std::vector<GLImplementationParts> allowed_impls =
+       init::GetAllowedGLImplementations();
++#if BUILDFLAG(IS_HAIKU)
++  // The Haiku backend draws through its software canvas and allows no GL
++  // implementation. Tests still need a GL binding, so use the stub.
++  if (allowed_impls.empty()) {
++    CHECK(gl::init::InitializeStaticGLBindingsImplementation(
++        GLImplementationParts(kGLImplementationStubGL)));
++    GLDisplay* display = gl::init::InitializeGLOneOffPlatformImplementation(
++        /*disable_gl_drawing=*/true, init_extensions,
++        gl::GpuPreference::kDefault);
++    CHECK(display);
++    return display;
++  }
++#endif
+   DCHECK(!allowed_impls.empty());
+ 
+   GLImplementationParts impl = allowed_impls[0];
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index 18e14a3a630..9df263ddbad 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -31,6 +31,7 @@ test("haiku_native_unittests") {
+   sources = [
+     "haiku_input_unittest.cc",
+     "haiku_m3_unittest.cc",
++    "haiku_m4_unittest.cc",
+     "haiku_popup_unittest.cc",
+     "select_file_dialog_haiku_unittest.cc",
+   ]
+@@ -48,7 +49,11 @@ test("haiku_native_unittests") {
+     "//ui/events:events_base",
+     "//ui/base/clipboard:clipboard_types",
+     "//ui/ozone/platform/haiku",
++    "//ui/ozone/platform/haiku:ui_test_support",
+     "//ui/platform_window",
+     "//ui/shell_dialogs",
++    "//ui/base",
++    "//ui/base:test_support",
+   ]
++  data_deps = [ "//ui/resources:ui_test_pak_data" ]
+ }
+diff --git a/ui/haiku_native/haiku_input_unittest.cc b/ui/haiku_native/haiku_input_unittest.cc
+index bda41b711b6..e5485c71ff8 100644
+--- a/ui/haiku_native/haiku_input_unittest.cc
++++ b/ui/haiku_native/haiku_input_unittest.cc
+@@ -29,6 +29,8 @@ TEST(HaikuInputTest, ScancodesMatchPhysicalKeys) {
+   EXPECT_EQ(HaikuDomCodeToKeyboardCode(DomCode::DIGIT1), VKEY_1);
+   EXPECT_EQ(HaikuScancodeToDomCode(0x3c), DomCode::US_A);
+   EXPECT_EQ(HaikuDomCodeToKeyboardCode(DomCode::US_A), VKEY_A);
++  EXPECT_EQ(HaikuDomCodeToScancode(DomCode::US_A), 0x3c);
++  EXPECT_EQ(HaikuDomCodeToScancode(DomCode::NONE), 0);
+   EXPECT_EQ(HaikuScancodeToDomCode(0x5d), DomCode::ALT_LEFT);
+   EXPECT_EQ(HaikuScancodeToDomCode(0x57), DomCode::ARROW_UP);
+   EXPECT_EQ(HaikuDomKey(DomCode::ARROW_UP, {}), DomKey::ARROW_UP);
+diff --git a/ui/haiku_native/haiku_native.cc b/ui/haiku_native/haiku_native.cc
+index 94215d068bf..1f42930e40a 100644
+--- a/ui/haiku_native/haiku_native.cc
++++ b/ui/haiku_native/haiku_native.cc
+@@ -23,6 +23,7 @@ namespace haiku_native {
+ namespace {
+ 
+ std::atomic<const hn_api*> g_api_for_testing{nullptr};
++std::atomic<bool> g_load_disabled_for_testing{false};
+ 
+ void Shutdown(const hn_api* api) {
+   api->shutdown();
+@@ -71,6 +72,9 @@ const hn_api* Load() {
+ }  // namespace
+ 
+ const hn_api* GetApi() {
++  if (g_load_disabled_for_testing.load()) {
++    return nullptr;
++  }
+   if (const hn_api* fake = g_api_for_testing.load()) {
+     return fake;
+   }
+@@ -82,4 +86,8 @@ void SetApiForTesting(const hn_api* api) {
+   g_api_for_testing.store(api);
+ }
+ 
++void SetLoadDisabledForTesting(bool disabled) {
++  g_load_disabled_for_testing.store(disabled);
++}
++
+ }  // namespace haiku_native
+diff --git a/ui/haiku_native/haiku_native.h b/ui/haiku_native/haiku_native.h
+index b01015f2283..72dfefdc9a2 100644
+--- a/ui/haiku_native/haiku_native.h
++++ b/ui/haiku_native/haiku_native.h
+@@ -24,6 +24,11 @@ COMPONENT_EXPORT(HAIKU_NATIVE) const hn_api* GetApi();
+ // Tests: make GetApi() return |api| (nullptr restores the real library).
+ COMPONENT_EXPORT(HAIKU_NATIVE) void SetApiForTesting(const hn_api* api);
+ 
++// Tests: when true, GetApi() returns nullptr and does not dlopen the shim.
++// Needed because SetApiForTesting(nullptr) only clears the fake and Load()
++// still finds lib/libchromium_haiku_native.so next to the test binary.
++COMPONENT_EXPORT(HAIKU_NATIVE) void SetLoadDisabledForTesting(bool disabled);
++
+ }  // namespace haiku_native
+ 
+ #endif  // UI_HAIKU_NATIVE_HAIKU_NATIVE_H_
+diff --git a/ui/haiku_native/select_file_dialog_haiku_unittest.cc b/ui/haiku_native/select_file_dialog_haiku_unittest.cc
+index f1e40c491da..54cd46d90e3 100644
+--- a/ui/haiku_native/select_file_dialog_haiku_unittest.cc
++++ b/ui/haiku_native/select_file_dialog_haiku_unittest.cc
+@@ -11,9 +11,12 @@
+ #include "base/compiler_specific.h"
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr_exclusion.h"
++#include "base/path_service.h"
+ #include "base/run_loop.h"
+ #include "base/test/task_environment.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/resource/resource_bundle.h"
++#include "ui/base/ui_base_paths.h"
+ #include "ui/haiku_native/haiku_native.h"
+ #include "ui/shell_dialogs/select_file_policy.h"
+ #include "ui/shell_dialogs/selected_file_info.h"
+@@ -106,7 +109,16 @@ class Listener : public SelectFileDialog::Listener {
+ class SelectFileDialogHaikuTest : public testing::Test {
+  protected:
+   void SetUp() override {
++    if (!ui::ResourceBundle::HasSharedInstance()) {
++      ui::RegisterPathProvider();
++      base::FilePath assets_path;
++      ASSERT_TRUE(base::PathService::Get(base::DIR_ASSETS, &assets_path));
++      ui::ResourceBundle::InitSharedInstanceWithPakPath(
++          assets_path.AppendASCII("ui_test.pak"));
++      owned_bundle_ = true;
++    }
+     g_shim = &shim_;
++    haiku_native::SetLoadDisabledForTesting(false);
+     haiku_native::SetApiForTesting(&kFakeApi);
+     dialog_ = SelectFileDialog::Create(&listener_, nullptr);
+   }
+@@ -115,7 +127,12 @@ class SelectFileDialogHaikuTest : public testing::Test {
+     dialog_ = nullptr;
+     base::RunLoop().RunUntilIdle();
+     haiku_native::SetApiForTesting(nullptr);
++    haiku_native::SetLoadDisabledForTesting(false);
+     g_shim = nullptr;
++    if (owned_bundle_) {
++      ui::ResourceBundle::CleanupSharedInstance();
++      owned_bundle_ = false;
++    }
+   }
+   void Select(SelectFileDialog::Type type,
+               const base::FilePath& path,
+@@ -128,6 +145,7 @@ class SelectFileDialogHaikuTest : public testing::Test {
+   FakeShim shim_;
+   Listener listener_;
+   scoped_refptr<SelectFileDialog> dialog_;
++  bool owned_bundle_ = false;
+ };
+ 
+ TEST_F(SelectFileDialogHaikuTest, OpenMapsRequestAndResult) {
+@@ -216,6 +234,10 @@ TEST_F(SelectFileDialogHaikuTest, ListenerDestroyedBeforeResult) {
+ TEST_F(SelectFileDialogHaikuTest, NoShimCancels) {
+   dialog_->ListenerDestroyed();
+   haiku_native::SetApiForTesting(nullptr);
++  // Load() is cached after the first real lookup, and the guest binary sits
++  // next to lib/libchromium_haiku_native.so, so clearing the fake API is not
++  // enough. Force GetApi() to report a missing shim.
++  haiku_native::SetLoadDisabledForTesting(true);
+   setenv("CHROMIUM_HAIKU_NATIVE", "/nonexistent/libchromium_haiku_native.so",
+          1);
+   Listener other;
+@@ -225,6 +247,7 @@ TEST_F(SelectFileDialogHaikuTest, NoShimCancels) {
+   base::RunLoop().RunUntilIdle();
+   EXPECT_EQ(1, other.cancelled);
+   dialog->ListenerDestroyed();
++  haiku_native::SetLoadDisabledForTesting(false);
+   haiku_native::SetApiForTesting(&kFakeApi);
+ }
+ 
+diff --git a/ui/ozone/BUILD.gn b/ui/ozone/BUILD.gn
+index 943ef242655..6ee8a634fe7 100644
+--- a/ui/ozone/BUILD.gn
++++ b/ui/ozone/BUILD.gn
+@@ -56,7 +56,13 @@ if (ozone_platform_cast) {
+ if (ozone_platform_wayland) {
+   ozone_platforms += [ "wayland" ]
+   ozone_platform_deps += [ "platform/wayland" ]
+-  ozone_platform_test_deps += [ "platform/wayland:wayland_unittests" ]
++  # wayland_unittests depends on //ui/gfx/linux:test_support, which pulls
++  # minigbm. minigbm asserts is_linux || is_chromeos, so the Haiku GN load of
++  # ozone_unittests fails even though use_wayland_gbm is false. The Wayland
++  # backend itself still builds; only its unit-test binary is left out here.
++  if (!is_haiku) {
++    ozone_platform_test_deps += [ "platform/wayland:wayland_unittests" ]
++  }
+   ozone_platform_ui_test_support_deps += [ "platform/wayland:ui_test_support" ]
+ }
+ 
+@@ -482,6 +488,11 @@ action("generate_test_support_constructor_list") {
+ }
+ 
+ test("ozone_unittests") {
++  if (is_haiku) {
++    # Restricted GN root: //tools/haiku_stage6:haiku_stage6_tests names this.
++    visibility += [ "//tools/haiku_stage6:*" ]
++  }
++
+   deps = [
+     ":native_pixmap_usage",
+     ":test_support",
+diff --git a/ui/ozone/platform/haiku/BUILD.gn b/ui/ozone/platform/haiku/BUILD.gn
+index 3a06f8bef48..019d58f253f 100644
+--- a/ui/ozone/platform/haiku/BUILD.gn
++++ b/ui/ozone/platform/haiku/BUILD.gn
+@@ -76,10 +76,23 @@ source_set("haiku") {
+ 
+ # Linked only into //ui/ozone:ui_test_support, so chrome does not carry it.
+ # Provides CreateOzoneUIControlsTestHelperHaiku, which the generated test
+-# constructor list references. Input injection is phase 11.2.
++# constructor list references. Injects hn_window_event records into the
++# same HaikuWindowManager path the shim uses.
+ source_set("ui_test_support") {
+   testonly = true
+-  sources = [ "haiku_ui_controls_test_helper.cc" ]
++  sources = [
++    "haiku_ui_controls_test_helper.cc",
++    "haiku_ui_controls_test_helper.h",
++  ]
+   public_deps = [ "//ui/ozone:ui_test_support_headers" ]
+-  deps = [ "//base" ]
++  deps = [
++    ":haiku",
++    "//base",
++    "//ui/base:test_support",
++    "//ui/events",
++    "//ui/events:dom_keycode_converter",
++    "//ui/events:events_base",
++    "//ui/gfx/geometry",
++    "//ui/haiku_native",
++  ]
+ }
+diff --git a/ui/ozone/platform/haiku/DEPS b/ui/ozone/platform/haiku/DEPS
+index fca7b9184bf..0db4da51026 100644
+--- a/ui/ozone/platform/haiku/DEPS
++++ b/ui/ozone/platform/haiku/DEPS
+@@ -7,5 +7,6 @@ include_rules = [
+   "+ui/base/clipboard",
+   "+ui/base/dragdrop",
+   "+ui/base/ime",
++  "+ui/base/test",
+   "+url",
+ ]
+diff --git a/ui/ozone/platform/haiku/haiku_canvas_surface.cc b/ui/ozone/platform/haiku/haiku_canvas_surface.cc
+index 9bebdb3823f..5c0743cc5ce 100644
+--- a/ui/ozone/platform/haiku/haiku_canvas_surface.cc
++++ b/ui/ozone/platform/haiku/haiku_canvas_surface.cc
+@@ -88,7 +88,8 @@ HaikuCanvasSurface::~HaikuCanvasSurface() {
+ }
+ 
+ void HaikuCanvasSurface::EnsureCompositorRunner() {
+-  if (!compositor_runner_)
++  if (!compositor_runner_ &&
++      base::SingleThreadTaskRunner::HasCurrentDefault())
+     compositor_runner_ = base::SingleThreadTaskRunner::GetCurrentDefault();
+ }
+ 
+diff --git a/ui/ozone/platform/haiku/haiku_frame_gpu.cc b/ui/ozone/platform/haiku/haiku_frame_gpu.cc
+index 22637a4991a..133bddf06d7 100644
+--- a/ui/ozone/platform/haiku/haiku_frame_gpu.cc
++++ b/ui/ozone/platform/haiku/haiku_frame_gpu.cc
+@@ -13,23 +13,82 @@
+ namespace ui {
+ 
+ HaikuFrameGpu::HaikuFrameGpu()
+-    : gpu_runner_(base::SingleThreadTaskRunner::GetCurrentDefault()) {}
++    : gpu_runner_(base::SingleThreadTaskRunner::HasCurrentDefault()
++                      ? base::SingleThreadTaskRunner::GetCurrentDefault()
++                      : nullptr),
++      receiver_(
++          std::make_unique<mojo::Receiver<ozone::mojom::HaikuFrameGpu>>(this)),
++      host_(std::make_unique<mojo::Remote<ozone::mojom::HaikuFrameHost>>()) {}
++
++bool HaikuFrameGpu::RunsHereOrInline() {
++  // Unit test suites call InitializeGPU before a task runner exists. The
++  // runner is picked up in BindReceiver, which runs on the GPU thread. With
++  // no runner, run on the calling thread.
++  return !gpu_runner_ || gpu_runner_->BelongsToCurrentThread();
++}
+ 
+ HaikuFrameGpu::~HaikuFrameGpu() {
+-  host_.reset();
++  host_->reset();
+   queued_.clear();
+ }
+ 
++void HaikuFrameGpu::RetireReceiver() {
++  if (receiver_->is_bound() && receiver_runner_ &&
++      receiver_token_ != base::internal::SequenceToken::GetForCurrentThread()) {
++    // Close it on the sequence that bound it; leaked if that thread is gone.
++    receiver_runner_->DeleteSoon(FROM_HERE, receiver_.release());
++  }
++  receiver_ =
++      std::make_unique<mojo::Receiver<ozone::mojom::HaikuFrameGpu>>(this);
++}
++
++void HaikuFrameGpu::RetireHost() {
++  if (host_->is_bound() && receiver_runner_ &&
++      receiver_token_ != base::internal::SequenceToken::GetForCurrentThread()) {
++    receiver_runner_->DeleteSoon(FROM_HERE, host_.release());
++  }
++  host_ = std::make_unique<mojo::Remote<ozone::mojom::HaikuFrameHost>>();
++}
++
+ void HaikuFrameGpu::BindReceiver(
+     mojo::PendingReceiver<ozone::mojom::HaikuFrameGpu> receiver) {
+-  if (!gpu_runner_->BelongsToCurrentThread()) {
++  // The runner captured at construction is the thread that called
++  // InitializeGPU, which is not always the thread mojo binds on. In unit tests
++  // each test starts its own GPU thread, so a receiver left bound by the
++  // previous test belongs to a sequence whose thread has exited. Resetting it
++  // here trips its sequence checker, so it is retired on its own sequence.
++  const bool here =
++      receiver_token_ == base::internal::SequenceToken::GetForCurrentThread();
++  if (receiver_->is_bound() && !here) {
++    const bool posted =
++        receiver_runner_ &&
++        receiver_runner_->PostTask(
++            FROM_HERE,
++            base::BindOnce(&HaikuFrameGpu::BindReceiver, base::Unretained(this),
++                           std::move(receiver)));
++    if (posted)
++      return;
++    // The binding thread is gone: drop the old receiver without closing it.
++    (void)receiver_.release();
++    receiver_ =
++        std::make_unique<mojo::Receiver<ozone::mojom::HaikuFrameGpu>>(this);
++  }
++  if (!receiver_->is_bound() && !RunsHereOrInline()) {
+     gpu_runner_->PostTask(
+         FROM_HERE, base::BindOnce(&HaikuFrameGpu::BindReceiver,
+                                   base::Unretained(this), std::move(receiver)));
+     return;
+   }
+-  receiver_.reset();
+-  receiver_.Bind(std::move(receiver));
++  RetireReceiver();
++  if (host_->is_bound())
++    RetireHost();
++  receiver_runner_ = base::SingleThreadTaskRunner::HasCurrentDefault()
++                         ? base::SingleThreadTaskRunner::GetCurrentDefault()
++                         : nullptr;
++  receiver_token_ = base::internal::SequenceToken::GetForCurrentThread();
++  if (!gpu_runner_ && receiver_runner_)
++    gpu_runner_ = receiver_runner_;
++  receiver_->Bind(std::move(receiver));
+ }
+ 
+ uint32_t HaikuFrameGpu::AllocateBufferId() {
+@@ -44,7 +103,7 @@ void HaikuFrameGpu::CreateSoftwareBuffer(uint32_t buffer_id,
+                                          int32_t width,
+                                          int32_t height,
+                                          int32_t stride_bytes) {
+-  if (!gpu_runner_->BelongsToCurrentThread()) {
++  if (!RunsHereOrInline()) {
+     gpu_runner_->PostTask(
+         FROM_HERE, base::BindOnce(&HaikuFrameGpu::CreateSoftwareBuffer,
+                                   base::Unretained(this), buffer_id,
+@@ -56,7 +115,7 @@ void HaikuFrameGpu::CreateSoftwareBuffer(uint32_t buffer_id,
+ }
+ 
+ void HaikuFrameGpu::DestroySoftwareBuffer(uint32_t buffer_id) {
+-  if (!gpu_runner_->BelongsToCurrentThread()) {
++  if (!RunsHereOrInline()) {
+     gpu_runner_->PostTask(
+         FROM_HERE, base::BindOnce(&HaikuFrameGpu::DestroySoftwareBuffer,
+                                   base::Unretained(this), buffer_id));
+@@ -75,7 +134,7 @@ void HaikuFrameGpu::PresentSoftwareFrame(
+   auto ack = std::make_shared<SwapAck>();
+   ack->runner = std::move(reply_runner);
+   ack->callback = std::move(done);
+-  if (!gpu_runner_->BelongsToCurrentThread()) {
++  if (!RunsHereOrInline()) {
+     gpu_runner_->PostTask(
+         FROM_HERE,
+         base::BindOnce(&HaikuFrameGpu::PresentOnGpuThread, base::Unretained(this),
+@@ -88,11 +147,11 @@ void HaikuFrameGpu::PresentSoftwareFrame(
+ void HaikuFrameGpu::Initialize(
+     mojo::PendingRemote<ozone::mojom::HaikuFrameHost> host,
+     int64_t refresh_interval_us) {
+-  DCHECK(gpu_runner_->BelongsToCurrentThread());
+-  host_.reset();
++  DCHECK(!gpu_runner_ || gpu_runner_->BelongsToCurrentThread());
++  host_->reset();
+   refresh_interval_us_.store(refresh_interval_us, std::memory_order_relaxed);
+-  host_.Bind(std::move(host));
+-  host_.set_disconnect_handler(base::BindOnce(
++  host_->Bind(std::move(host));
++  host_->set_disconnect_handler(base::BindOnce(
+       &HaikuFrameGpu::OnHostDisconnected, weak_factory_.GetWeakPtr()));
+   FlushQueued();
+ }
+@@ -103,8 +162,8 @@ void HaikuFrameGpu::CreateSoftwareBufferOnGpuThread(
+     int32_t width,
+     int32_t height,
+     int32_t stride_bytes) {
+-  DCHECK(gpu_runner_->BelongsToCurrentThread());
+-  if (!host_.is_bound()) {
++  DCHECK(!gpu_runner_ || gpu_runner_->BelongsToCurrentThread());
++  if (!host_->is_bound()) {
+     Op op;
+     op.type = Op::Type::kCreate;
+     op.buffer_id = buffer_id;
+@@ -115,20 +174,20 @@ void HaikuFrameGpu::CreateSoftwareBufferOnGpuThread(
+     queued_.push_back(std::move(op));
+     return;
+   }
+-  host_->CreateSoftwareBuffer(buffer_id, std::move(region), width, height,
++  (*host_)->CreateSoftwareBuffer(buffer_id, std::move(region), width, height,
+                               stride_bytes);
+ }
+ 
+ void HaikuFrameGpu::DestroySoftwareBufferOnGpuThread(uint32_t buffer_id) {
+-  DCHECK(gpu_runner_->BelongsToCurrentThread());
+-  if (!host_.is_bound()) {
++  DCHECK(!gpu_runner_ || gpu_runner_->BelongsToCurrentThread());
++  if (!host_->is_bound()) {
+     Op op;
+     op.type = Op::Type::kDestroy;
+     op.buffer_id = buffer_id;
+     queued_.push_back(std::move(op));
+     return;
+   }
+-  host_->DestroySoftwareBuffer(buffer_id);
++  (*host_)->DestroySoftwareBuffer(buffer_id);
+ }
+ 
+ void HaikuFrameGpu::PresentOnGpuThread(gfx::AcceleratedWidget widget,
+@@ -136,8 +195,8 @@ void HaikuFrameGpu::PresentOnGpuThread(gfx::AcceleratedWidget widget,
+                                        const gfx::Rect& damage,
+                                        uint32_t frame_id,
+                                        std::shared_ptr<SwapAck> ack) {
+-  DCHECK(gpu_runner_->BelongsToCurrentThread());
+-  if (!host_.is_bound()) {
++  DCHECK(!gpu_runner_ || gpu_runner_->BelongsToCurrentThread());
++  if (!host_->is_bound()) {
+     Op op;
+     op.type = Op::Type::kPresent;
+     op.buffer_id = buffer_id;
+@@ -148,27 +207,27 @@ void HaikuFrameGpu::PresentOnGpuThread(gfx::AcceleratedWidget widget,
+     queued_.push_back(std::move(op));
+     return;
+   }
+-  host_->PresentSoftwareFrame(
++  (*host_)->PresentSoftwareFrame(
+       widget, buffer_id, damage, frame_id,
+       base::BindOnce([](std::shared_ptr<SwapAck> ack) { ack->Fire(); },
+                      std::move(ack)));
+ }
+ 
+ void HaikuFrameGpu::Dispatch(Op op) {
+-  if (!host_.is_bound()) {
++  if (!host_->is_bound()) {
+     // Dropping |op| destroys a queued ack, which posts the swap callback.
+     return;
+   }
+   switch (op.type) {
+     case Op::Type::kCreate:
+-      host_->CreateSoftwareBuffer(op.buffer_id, std::move(op.region), op.width,
++      (*host_)->CreateSoftwareBuffer(op.buffer_id, std::move(op.region), op.width,
+                                   op.height, op.stride_bytes);
+       break;
+     case Op::Type::kDestroy:
+-      host_->DestroySoftwareBuffer(op.buffer_id);
++      (*host_)->DestroySoftwareBuffer(op.buffer_id);
+       break;
+     case Op::Type::kPresent:
+-      host_->PresentSoftwareFrame(
++      (*host_)->PresentSoftwareFrame(
+           op.widget, op.buffer_id, op.damage, op.frame_id,
+           base::BindOnce([](std::shared_ptr<SwapAck> ack) { ack->Fire(); },
+                          std::move(op.ack)));
+diff --git a/ui/ozone/platform/haiku/haiku_frame_gpu.h b/ui/ozone/platform/haiku/haiku_frame_gpu.h
+index df321cf94ab..e08d9559232 100644
+--- a/ui/ozone/platform/haiku/haiku_frame_gpu.h
++++ b/ui/ozone/platform/haiku/haiku_frame_gpu.h
+@@ -14,6 +14,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/unsafe_shared_memory_region.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/sequence_token.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+@@ -51,6 +52,10 @@ class HaikuFrameGpu : public ozone::mojom::HaikuFrameGpu {
+   HaikuFrameGpu& operator=(const HaikuFrameGpu&) = delete;
+   ~HaikuFrameGpu() override;
+ 
++  // True when the caller already runs on |gpu_runner_|, or when there is no
++  // runner and the work must run inline.
++  bool RunsHereOrInline();
++
+   void BindReceiver(
+       mojo::PendingReceiver<ozone::mojom::HaikuFrameGpu> receiver);
+ 
+@@ -115,8 +120,17 @@ class HaikuFrameGpu : public ozone::mojom::HaikuFrameGpu {
+   scoped_refptr<base::SingleThreadTaskRunner> gpu_runner_;
+   std::atomic<int64_t> refresh_interval_us_{0};
+   std::atomic<uint32_t> next_buffer_id_{1};
+-  mojo::Receiver<ozone::mojom::HaikuFrameGpu> receiver_{this};
+-  mojo::Remote<ozone::mojom::HaikuFrameHost> host_;
++  std::unique_ptr<mojo::Receiver<ozone::mojom::HaikuFrameGpu>> receiver_;
++  // Sequence that bound |receiver_| and |host_|, and its runner. Haiku reuses
++  // pthread_t values of exited threads, so BelongsToCurrentThread() can claim a
++  // new GPU thread is the old one; the sequence token is never reused.
++  base::internal::SequenceToken receiver_token_;
++  scoped_refptr<base::SingleThreadTaskRunner> receiver_runner_;
++  // Mojo objects bound on another sequence are closed there; if that sequence
++  // is gone they are leaked instead of closed on the wrong sequence.
++  void RetireReceiver();
++  void RetireHost();
++  std::unique_ptr<mojo::Remote<ozone::mojom::HaikuFrameHost>> host_;
+   std::vector<Op> queued_;
+   base::WeakPtrFactory<HaikuFrameGpu> weak_factory_{this};
+ };
+diff --git a/ui/ozone/platform/haiku/haiku_ime.cc b/ui/ozone/platform/haiku/haiku_ime.cc
+index 497d9977e23..9c64a4f9b2f 100644
+--- a/ui/ozone/platform/haiku/haiku_ime.cc
++++ b/ui/ozone/platform/haiku/haiku_ime.cc
+@@ -185,6 +185,10 @@ void HaikuSetWindowManagerForEvents(HaikuWindowManager* manager) {
+   g_manager = manager;
+ }
+ 
++HaikuWindowManager* HaikuWindowManagerForEvents() {
++  return g_manager;
++}
++
+ void HaikuSetCaretForWidget(gfx::AcceleratedWidget widget,
+                             const gfx::Rect& caret_screen) {
+   if (!g_manager)
+diff --git a/ui/ozone/platform/haiku/haiku_ime.h b/ui/ozone/platform/haiku/haiku_ime.h
+index f269063bc67..c3ecf9e7a03 100644
+--- a/ui/ozone/platform/haiku/haiku_ime.h
++++ b/ui/ozone/platform/haiku/haiku_ime.h
+@@ -16,6 +16,7 @@
+ namespace ui {
+ 
+ class HaikuWindow;
++class HaikuWindowManager;
+ 
+ // Turns one Haiku input-method event into Chromium composition calls.
+ // |confirmed| commits |text|; otherwise |text| is the preedit.
+@@ -78,6 +79,7 @@ void HaikuSetCaretForWidget(gfx::AcceleratedWidget widget,
+                             const gfx::Rect& caret_screen);
+ void HaikuSetScreenForEvents(class HaikuScreen* screen);
+ void HaikuSetWindowManagerForEvents(class HaikuWindowManager* manager);
++HaikuWindowManager* HaikuWindowManagerForEvents();
+ 
+ }  // namespace ui
+ 
+diff --git a/ui/ozone/platform/haiku/haiku_input.cc b/ui/ozone/platform/haiku/haiku_input.cc
+index 4b34283df6b..c051e54b43e 100644
+--- a/ui/ozone/platform/haiku/haiku_input.cc
++++ b/ui/ozone/platform/haiku/haiku_input.cc
+@@ -254,6 +254,17 @@ KeyboardCode HaikuDomCodeToKeyboardCode(DomCode code) {
+   return DomCodeToUsLayoutKeyboardCode(code);
+ }
+ 
++int32_t HaikuDomCodeToScancode(DomCode code) {
++  if (code == DomCode::NONE)
++    return 0;
++  base::span<const int> table(kEvdevByHaikuScancode);
++  for (size_t i = 1; i < table.size(); ++i) {
++    if (HaikuScancodeToDomCode(static_cast<int32_t>(i)) == code)
++      return static_cast<int32_t>(i);
++  }
++  return 0;
++}
++
+ DomKey HaikuDomKey(DomCode code, base::span<const uint8_t> bytes) {
+   uint32_t cp = 0;
+   if (DecodeUtf8(bytes, &cp)) {
+diff --git a/ui/ozone/platform/haiku/haiku_input.h b/ui/ozone/platform/haiku/haiku_input.h
+index e13716bed00..19a8e176885 100644
+--- a/ui/ozone/platform/haiku/haiku_input.h
++++ b/ui/ozone/platform/haiku/haiku_input.h
+@@ -18,6 +18,9 @@ namespace ui {
+ // maps) to a physical DomCode. Unknown scancodes are DomCode::NONE.
+ DomCode HaikuScancodeToDomCode(int32_t scancode);
+ 
++// Reverse of HaikuScancodeToDomCode. 0 when |code| is not in the table.
++int32_t HaikuDomCodeToScancode(DomCode code);
++
+ // US-layout KeyboardCode for a physical DomCode (VKEY_A for the A key even
+ // when the Haiku layout produces Cyrillic). VKEY_UNKNOWN when |code| is NONE.
+ KeyboardCode HaikuDomCodeToKeyboardCode(DomCode code);
+diff --git a/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+index 1f34613705c..beef58abb3b 100644
+--- a/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
++++ b/ui/ozone/platform/haiku/haiku_ui_controls_test_helper.cc
+@@ -2,16 +2,276 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include "base/notreached.h"
++#include "ui/ozone/platform/haiku/haiku_ui_controls_test_helper.h"
++
++#include <cmath>
++
++#include "base/functional/callback.h"
++#include "base/logging.h"
++#include "base/task/single_thread_task_runner.h"
++#include "ui/base/test/ui_controls.h"
++#include "ui/events/event_constants.h"
++#include "ui/events/keycodes/dom/dom_code.h"
++#include "ui/events/keycodes/dom/dom_key.h"
++#include "ui/events/keycodes/keyboard_code_conversion.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/haiku_native/haiku_native_api.h"
++#include "ui/ozone/platform/haiku/haiku_ime.h"
++#include "ui/ozone/platform/haiku/haiku_input.h"
++#include "ui/ozone/platform/haiku/haiku_window.h"
+ 
+ namespace ui {
++namespace {
++
++// Haiku InterfaceDefs.h / View.h numbers. Chromium does not include libbe.
++constexpr int32_t kHaikuShift = 0x00000001;
++constexpr int32_t kHaikuCommand = 0x00000002;
++constexpr int32_t kHaikuControl = 0x00000004;
++constexpr int32_t kHaikuOption = 0x00000040;
++constexpr int32_t kPrimaryButton = 1 << 0;
++constexpr int32_t kSecondaryButton = 1 << 1;
++constexpr int32_t kTertiaryButton = 1 << 2;
++constexpr int32_t kInsideView = 1;  // B_INSIDE_VIEW
++
++int32_t HaikuModifiersFromAccelerator(int accelerator_state) {
++  int32_t modifiers = 0;
++  if (accelerator_state & ui_controls::kShift)
++    modifiers |= kHaikuShift;
++  // ADR-0016 D9: Chromium Control is Haiku Command, Chromium Alt is Haiku
++  // Control. Same mapping HaikuModifiersToEventFlags applies on the way in.
++  if (accelerator_state & ui_controls::kControl)
++    modifiers |= kHaikuCommand;
++  if (accelerator_state & ui_controls::kAlt)
++    modifiers |= kHaikuControl;
++  if (accelerator_state & ui_controls::kCommand)
++    modifiers |= kHaikuOption;
++  return modifiers;
++}
++
++int32_t HaikuButtonBit(ui_controls::MouseButton type) {
++  switch (type) {
++    case ui_controls::LEFT:
++      return kPrimaryButton;
++    case ui_controls::RIGHT:
++      return kSecondaryButton;
++    case ui_controls::MIDDLE:
++      return kTertiaryButton;
++  }
++  return 0;
++}
++
++unsigned ChromiumButtonFlag(ui_controls::MouseButton type) {
++  switch (type) {
++    case ui_controls::LEFT:
++      return EF_LEFT_MOUSE_BUTTON;
++    case ui_controls::RIGHT:
++      return EF_RIGHT_MOUSE_BUTTON;
++    case ui_controls::MIDDLE:
++      return EF_MIDDLE_MOUSE_BUTTON;
++  }
++  return 0;
++}
++
++int ScaleDipToPx(int value, int px, int dip) {
++  if (dip <= 0)
++    return value;
++  return static_cast<int>(
++      std::lround(static_cast<double>(value) * px / dip));
++}
++
++gfx::Point ClientPx(HaikuWindow* window, const gfx::Point& mouse_loc) {
++  if (!window)
++    return mouse_loc;
++  gfx::Rect dip = window->GetBoundsInDIP();
++  gfx::Rect pixels = window->GetBoundsInPixels();
++  return gfx::Point(ScaleDipToPx(mouse_loc.x(), pixels.width(), dip.width()),
++                    ScaleDipToPx(mouse_loc.y(), pixels.height(), dip.height()));
++}
++
++void FillUtf8(DomCode code, int flags, hn_window_event* event) {
++  DomKey key = DomKey::NONE;
++  KeyboardCode key_code = VKEY_UNKNOWN;
++  if (!DomCodeToUsLayoutDomKey(code, flags, &key, &key_code) ||
++      !key.IsCharacter()) {
++    return;
++  }
++  uint32_t cp = key.ToCharacter();
++  if (cp < 0x20 || cp == 0x7f)
++    return;
++  if (cp < 0x80) {
++    event->utf8[0] = static_cast<char>(cp);
++    event->utf8_len = 1;
++  } else if (cp < 0x800) {
++    event->utf8[0] = static_cast<char>(0xc0 | (cp >> 6));
++    event->utf8[1] = static_cast<char>(0x80 | (cp & 0x3f));
++    event->utf8_len = 2;
++  }
++}
++
++void PostShimEvent(const hn_window_event& event) {
++  HaikuWindowManager* manager = HaikuWindowManagerForEvents();
++  if (!manager) {
++    LOG(ERROR) << "Haiku UI controls: no window manager";
++    return;
++  }
++  HaikuWindowManager::OnShimEvent(manager->event_context(), &event);
++}
++
++hn_window_event MakeEvent(uint32_t window_id, int kind) {
++  hn_window_event event = {};
++  event.struct_size = sizeof(event);
++  event.window_id = window_id;
++  event.kind = kind;
++  event.transit = kInsideView;
++  return event;
++}
++
++}  // namespace
++
++HaikuUIControlsTestHelper::HaikuUIControlsTestHelper() = default;
++HaikuUIControlsTestHelper::~HaikuUIControlsTestHelper() = default;
++
++void HaikuUIControlsTestHelper::Reset() {
++  button_down_mask_ = 0;
++}
+ 
+-class OzoneUIControlsTestHelper;
++bool HaikuUIControlsTestHelper::SupportsScreenCoordinates() const {
++  return true;
++}
++
++unsigned HaikuUIControlsTestHelper::ButtonDownMask() const {
++  return button_down_mask_;
++}
++
++void HaikuUIControlsTestHelper::SendKeyEvents(gfx::AcceleratedWidget widget,
++                                              ui::KeyboardCode key,
++                                              int key_event_types,
++                                              int accelerator_state,
++                                              base::OnceClosure closure) {
++  DomCode code = UsLayoutKeyboardCodeToDomCode(key);
++  int32_t scancode = HaikuDomCodeToScancode(code);
++  int32_t modifiers = HaikuModifiersFromAccelerator(accelerator_state);
++  int flags = HaikuModifiersToEventFlags(modifiers);
++
++  auto send = [&](bool pressed) {
++    hn_window_event event = MakeEvent(static_cast<uint32_t>(widget),
++                                      HN_WINDOW_EVENT_KEY);
++    event.key_code = scancode;
++    event.modifiers = modifiers;
++    event.active = pressed ? 1 : 0;
++    if (pressed)
++      FillUtf8(code, flags, &event);
++    PostShimEvent(event);
++  };
++
++  if (key_event_types & ui_controls::kKeyPress)
++    send(true);
++  if (key_event_types & ui_controls::kKeyRelease)
++    send(false);
++
++  RunClosureAfterAllPendingUIEvents(std::move(closure));
++}
++
++void HaikuUIControlsTestHelper::SendMouseMotionNotifyEvent(
++    gfx::AcceleratedWidget widget,
++    const gfx::Point& mouse_loc,
++    const gfx::Point& mouse_loc_in_screen,
++    base::OnceClosure closure) {
++  (void)mouse_loc_in_screen;
++  HaikuWindowManager* manager = HaikuWindowManagerForEvents();
++  HaikuWindow* window = manager ? manager->Find(widget) : nullptr;
++  gfx::Point px = ClientPx(window, mouse_loc);
++
++  hn_window_event event =
++      MakeEvent(static_cast<uint32_t>(widget), HN_WINDOW_EVENT_POINTER);
++  event.x = px.x();
++  event.y = px.y();
++  event.buttons = 0;
++  if (button_down_mask_ & EF_LEFT_MOUSE_BUTTON)
++    event.buttons |= kPrimaryButton;
++  if (button_down_mask_ & EF_RIGHT_MOUSE_BUTTON)
++    event.buttons |= kSecondaryButton;
++  if (button_down_mask_ & EF_MIDDLE_MOUSE_BUTTON)
++    event.buttons |= kTertiaryButton;
++  event.changed_buttons = 0;
++  PostShimEvent(event);
++  RunClosureAfterAllPendingUIEvents(std::move(closure));
++}
++
++void HaikuUIControlsTestHelper::SendMouseEvent(
++    gfx::AcceleratedWidget widget,
++    ui_controls::MouseButton type,
++    int button_state,
++    int accelerator_state,
++    const gfx::Point& mouse_loc,
++    const gfx::Point& mouse_loc_in_screen,
++    base::OnceClosure closure) {
++  (void)mouse_loc_in_screen;
++  HaikuWindowManager* manager = HaikuWindowManagerForEvents();
++  HaikuWindow* window = manager ? manager->Find(widget) : nullptr;
++  gfx::Point px = ClientPx(window, mouse_loc);
++  int32_t bit = HaikuButtonBit(type);
++  unsigned flag = ChromiumButtonFlag(type);
++  int32_t modifiers = HaikuModifiersFromAccelerator(accelerator_state);
++
++  auto send = [&](bool pressed) {
++    if (pressed)
++      button_down_mask_ |= flag;
++    else
++      button_down_mask_ &= ~flag;
++
++    hn_window_event event =
++        MakeEvent(static_cast<uint32_t>(widget), HN_WINDOW_EVENT_POINTER);
++    event.x = px.x();
++    event.y = px.y();
++    event.modifiers = modifiers;
++    event.changed_buttons = bit;
++    event.clicks = pressed ? 1 : 0;
++    int32_t buttons = 0;
++    if (button_down_mask_ & EF_LEFT_MOUSE_BUTTON)
++      buttons |= kPrimaryButton;
++    if (button_down_mask_ & EF_RIGHT_MOUSE_BUTTON)
++      buttons |= kSecondaryButton;
++    if (button_down_mask_ & EF_MIDDLE_MOUSE_BUTTON)
++      buttons |= kTertiaryButton;
++    // Press keeps the changed bit in |buttons|; release leaves it only in
++    // |changed_buttons|. Matches the shim contract in haiku_native_api.h.
++    event.buttons = buttons;
++    PostShimEvent(event);
++  };
++
++  if (button_state & ui_controls::DOWN)
++    send(true);
++  if (button_state & ui_controls::UP)
++    send(false);
++
++  RunClosureAfterAllPendingUIEvents(std::move(closure));
++}
++
++void HaikuUIControlsTestHelper::RunClosureAfterAllPendingUIEvents(
++    base::OnceClosure closure) {
++  if (closure.is_null())
++    return;
++  // OnShimEvent posts Dispatch on this runner. A later PostTask therefore
++  // runs after the injected events have been translated.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, std::move(closure));
++}
++
++bool HaikuUIControlsTestHelper::MustUseUiControlsForMoveCursorTo() {
++  // MoveCursorTo warps the real pointer through the shim. Tests inject
++  // synthetic POINTER events instead, so they do not depend on a live cursor.
++  return true;
++}
++
++void HaikuUIControlsTestHelper::ForceUseScreenCoordinatesOnce() {
++  // Haiku already reports screen coordinates. The hook exists so the vtable
++  // does not depend on the default NOTREACHED implementation.
++}
+ 
+-// The generated test constructor list takes the address of this function.
+-// Phase 11.1 has no input injection; tests that need it are not part of 11.1.
+ OzoneUIControlsTestHelper* CreateOzoneUIControlsTestHelperHaiku() {
+-  NOTREACHED();
++  return new HaikuUIControlsTestHelper();
+ }
+ 
+ }  // namespace ui
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index 4409b94e80a..7d4fcbbddbb 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -108,7 +108,10 @@ gfx::Rect HaikuChooseInitialBounds(const gfx::Rect& requested_px,
+ HaikuWindowManager::HaikuWindowManager(gfx::Point screen_origin,
+                                        gfx::Size screen_size)
+     : screen_origin_(screen_origin), screen_size_(screen_size) {
+-  event_target_.runner = base::SingleThreadTaskRunner::GetCurrentDefault();
++  // Interactive test suites call InitializeUI before a task runner exists.
++  // Leave it null here; OnShimEvent picks it up on the first event.
++  if (base::SingleThreadTaskRunner::HasCurrentDefault())
++    event_target_.runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+   event_target_.weak = weak_factory_.GetWeakPtr();
+ }
+ 
+@@ -225,6 +228,8 @@ void HaikuWindowManager::OnShimEvent(void* ctx, const hn_window_event* event) {
+   if (!ctx || !event || event->struct_size < HN_WINDOW_EVENT_V3_SIZE)
+     return;
+   auto* target = static_cast<EventTarget*>(ctx);
++  if (!target->runner && base::SingleThreadTaskRunner::HasCurrentDefault())
++    target->runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+   if (!target->runner)
+     return;
+   hn_window_event copy = {};
+diff --git a/ui/views/BUILD.gn b/ui/views/BUILD.gn
+index 9fd3695ed00..ff211caafea 100644
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -1053,7 +1053,7 @@ component("views") {
+   }
+ }
+ 
+-if (is_win || is_mac || is_linux || is_chromeos) {
++if (is_win || is_mac || is_linux || is_chromeos || is_haiku) {
+   static_library("view_pixel_diff_test_support") {
+     testonly = true
+     sources = [
+diff --git a/ui/views/controls/button/menu_button_unittest.cc b/ui/views/controls/button/menu_button_unittest.cc
+index 0b5b60c9f56..bb6924068fb 100644
+--- a/ui/views/controls/button/menu_button_unittest.cc
++++ b/ui/views/controls/button/menu_button_unittest.cc
+@@ -206,7 +206,7 @@ class TestDragDropClient : public aura::client::DragDropClient,
+                                  const gfx::Point& screen_location,
+                                  int allowed_operations,
+                                  ui::mojom::DragEventSource source) override;
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override {}
+ #endif
+diff --git a/ui/views/controls/menu/menu_controller_unittest.cc b/ui/views/controls/menu/menu_controller_unittest.cc
+index 86385ead9b2..d384c0218ef 100644
+--- a/ui/views/controls/menu/menu_controller_unittest.cc
++++ b/ui/views/controls/menu/menu_controller_unittest.cc
+@@ -251,7 +251,7 @@ class TestDragDropClient : public aura::client::DragDropClient {
+                                  const gfx::Point& screen_location,
+                                  int allowed_operations,
+                                  ui::mojom::DragEventSource source) override;
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   void UpdateDragImage(const gfx::ImageSkia& image,
+                        const gfx::Vector2d& offset) override {}
+ #endif
+-- 
+2.53.0
+

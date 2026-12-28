@@ -1,0 +1,81 @@
+From 56e9cfe8268bff8741481f8ccd8187ecd3080c81 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 16:52:38 +0700
+Subject: [PATCH 019/129] Haiku: GN config for the UI layer: aura, ozone,
+ views; crash key stubs
+
+Per ADR-0006 Haiku uses Aura + Ozone (headless first) + Views, like the
+other desktop platforms. No crashpad yet, so crash keys are stubbed.
+grit's toolkit_views platform assert now accepts Haiku.
+
+(cherry picked from commit 405229824d9210c5b48a58cd83805e30c7954acf)
+---
+ build/config/ozone.gni                | 2 +-
+ build/config/ui.gni                   | 5 +++--
+ components/crash/core/common/BUILD.gn | 3 ++-
+ tools/grit/grit_args.gni              | 2 +-
+ 4 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/build/config/ozone.gni b/build/config/ozone.gni
+index f75adeef2d9..b70a0dd4b07 100644
+--- a/build/config/ozone.gni
++++ b/build/config/ozone.gni
+@@ -8,7 +8,7 @@ import("//build/toolchain/toolchain.gni")
+ declare_args() {
+   # Indicates if Ozone is enabled. Ozone is a low-level library layer for Linux
+   # that does not require X11.
+-  use_ozone = is_chromeos || is_fuchsia || is_linux
++  use_ozone = is_chromeos || is_fuchsia || is_linux || is_haiku
+ }
+ 
+ declare_args() {
+diff --git a/build/config/ui.gni b/build/config/ui.gni
+index 9b879a7e4c0..826879993c4 100644
+--- a/build/config/ui.gni
++++ b/build/config/ui.gni
+@@ -24,12 +24,13 @@ import("//build/config/ozone.gni")
+ declare_args() {
+   # Indicates if Aura is enabled. Aura is a low-level windowing library, sort
+   # of a replacement for GDI or GTK.
+-  use_aura = is_win || is_linux || is_chromeos || is_fuchsia
++  use_aura = is_win || is_linux || is_chromeos || is_fuchsia || is_haiku
+ }
+ 
+ declare_args() {
+   # True means the UI is built using the "views" framework.
+-  toolkit_views = is_mac || is_win || is_linux || is_chromeos || is_fuchsia
++  toolkit_views =
++      is_mac || is_win || is_linux || is_chromeos || is_fuchsia || is_haiku
+ 
+   use_glib = is_linux && !is_castos &&
+              # Avoid the need for glib when Android is building things via
+diff --git a/components/crash/core/common/BUILD.gn b/components/crash/core/common/BUILD.gn
+index d3fdd11fd11..f431573e635 100644
+--- a/components/crash/core/common/BUILD.gn
++++ b/components/crash/core/common/BUILD.gn
+@@ -8,7 +8,8 @@ import("//components/gwp_asan/buildflags/buildflags.gni")
+ 
+ declare_args() {
+   # If set to true, this will stub out and disable the entire crash key system.
+-  use_crash_key_stubs = is_fuchsia
++  # Haiku: no crashpad port yet (stage 7), so crash keys are stubs.
++  use_crash_key_stubs = is_fuchsia || is_haiku
+ }
+ 
+ group("common") {
+diff --git a/tools/grit/grit_args.gni b/tools/grit/grit_args.gni
+index cd2b6b93376..ad04c4559de 100644
+--- a/tools/grit/grit_args.gni
++++ b/tools/grit/grit_args.gni
+@@ -14,7 +14,7 @@ devtools_grd_path_no_ext = get_path_info(devtools_grd_path, "dir") + "/" +
+ # Prefer using this (and excluding specific platforms) when a resource applies
+ # to (most) desktop platforms.
+ assert(toolkit_views ==
+-       (is_chromeos || is_fuchsia || is_linux || is_mac || is_win))
++       (is_chromeos || is_fuchsia || is_linux || is_mac || is_win || is_haiku))
+ 
+ # Variables that are passed to grit with the -D flag.
+ 
+-- 
+2.53.0
+

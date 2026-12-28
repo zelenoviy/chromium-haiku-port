@@ -1,0 +1,36 @@
+From ab3ebb4212eedb244e444ec7eaf57e01189d79d8 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 22 Dec 2026 03:18:42 +0700
+Subject: [PATCH 2/2] Haiku: SwiftShader ICD json by absolute path beside the
+ executable (WebGL via SwiftShader)
+
+---
+ src/common/vulkan/vulkan_icd.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/common/vulkan/vulkan_icd.cpp b/src/common/vulkan/vulkan_icd.cpp
+index 934fd84653..491bb702f8 100644
+--- a/src/common/vulkan/vulkan_icd.cpp
++++ b/src/common/vulkan/vulkan_icd.cpp
+@@ -130,7 +130,18 @@ ScopedVkLoaderEnvironment::ScopedVkLoaderEnvironment(bool enableDebugLayers, vk:
+ #    if defined(ANGLE_VK_SWIFTSHADER_ICD_JSON)
+     else if (icd == vk::ICD::SwiftShader)
+     {
++#        if defined(__HAIKU__)
++        // Absolute path beside the executable. The loader resolves the json's
++        // library_path against the json's directory, so libvk_swiftshader.so
++        // must sit next to vk_swiftshader_icd.json and chrome.
++        const std::string exeDir = angle::GetExecutableDirectory();
++        const std::string icdJson =
++            exeDir.empty() ? std::string(ANGLE_VK_SWIFTSHADER_ICD_JSON)
++                           : exeDir + "/vk_swiftshader_icd.json";
++        if (!setICDEnvironment(icdJson.c_str()))
++#        else
+         if (!setICDEnvironment(WrapICDEnvironment(ANGLE_VK_SWIFTSHADER_ICD_JSON).c_str()))
++#        endif  // defined(__HAIKU__)
+         {
+             ERR() << "Error setting environment for SwiftShader.";
+         }
+-- 
+2.53.0
+

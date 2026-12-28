@@ -1,0 +1,1150 @@
+From 77d514cb85de36b638d973f3bc57d390c87980fb Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 10 Dec 2026 14:28:13 +0700
+Subject: [PATCH 054/129] Haiku: compile Ozone-Wayland and link content_shell
+ (stage 5.3)
+
+Haiku builds ui/ozone/platform/wayland against x512's libwayland 1.21.90
+with software (wl_shm) buffers only (ADR-0016 D1, D3):
+- dmabuf, wl_drm, drm_syncobj ioctl wrapper and syncobj timelines
+  (sys/eventfd.h) are left out; the fence, dmabuf and syncobj paths are
+  NOTREACHED or never bound; gbm render-node probe skipped.
+- Own BTN_* codes (common/haiku_input_event_codes.h) instead of
+  linux/input-event-codes.h.
+- Core protocol newer than 1.21.90 (wl_fixes, wl_keyboard v10 key repeat,
+  wl_pointer v9 axis_relative_direction) behind feature-test macros of the
+  generated header, so newer libwayland turns them on.
+- Evdev/XKB <-> DomCode for Haiku from the evdev column of
+  dom_code_data.inc (native Haiku keycodes stay USB usages).
+- InputMethodMinimal instead of InputMethodAuraLinux (Linux IME postponed
+  to stage 6).
+- Widened to Haiku: CursorNamesFromType, OnWindowTiledStateChanged,
+  Linux/Wayland PlatformWindowInitProperties fields,
+  ForceUseScreenCoordinatesOnce, wayland/system-modal window extensions,
+  base/nix xdg_util and ui/base/linux/linux_desktop.
+
+Linux: GN changes are all under is_haiku; Linux content_shell links.
+
+Informed by FreeBSD ports www/chromium: the map of their Wayland patches (no
+  libsync, sync fences or dmabuf).
+---
+ base/BUILD.gn                                 | 12 ++++
+ ui/base/BUILD.gn                              |  8 +++
+ ui/base/cursor/cursor_factory.cc              |  4 +-
+ ui/base/cursor/cursor_factory.h               |  2 +-
+ ui/base/ime/linux/BUILD.gn                    |  9 +++
+ ui/events/keycodes/dom/keycode_converter.cc   | 60 +++++++++++++++++++
+ ui/events/keycodes/dom/keycode_converter.h    |  3 +-
+ ui/ozone/platform/wayland/BUILD.gn            | 19 ++++++
+ .../wayland/common/haiku_input_event_codes.h  | 25 ++++++++
+ .../platform/wayland/common/wayland_object.cc |  4 ++
+ .../platform/wayland/common/wayland_object.h  |  2 +
+ .../wayland/host/wayland_buffer_factory.cc    |  8 +++
+ .../wayland/host/wayland_buffer_factory.h     |  5 ++
+ .../wayland/host/wayland_buffer_handle.cc     |  7 +++
+ .../wayland/host/wayland_buffer_handle.h      |  8 +++
+ .../host/wayland_buffer_manager_host.cc       | 17 ++++++
+ .../host/wayland_buffer_manager_host.h        |  9 +++
+ .../wayland/host/wayland_connection.cc        | 31 ++++++++++
+ .../wayland/host/wayland_connection.h         |  2 +
+ .../wayland/host/wayland_frame_manager.cc     | 13 ++++
+ .../platform/wayland/host/wayland_keyboard.cc | 14 ++++-
+ .../platform/wayland/host/wayland_pointer.cc  |  7 +++
+ .../platform/wayland/host/wayland_surface.cc  | 13 ++++
+ .../platform/wayland/host/wayland_surface.h   |  4 ++
+ .../wayland/host/wayland_tablet_tool.cc       |  5 ++
+ .../wayland/ozone_platform_wayland.cc         | 14 +++++
+ .../public/ozone_ui_controls_test_helper.cc   |  4 +-
+ .../public/ozone_ui_controls_test_helper.h    |  2 +-
+ ui/platform_window/BUILD.gn                   | 11 ++++
+ .../platform_window_delegate.cc               |  2 +-
+ ui/platform_window/platform_window_delegate.h |  2 +-
+ .../platform_window_init_properties.h         |  4 +-
+ 32 files changed, 317 insertions(+), 13 deletions(-)
+ create mode 100644 ui/ozone/platform/wayland/common/haiku_input_event_codes.h
+
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index a5fee9481e2..3e66b307d92 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -2448,6 +2448,18 @@ component("base") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    # XDG desktop detection and activation tokens, used by Ozone-Wayland
++    # (stage 5). Environment-only code, no D-Bus or glib.
++    sources += [
++      "nix/scoped_xdg_activation_token_injector.cc",
++      "nix/scoped_xdg_activation_token_injector.h",
++      "nix/xdg_util.cc",
++      "nix/xdg_util.h",
++    ]
++    deps += [ "//base/third_party/xdg_user_dirs" ]
++  }
++
+   # Linux.
+   if (is_linux || is_chromeos) {
+     # TODO(brettw) this will need to be parameterized at some point.
+diff --git a/ui/base/BUILD.gn b/ui/base/BUILD.gn
+index 6b3102cbf4b..ba0b3136576 100644
+--- a/ui/base/BUILD.gn
++++ b/ui/base/BUILD.gn
+@@ -412,6 +412,14 @@ component("base") {
+       ]
+     }
+ 
++    if (is_haiku) {
++      # GPU-info desktop fields for Ozone-Wayland (stage 5).
++      sources += [
++        "linux/linux_desktop.cc",
++        "linux/linux_desktop.h",
++      ]
++    }
++
+     if (is_linux || is_chromeos) {
+       sources += [
+         "accelerators/menu_label_accelerator_util_linux.cc",
+diff --git a/ui/base/cursor/cursor_factory.cc b/ui/base/cursor/cursor_factory.cc
+index fc9324da485..3294035a87d 100644
+--- a/ui/base/cursor/cursor_factory.cc
++++ b/ui/base/cursor/cursor_factory.cc
+@@ -97,7 +97,7 @@ void CursorFactory::ObserveThemeChanges() {
+   NOTIMPLEMENTED();
+ }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ 
+ // Returns a cursor name compatible with either X11 or the FreeDesktop.org
+ // cursor spec ([1] and [2]), followed by fallbacks that can work as
+@@ -216,6 +216,6 @@ std::vector<std::string> CursorNamesFromType(mojom::CursorType type) {
+   NOTREACHED();
+ }
+ 
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ 
+ }  // namespace ui
+diff --git a/ui/base/cursor/cursor_factory.h b/ui/base/cursor/cursor_factory.h
+index abcc292e0af..09ec49b3210 100644
+--- a/ui/base/cursor/cursor_factory.h
++++ b/ui/base/cursor/cursor_factory.h
+@@ -93,7 +93,7 @@ class COMPONENT_EXPORT(UI_BASE_CURSOR) CursorFactory {
+   base::ObserverList<CursorFactoryObserver>::Unchecked observers_;
+ };
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ COMPONENT_EXPORT(UI_BASE_CURSOR)
+ std::vector<std::string> CursorNamesFromType(mojom::CursorType type);
+ #endif
+diff --git a/ui/base/ime/linux/BUILD.gn b/ui/base/ime/linux/BUILD.gn
+index 6886742796d..76938341fd4 100644
+--- a/ui/base/ime/linux/BUILD.gn
++++ b/ui/base/ime/linux/BUILD.gn
+@@ -20,6 +20,15 @@ component("linux") {
+     "text_edit_command_auralinux.h",
+   ]
+ 
++  if (is_haiku) {
++    # Postponed to stage 6 (deferred.md: Linux IME context). Ozone-Wayland on
++    # Haiku uses InputMethodMinimal until then.
++    sources -= [
++      "input_method_auralinux.cc",
++      "input_method_auralinux.h",
++    ]
++  }
++
+   defines = [ "IS_UI_BASE_IME_LINUX_IMPL" ]
+ 
+   public_deps = [ "//ui/base/ime" ]
+diff --git a/ui/events/keycodes/dom/keycode_converter.cc b/ui/events/keycodes/dom/keycode_converter.cc
+index 1c96fb181ac..c6cfa957b25 100644
+--- a/ui/events/keycodes/dom/keycode_converter.cc
++++ b/ui/events/keycodes/dom/keycode_converter.cc
+@@ -219,6 +219,66 @@ int KeycodeConverter::DomCodeToEvdevCode(DomCode code) {
+ }
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++// Haiku's native keycodes are USB usages (see the table above), but the
++// Wayland bridge (stage 5, ADR-0016) gets Linux evdev codes from the server,
++// with XKB keycode = evdev + 8. Look them up in the evdev column of the table.
++namespace {
++struct HaikuEvdevEntry {
++  uint32_t usb;
++  int evdev;
++};
++#define DOM_CODE(usb, evdev, xkb, win, mac, code, id) {usb, evdev}
++#define DOM_CODE_DECLARATION constexpr HaikuEvdevEntry kHaikuEvdevMap[] =
++#include "ui/events/keycodes/dom/dom_code_data.inc"
++#undef DOM_CODE
++#undef DOM_CODE_DECLARATION
++constexpr int kHaikuXkbKeycodeOffset = 8;
++}  // namespace
++
++// static
++DomCode KeycodeConverter::EvdevCodeToDomCode(int evdev_code) {
++  if (evdev_code <= 0) {
++    return DomCode::NONE;
++  }
++  for (const auto& entry : kHaikuEvdevMap) {
++    if (entry.evdev == evdev_code) {
++      return static_cast<DomCode>(entry.usb);
++    }
++  }
++  return DomCode::NONE;
++}
++
++// static
++int KeycodeConverter::DomCodeToEvdevCode(DomCode code) {
++  if (code == DomCode::NONE) {
++    return 0;
++  }
++  for (const auto& entry : kHaikuEvdevMap) {
++    if (entry.usb == static_cast<uint32_t>(code)) {
++      return entry.evdev;
++    }
++  }
++  return 0;
++}
++
++// static
++DomCode KeycodeConverter::XkbKeycodeToDomCode(uint32_t xkb_keycode) {
++  if (xkb_keycode < kHaikuXkbKeycodeOffset) {
++    return DomCode::NONE;
++  }
++  return EvdevCodeToDomCode(
++      static_cast<int>(xkb_keycode - kHaikuXkbKeycodeOffset));
++}
++
++// static
++uint32_t KeycodeConverter::DomCodeToXkbKeycode(DomCode code) {
++  const int evdev = DomCodeToEvdevCode(code);
++  return evdev ? static_cast<uint32_t>(evdev + kHaikuXkbKeycodeOffset)
++               : static_cast<uint32_t>(InvalidNativeKeycode());
++}
++#endif  // BUILDFLAG(IS_HAIKU)
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ // static
+ DomCode KeycodeConverter::MapUSPositionalShortcutKeyToDomCode(
+diff --git a/ui/events/keycodes/dom/keycode_converter.h b/ui/events/keycodes/dom/keycode_converter.h
+index b8f3df6133f..25b92fbb96b 100644
+--- a/ui/events/keycodes/dom/keycode_converter.h
++++ b/ui/events/keycodes/dom/keycode_converter.h
+@@ -65,8 +65,9 @@ class KeycodeConverter {
+   // Convert a DomCode into a native keycode.
+   static int DomCodeToNativeKeycode(DomCode code);
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   // Convert a XKB keycode into a DomCode.
++  // Haiku: for Ozone-Wayland, whose server sends evdev/XKB codes.
+   static DomCode XkbKeycodeToDomCode(uint32_t xkb_keycode);
+ 
+   // Convert a DomCode into a XKB keycode.
+diff --git a/ui/ozone/platform/wayland/BUILD.gn b/ui/ozone/platform/wayland/BUILD.gn
+index 13caf2d1b66..d9cf285956d 100644
+--- a/ui/ozone/platform/wayland/BUILD.gn
++++ b/ui/ozone/platform/wayland/BUILD.gn
+@@ -326,6 +326,25 @@ source_set("wayland") {
+   ]
+ 
+   if (is_haiku) {
++    # No DRM on Haiku (ADR-0016 D3): the x512 server offers neither
++    # linux-dmabuf nor wl_drm, and these files need the libdrm library. Their
++    # users are behind BUILDFLAG(IS_HAIKU) guards; buffers go through wl_shm.
++    sources -= [
++      "host/drm_syncobj_ioctl_wrapper.cc",
++      "host/drm_syncobj_ioctl_wrapper.h",
++      "host/wayland_drm.cc",
++      "host/wayland_drm.h",
++      "host/wayland_zwp_linux_dmabuf.cc",
++      "host/wayland_zwp_linux_dmabuf.h",
++
++      # Timelines need sys/eventfd.h; syncobj is DRM-only anyway.
++      "host/wayland_syncobj_timeline.cc",
++      "host/wayland_syncobj_timeline.h",
++    ]
++
++    # Evdev button codes without <linux/input.h> (ADR-0016 D4).
++    sources += [ "common/haiku_input_event_codes.h" ]
++
+     # No sync_file fences on Haiku (software path, ADR-0016 D3; FreeBSD drops
+     # libsync too), and no portal file transfer for clipboard/DnD (Linux +
+     # D-Bus; that code is under BUILDFLAG(IS_LINUX)).
+diff --git a/ui/ozone/platform/wayland/common/haiku_input_event_codes.h b/ui/ozone/platform/wayland/common/haiku_input_event_codes.h
+new file mode 100644
+index 00000000000..df611ff33f1
+--- /dev/null
++++ b/ui/ozone/platform/wayland/common/haiku_input_event_codes.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_OZONE_PLATFORM_WAYLAND_COMMON_HAIKU_INPUT_EVENT_CODES_H_
++#define UI_OZONE_PLATFORM_WAYLAND_COMMON_HAIKU_INPUT_EVENT_CODES_H_
++
++// Haiku has no <linux/input.h>. The Wayland protocol carries pointer and
++// tablet buttons as Linux evdev codes (wl_pointer.button, zwp_tablet_tool_v2
++// .button), so the server (x512's HaikuSeat) sends these values. Only the
++// codes Ozone-Wayland uses are defined here (ADR-0016 D4).
++
++#define BTN_LEFT 0x110
++#define BTN_RIGHT 0x111
++#define BTN_MIDDLE 0x112
++#define BTN_SIDE 0x113
++#define BTN_EXTRA 0x114
++#define BTN_FORWARD 0x115
++#define BTN_BACK 0x116
++
++#define BTN_TOUCH 0x14a
++#define BTN_STYLUS 0x14b
++#define BTN_STYLUS2 0x14c
++
++#endif  // UI_OZONE_PLATFORM_WAYLAND_COMMON_HAIKU_INPUT_EVENT_CODES_H_
+diff --git a/ui/ozone/platform/wayland/common/wayland_object.cc b/ui/ozone/platform/wayland/common/wayland_object.cc
+index 390c605ab87..8f2afa7c82e 100644
+--- a/ui/ozone/platform/wayland/common/wayland_object.cc
++++ b/ui/ozone/platform/wayland/common/wayland_object.cc
+@@ -261,6 +261,10 @@ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_output, delete_output)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_pointer, delete_pointer)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_seat, delete_seat)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS_WITH_DELETER(wl_touch, delete_touch)
++// wl_fixes is core protocol since libwayland 1.24; Haiku's x512 libwayland
++// (1.21.90) does not have it.
++#if defined(WL_FIXES_INTERFACE)
+ IMPLEMENT_WAYLAND_OBJECT_TRAITS(wl_fixes)
++#endif
+ 
+ }  // namespace wl
+diff --git a/ui/ozone/platform/wayland/common/wayland_object.h b/ui/ozone/platform/wayland/common/wayland_object.h
+index 1a9ecbee53d..964c654f434 100644
+--- a/ui/ozone/platform/wayland/common/wayland_object.h
++++ b/ui/ozone/platform/wayland/common/wayland_object.h
+@@ -219,6 +219,8 @@ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_exporter_v2)
+ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_output_manager_v1)
+ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_output_v1)
+ DECLARE_WAYLAND_OBJECT_TRAITS(zxdg_toplevel_decoration_v1)
++#if defined(WL_FIXES_INTERFACE)  // libwayland >= 1.24
+ DECLARE_WAYLAND_OBJECT_TRAITS(wl_fixes)
++#endif
+ 
+ #endif  // UI_OZONE_PLATFORM_WAYLAND_COMMON_WAYLAND_OBJECT_H_
+diff --git a/ui/ozone/platform/wayland/host/wayland_buffer_factory.cc b/ui/ozone/platform/wayland/host/wayland_buffer_factory.cc
+index a95e82ee045..4db8201c9bd 100644
+--- a/ui/ozone/platform/wayland/host/wayland_buffer_factory.cc
++++ b/ui/ozone/platform/wayland/host/wayland_buffer_factory.cc
+@@ -6,8 +6,11 @@
+ 
+ #include <memory>
+ 
++#include "build/build_config.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/ozone/platform/wayland/host/wayland_drm.h"
+ #include "ui/ozone/platform/wayland/host/wayland_zwp_linux_dmabuf.h"
++#endif
+ 
+ namespace ui {
+ 
+@@ -25,6 +28,10 @@ void WaylandBufferFactory::CreateDmabufBuffer(
+     uint32_t planes_count,
+     wl::OnRequestBufferCallback callback) const {
+   CHECK(SupportsDmabuf(), base::NotFatalUntil::M163);
++#if BUILDFLAG(IS_HAIKU)
++  // Haiku: buffers go through wl_shm only (ADR-0016 D3).
++  NOTREACHED();
++#else
+   if (wayland_zwp_dmabuf_) {
+     wayland_zwp_dmabuf_->CreateBuffer(fds, size, strides, offsets, modifiers,
+                                       format, planes_count,
+@@ -37,6 +44,7 @@ void WaylandBufferFactory::CreateDmabufBuffer(
+     // are supported.
+     NOTREACHED();
+   }
++#endif
+ }
+ 
+ wl::Object<struct wl_buffer> WaylandBufferFactory::CreateShmBuffer(
+diff --git a/ui/ozone/platform/wayland/host/wayland_buffer_factory.h b/ui/ozone/platform/wayland/host/wayland_buffer_factory.h
+index 35fafd612a9..55e2498e716 100644
+--- a/ui/ozone/platform/wayland/host/wayland_buffer_factory.h
++++ b/ui/ozone/platform/wayland/host/wayland_buffer_factory.h
+@@ -8,6 +8,7 @@
+ #include <vector>
+ 
+ #include "base/files/scoped_file.h"
++#include "build/build_config.h"
+ #include "ui/ozone/platform/wayland/common/wayland_object.h"
+ #include "ui/ozone/platform/wayland/host/wayland_shm.h"
+ 
+@@ -80,11 +81,15 @@ class WaylandBufferFactory {
+   friend class WaylandZwpLinuxDmabuf;
+ 
+   // A wrapper around wl_drm.
++#if !BUILDFLAG(IS_HAIKU)  // No DRM on Haiku (ADR-0016 D3).
+   std::unique_ptr<WaylandDrm> wayland_drm_;
++#endif
+   // A wrapper around wl_shm.
+   std::unique_ptr<WaylandShm> wayland_shm_;
++#if !BUILDFLAG(IS_HAIKU)
+   // A wrapper around zwp_linux_dmabuf.
+   std::unique_ptr<WaylandZwpLinuxDmabuf> wayland_zwp_dmabuf_;
++#endif
+ };
+ 
+ }  // namespace ui
+diff --git a/ui/ozone/platform/wayland/host/wayland_buffer_handle.cc b/ui/ozone/platform/wayland/host/wayland_buffer_handle.cc
+index 0ad3551a98c..cbfb535f1bf 100644
+--- a/ui/ozone/platform/wayland/host/wayland_buffer_handle.cc
++++ b/ui/ozone/platform/wayland/host/wayland_buffer_handle.cc
+@@ -4,11 +4,14 @@
+ 
+ #include "ui/ozone/platform/wayland/host/wayland_buffer_handle.h"
+ 
++#include "build/build_config.h"
+ #include <ostream>
+ 
+ #include "ui/ozone/platform/wayland/host/wayland_buffer_backing.h"
+ #include "ui/ozone/platform/wayland/host/wayland_connection.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/ozone/platform/wayland/host/wayland_syncobj_timeline.h"
++#endif
+ 
+ namespace ui {
+ namespace {
+@@ -55,7 +58,11 @@ void WaylandBufferHandle::OnWlBufferCreated(wl::Object<wl_buffer> wl_buffer) {
+       .release = &OnRelease,
+   };
+   if (sync_method_ == SyncMethod::kSyncobj) {
++#if BUILDFLAG(IS_HAIKU)
++    NOTREACHED();  // kSyncobj needs dma-buf backings (ADR-0016 D3).
++#else
+     release_timeline_ = WaylandSyncobjReleaseTimeline::Create(connection_);
++#endif
+   } else if (sync_method_ != SyncMethod::kNone) {
+     wl_buffer_add_listener(wl_buffer_.get(), &kBufferListener, this);
+   }
+diff --git a/ui/ozone/platform/wayland/host/wayland_buffer_handle.h b/ui/ozone/platform/wayland/host/wayland_buffer_handle.h
+index f737b4f8b40..2d99f316c20 100644
+--- a/ui/ozone/platform/wayland/host/wayland_buffer_handle.h
++++ b/ui/ozone/platform/wayland/host/wayland_buffer_handle.h
+@@ -6,6 +6,8 @@
+ #define UI_OZONE_PLATFORM_WAYLAND_HOST_WAYLAND_BUFFER_HANDLE_H_
+ 
+ #include "base/containers/flat_map.h"
++
++#include "build/build_config.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -60,7 +62,11 @@ class WaylandBufferHandle {
+   wl_buffer* buffer() const { return wl_buffer_.get(); }
+   SyncMethod sync_method() const { return sync_method_; }
+   WaylandSyncobjReleaseTimeline* release_timeline() const {
++#if BUILDFLAG(IS_HAIKU)
++    return nullptr;  // No DRM syncobj on Haiku (ADR-0016 D3).
++#else
+     return release_timeline_.get();
++#endif
+   }
+ 
+   // The existence of |released_callback_| is an indicator of whether the
+@@ -109,7 +115,9 @@ class WaylandBufferHandle {
+   //
+   // [1]
+   // https://wayland.app/protocols/linux-drm-syncobj-v1#wp_linux_drm_syncobj_surface_v1:request:set_release_point
++#if !BUILDFLAG(IS_HAIKU)
+   std::unique_ptr<WaylandSyncobjReleaseTimeline> release_timeline_;
++#endif
+ 
+   // Callbacks that binds WaylandFrameManager::OnWlBufferRelease() function,
+   // which erases a pending release buffer entry from the
+diff --git a/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.cc b/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.cc
+index a03bde5864e..afbe73d6e21 100644
+--- a/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.cc
++++ b/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.cc
+@@ -23,7 +23,10 @@
+ #include "base/trace_event/trace_event.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/gpu_fence_handle.h"
++#include "build/build_config.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/gfx/linux/dmabuf_uapi.h"
++#endif
+ #include "ui/gfx/linux/drm_util_linux.h"
+ #include "ui/ozone/platform/wayland/common/wayland_overlay_config.h"
+ #include "ui/ozone/platform/wayland/host/drm_syncobj_ioctl_wrapper.h"
+@@ -46,9 +49,13 @@ std::string NumberToString(uint32_t number) {
+ }
+ 
+ bool CheckImportExportFence() {
++#if BUILDFLAG(IS_HAIKU)
++  return false;  // No dma-buf on Haiku (ADR-0016 D3).
++#else
+   // DMA_BUF_IOCTL_{IMPORT,EXPORT}_SYNC_FILE was added in 6.0
+   return base::SysInfo::KernelVersionNumber::Current() >=
+          base::SysInfo::KernelVersionNumber(6, 0);
++#endif
+ }
+ 
+ }  // namespace
+@@ -509,6 +516,9 @@ void WaylandBufferManagerHost::InsertAcquireFence(uint32_t buffer_id,
+     return;
+   }
+ 
++#if BUILDFLAG(IS_HAIKU)
++  NOTREACHED();  // UseImplicitSyncInterop() is false without dma-buf.
++#else
+   struct dma_buf_import_sync_file req;
+   req.flags = DMA_BUF_SYNC_RW;
+   req.fd = sync_fd;
+@@ -516,6 +526,7 @@ void WaylandBufferManagerHost::InsertAcquireFence(uint32_t buffer_id,
+   int rv = HANDLE_EINTR(
+       ioctl(it->second.get(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &req));
+   PLOG_IF(ERROR, rv) << "Failed DMA_BUF_IOCTL_IMPORT_SYNC_FILE";
++#endif
+ }
+ 
+ base::ScopedFD WaylandBufferManagerHost::ExtractReleaseFence(
+@@ -526,6 +537,9 @@ base::ScopedFD WaylandBufferManagerHost::ExtractReleaseFence(
+     return base::ScopedFD();
+   }
+ 
++#if BUILDFLAG(IS_HAIKU)
++  NOTREACHED();  // UseImplicitSyncInterop() is false without dma-buf.
++#else
+   struct dma_buf_export_sync_file req;
+   req.flags = DMA_BUF_SYNC_RW;
+   req.fd = -1;
+@@ -536,6 +550,7 @@ base::ScopedFD WaylandBufferManagerHost::ExtractReleaseFence(
+   }
+ 
+   return base::ScopedFD(req.fd);
++#endif
+ }
+ 
+ // static
+@@ -545,10 +560,12 @@ bool WaylandBufferManagerHost::SupportsImplicitSyncInterop() {
+   return can_import_export_sync_file;
+ }
+ 
++#if !BUILDFLAG(IS_HAIKU)
+ void WaylandBufferManagerHost::SetDrmSyncobjWrapper(
+     std::unique_ptr<DrmSyncobjIoctlWrapper> wrapper) {
+   drm_syncobj_wrapper_ = std::move(wrapper);
+ }
++#endif
+ 
+ void WaylandBufferManagerHost::TerminateGpuProcess() {
+   CHECK(!error_message_.empty(), base::NotFatalUntil::M163);
+diff --git a/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.h b/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.h
+index b013153cfd5..dfcf64211fd 100644
+--- a/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.h
++++ b/ui/ozone/platform/wayland/host/wayland_buffer_manager_host.h
+@@ -14,6 +14,7 @@
+ #include "base/files/scoped_file.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "mojo/public/cpp/bindings/associated_remote.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "ui/gfx/frame_data.h"
+@@ -168,10 +169,16 @@ class WaylandBufferManagerHost : public ozone::mojom::WaylandBufferManagerHost {
+   static bool SupportsImplicitSyncInterop();
+ 
+   DrmSyncobjIoctlWrapper* drm_syncobj_wrapper() {
++#if BUILDFLAG(IS_HAIKU)
++    return nullptr;  // No DRM on Haiku (ADR-0016 D3).
++#else
+     return drm_syncobj_wrapper_.get();
++#endif
+   }
+ 
++#if !BUILDFLAG(IS_HAIKU)
+   void SetDrmSyncobjWrapper(std::unique_ptr<DrmSyncobjIoctlWrapper> wrapper);
++#endif
+ 
+  private:
+   // Validates data sent from GPU. If invalid, returns false and sets an error
+@@ -218,7 +225,9 @@ class WaylandBufferManagerHost : public ozone::mojom::WaylandBufferManagerHost {
+   // DrmRenderNodePathFinder and remove SetDrm() instead of doing this in
+   // OzonePlatformWayland::InitializeUI() which is where it is done currently to
+   // limit the number of path lookups.
++#if !BUILDFLAG(IS_HAIKU)
+   std::unique_ptr<DrmSyncobjIoctlWrapper> drm_syncobj_wrapper_;
++#endif
+ 
+   // Maps buffer_id's to corresponding WaylandBufferBacking objects.
+   base::flat_map<uint32_t, std::unique_ptr<WaylandBufferBacking>>
+diff --git a/ui/ozone/platform/wayland/host/wayland_connection.cc b/ui/ozone/platform/wayland/host/wayland_connection.cc
+index c9efd828a46..33b9c0906d9 100644
+--- a/ui/ozone/platform/wayland/host/wayland_connection.cc
++++ b/ui/ozone/platform/wayland/host/wayland_connection.cc
+@@ -20,6 +20,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/system/sys_info.h"
+ #include "base/trace_event/trace_event.h"
++#include "build/build_config.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/events/devices/device_data_manager.h"
+@@ -28,7 +29,9 @@
+ #include "ui/events/devices/touchscreen_device.h"
+ #include "ui/events/platform/wayland/wayland_event_watcher.h"
+ #include "ui/gfx/geometry/point.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/gfx/linux/scoped_gbm_device.h"
++#endif
+ #include "ui/ozone/common/features.h"
+ #include "ui/ozone/platform/wayland/common/wayland_util.h"
+ #include "ui/ozone/platform/wayland/host/fractional_scale_manager.h"
+@@ -47,7 +50,9 @@
+ #include "ui/ozone/platform/wayland/host/wayland_cursor_shape.h"
+ #include "ui/ozone/platform/wayland/host/wayland_data_device_manager.h"
+ #include "ui/ozone/platform/wayland/host/wayland_data_drag_controller.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/ozone/platform/wayland/host/wayland_drm.h"
++#endif
+ #include "ui/ozone/platform/wayland/host/wayland_event_source.h"
+ #include "ui/ozone/platform/wayland/host/wayland_idle_notify.h"
+ #include "ui/ozone/platform/wayland/host/wayland_input_method_context.h"
+@@ -60,7 +65,9 @@
+ #include "ui/ozone/platform/wayland/host/wayland_window.h"
+ #include "ui/ozone/platform/wayland/host/wayland_window_drag_controller.h"
+ #include "ui/ozone/platform/wayland/host/wayland_wp_color_manager.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/ozone/platform/wayland/host/wayland_zwp_linux_dmabuf.h"
++#endif
+ #include "ui/ozone/platform/wayland/host/wayland_zwp_pointer_constraints.h"
+ #include "ui/ozone/platform/wayland/host/wayland_zwp_pointer_gestures.h"
+ #include "ui/ozone/platform/wayland/host/wayland_zwp_relative_pointer_manager.h"
+@@ -88,7 +95,9 @@ constexpr uint32_t kMaxWpPresentationVersion = 2;
+ constexpr uint32_t kMaxWpViewporterVersion = 1;
+ constexpr uint32_t kMaxTextInputManagerV1Version = 1;
+ constexpr uint32_t kMaxTextInputManagerV3Version = 1;
++#if !BUILDFLAG(IS_HAIKU)
+ constexpr uint32_t kMaxLinuxDrmSyncobjVersion = 1;
++#endif
+ constexpr uint32_t kMaxAlphaCompositingVersion = 1;
+ constexpr uint32_t kMaxXdgDecorationVersion = 1;
+ constexpr uint32_t kMaxExtendedDragVersion = 1;
+@@ -96,7 +105,9 @@ constexpr uint32_t kMaxXdgToplevelDragVersion = 1;
+ constexpr uint32_t kMaxXdgOutputManagerVersion = 3;
+ constexpr uint32_t kMaxKeyboardShortcutsInhibitManagerVersion = 1;
+ constexpr uint32_t kMaxWpContentTypeVersion = 1;
++#if defined(WL_FIXES_INTERFACE)  // libwayland >= 1.24
+ constexpr uint32_t kMaxFixesVersion = 2;
++#endif
+ 
+ int64_t ConvertTimespecToMicros(const struct timespec& ts) {
+   // On 32-bit systems, the calculation cannot overflow int64_t.
+@@ -124,6 +135,7 @@ int64_t ConvertTimespecResultToMicros(uint32_t tv_sec_hi,
+   return result.ValueOrDie();
+ }
+ 
++#if !BUILDFLAG(IS_HAIKU)
+ bool MinSupportedKernelForLinuxDrmSyncobj() {
+   int major, minor, build;
+   base::SysInfo::OperatingSystemVersionNumbers(&major, &minor, &build);
+@@ -135,15 +147,18 @@ bool MinSupportedKernelForLinuxDrmSyncobj() {
+   // stability issues.
+   return major > 6 || (major == 6 && minor >= 11);
+ }
++#endif  // !BUILDFLAG(IS_HAIKU)
+ 
+ }  // namespace
+ 
+ WaylandConnection::WaylandConnection() = default;
+ 
+ WaylandConnection::~WaylandConnection() {
++#if defined(WL_FIXES_INTERFACE)
+   if (fixes_ && registry_) {
+     wl_fixes_destroy_registry(fixes_.get(), registry_.get());
+   }
++#endif
+   if (wayland_output_manager() && wayland_output_manager()->wayland_screen()) {
+     wayland_output_manager()->wayland_screen()->ResetConnection();
+   }
+@@ -172,8 +187,10 @@ bool WaylandConnection::Initialize(bool use_threaded_polling) {
+                               &WaylandCursorShape::Instantiate);
+   RegisterGlobalObjectFactory(WaylandDataDeviceManager::kInterfaceName,
+                               &WaylandDataDeviceManager::Instantiate);
++#if !BUILDFLAG(IS_HAIKU)  // No DRM on Haiku (ADR-0016 D3).
+   RegisterGlobalObjectFactory(WaylandDrm::kInterfaceName,
+                               &WaylandDrm::Instantiate);
++#endif
+   RegisterGlobalObjectFactory(WaylandOutput::kInterfaceName,
+                               &WaylandOutput::Instantiate);
+   RegisterGlobalObjectFactory(WaylandSeat::kInterfaceName,
+@@ -184,8 +201,10 @@ bool WaylandConnection::Initialize(bool use_threaded_polling) {
+                               &WaylandTabletManager::Instantiate);
+   RegisterGlobalObjectFactory(WaylandWpColorManager::kInterfaceName,
+                               &WaylandWpColorManager::Instantiate);
++#if !BUILDFLAG(IS_HAIKU)
+   RegisterGlobalObjectFactory(WaylandZwpLinuxDmabuf::kInterfaceName,
+                               &WaylandZwpLinuxDmabuf::Instantiate);
++#endif
+   RegisterGlobalObjectFactory(WaylandZwpPointerConstraints::kInterfaceName,
+                               &WaylandZwpPointerConstraints::Instantiate);
+   RegisterGlobalObjectFactory(WaylandZwpPointerGestures::kInterfaceName,
+@@ -600,14 +619,20 @@ void WaylandConnection::OnGlobalRemove(void* data,
+     self->output_manager_->RemoveWaylandOutput(name);
+   }
+ 
++#if defined(WL_FIXES_INTERFACE)
+   if (self->SupportsAckGlobalRemove()) {
+     wl_fixes_ack_global_remove(self->fixes_.get(), registry, name);
+   }
++#endif
+ }
+ 
+ bool WaylandConnection::SupportsAckGlobalRemove() const {
++#if defined(WL_FIXES_INTERFACE)
+   return fixes_ && wl::get_version_of_object(fixes_.get()) >=
+                        WL_FIXES_ACK_GLOBAL_REMOVE_SINCE_VERSION;
++#else
++  return false;
++#endif
+ }
+ 
+ // static
+@@ -673,6 +698,7 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+       LOG(ERROR) << "Failed to bind zcr_alpha_compositing_v1";
+       return;
+     }
++#if !BUILDFLAG(IS_HAIKU)  // No DRM syncobj on Haiku (ADR-0016 D3).
+   } else if (!linux_drm_syncobj_manager_ &&
+              (UNSAFE_TODO(
+                   strcmp(interface, "wp_linux_drm_syncobj_manager_v1")) == 0)) {
+@@ -685,6 +711,7 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+         return;
+       }
+     }
++#endif
+   } else if (!content_type_manager_v1_ &&
+              (UNSAFE_TODO(strcmp(interface, "wp_content_type_manager_v1")) ==
+               0)) {
+@@ -794,6 +821,7 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+     if (output_manager_) {
+       output_manager_->InitializeAllXdgOutputs();
+     }
++#if defined(WL_FIXES_INTERFACE)
+   } else if (!fixes_ && UNSAFE_TODO(strcmp(interface, "wl_fixes")) == 0) {
+     fixes_ =
+         wl::Bind<wl_fixes>(registry, name, std::min(version, kMaxFixesVersion));
+@@ -801,6 +829,7 @@ void WaylandConnection::HandleGlobal(wl_registry* registry,
+       LOG(ERROR) << "Failed to bind to wl_fixes global";
+       return;
+     }
++#endif
+   }
+ 
+   available_globals_.emplace_back(interface, version);
+@@ -826,6 +855,7 @@ void WaylandConnection::SetRenderNodePath(base::ScopedFD& drm_fd,
+                                           const char* render_node_path) {
+   if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kRenderNodeOverride)) {
++#if !BUILDFLAG(IS_HAIKU)  // No DRM/GBM on Haiku (ADR-0016 D3).
+     TRACE_EVENT("wayland", "scoped attempt of gbm_create_device");
+     if (drm_fd.is_valid()) {
+       ScopedGbmDevice gbm_device(gbm_create_device(drm_fd.get()));
+@@ -834,6 +864,7 @@ void WaylandConnection::SetRenderNodePath(base::ScopedFD& drm_fd,
+             switches::kRenderNodeOverride, render_node_path);
+       }
+     }
++#endif
+   }
+ }
+ 
+diff --git a/ui/ozone/platform/wayland/host/wayland_connection.h b/ui/ozone/platform/wayland/host/wayland_connection.h
+index 3eb4d8327e0..e8f969e172b 100644
+--- a/ui/ozone/platform/wayland/host/wayland_connection.h
++++ b/ui/ozone/platform/wayland/host/wayland_connection.h
+@@ -437,7 +437,9 @@ class WaylandConnection {
+   wl::Object<zxdg_output_manager_v1> xdg_output_manager_;
+   wl::Object<wp_fractional_scale_manager_v1> fractional_scale_manager_v1_;
+   wl::Object<xdg_toplevel_icon_manager_v1> toplevel_icon_manager_v1_;
++#if defined(WL_FIXES_INTERFACE)  // libwayland >= 1.24
+   wl::Object<wl_fixes> fixes_;
++#endif
+ 
+   // Manages Wayland windows.
+   WaylandWindowManager window_manager_{this};
+diff --git a/ui/ozone/platform/wayland/host/wayland_frame_manager.cc b/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
+index 5ab32769de7..ba1325e67e7 100644
+--- a/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
++++ b/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
+@@ -5,7 +5,10 @@
+ #include "ui/ozone/platform/wayland/host/wayland_frame_manager.h"
+ 
+ #include <presentation-time-client-protocol.h>
++#include "build/build_config.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include <sync/sync.h>
++#endif
+ 
+ #include <cstdint>
+ #include <ranges>
+@@ -791,8 +794,13 @@ void WaylandFrameManager::OnExplicitBufferRelease(WaylandSurface* surface,
+ 
+       if (fence.is_valid()) {
+         if (frame->merged_release_fence_fd.is_valid()) {
++#if BUILDFLAG(IS_HAIKU)
++          // No sync_file fences without DRM (ADR-0016 D3): unreachable.
++          NOTREACHED();
++#else
+           frame->merged_release_fence_fd.reset(sync_merge(
+               "", frame->merged_release_fence_fd.get(), fence.get()));
++#endif
+         } else {
+           frame->merged_release_fence_fd = std::move(fence);
+         }
+@@ -831,8 +839,13 @@ void WaylandFrameManager::OnWlBufferRelease(WaylandSurface* surface,
+ 
+         if (fence.is_valid()) {
+           if (frame->merged_release_fence_fd.is_valid()) {
++#if BUILDFLAG(IS_HAIKU)
++            // No sync_file fences without DRM (ADR-0016 D3): unreachable.
++            NOTREACHED();
++#else
+             frame->merged_release_fence_fd.reset(sync_merge(
+                 "", frame->merged_release_fence_fd.get(), fence.get()));
++#endif
+           } else {
+             frame->merged_release_fence_fd = std::move(fence);
+           }
+diff --git a/ui/ozone/platform/wayland/host/wayland_keyboard.cc b/ui/ozone/platform/wayland/host/wayland_keyboard.cc
+index 35b1690a633..2e1da0a40ca 100644
+--- a/ui/ozone/platform/wayland/host/wayland_keyboard.cc
++++ b/ui/ozone/platform/wayland/host/wayland_keyboard.cc
+@@ -47,6 +47,16 @@ namespace ui {
+ 
+ namespace {
+ 
++// Server-side key repeat (wl_keyboard v10) is newer than some system
++// libwayland headers (Haiku: x512's 1.21.90); such servers never send it.
++bool IsRepeatedKeyState(uint32_t state) {
++#if defined(WL_KEYBOARD_KEY_STATE_REPEATED_SINCE_VERSION)
++  return state == WL_KEYBOARD_KEY_STATE_REPEATED;
++#else
++  return false;
++#endif
++}
++
+ bool IsModifierKey(int key) {
+   auto dom_code = KeycodeConverter::EvdevCodeToDomCode(key);
+   switch (dom_code) {
+@@ -406,7 +416,7 @@ void WaylandKeyboard::ProcessKey(uint32_t serial,
+                                  KeyEventKind kind) {
+   // If we receive a Repeat event while repeat info != 0,
+   // we shouldn't dispatch it.
+-  if (state == WL_KEYBOARD_KEY_STATE_REPEATED &&
++  if (IsRepeatedKeyState(state) &&
+       auto_repeat_handler_.IsAutoRepeatEnabled()) {
+     LOG(WARNING) << "Received key repeat event while repeat rate is non-zero";
+     return;
+@@ -435,7 +445,7 @@ void WaylandKeyboard::ProcessKey(uint32_t serial,
+   }
+ 
+   DispatchKey(key, 0 /*scan_code*/, down,
+-              state == WL_KEYBOARD_KEY_STATE_REPEATED /*repeat*/,
++              IsRepeatedKeyState(state) /*repeat*/,
+               std::make_optional(serial),
+               wl::EventMillisecondsToTimeTicks(time), device_id(), EF_NONE,
+               kind);
+diff --git a/ui/ozone/platform/wayland/host/wayland_pointer.cc b/ui/ozone/platform/wayland/host/wayland_pointer.cc
+index 06a9ae10ea6..8e9b6f0579f 100644
+--- a/ui/ozone/platform/wayland/host/wayland_pointer.cc
++++ b/ui/ozone/platform/wayland/host/wayland_pointer.cc
+@@ -4,7 +4,12 @@
+ 
+ #include "ui/ozone/platform/wayland/host/wayland_pointer.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/ozone/platform/wayland/common/haiku_input_event_codes.h"
++#else
+ #include <linux/input.h>
++#endif
+ #include <wayland-util.h>
+ 
+ #include <optional>
+@@ -51,7 +56,9 @@ WaylandPointer::WaylandPointer(wl_pointer* pointer,
+       .axis_stop = &OnAxisStop,
+       .axis_discrete = &OnAxisDiscrete,
+       .axis_value120 = &OnAxisValue120,
++#if defined(WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION)  // >= 1.22
+       .axis_relative_direction = &OnAxisRelativeDirection,
++#endif
+   };
+   wl_pointer_add_listener(obj_.get(), &kPointerListener, this);
+ }
+diff --git a/ui/ozone/platform/wayland/host/wayland_surface.cc b/ui/ozone/platform/wayland/host/wayland_surface.cc
+index 4eb82f94b2b..0c1cf114339 100644
+--- a/ui/ozone/platform/wayland/host/wayland_surface.cc
++++ b/ui/ozone/platform/wayland/host/wayland_surface.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/ozone/platform/wayland/host/wayland_surface.h"
+ 
++#include "build/build_config.h"
+ #include <alpha-compositing-unstable-v1-client-protocol.h>
+ #include <content-type-v1-client-protocol.h>
+ #include <fractional-scale-v1-client-protocol.h>
+@@ -41,7 +42,9 @@
+ #include "ui/ozone/platform/wayland/host/wayland_output.h"
+ #include "ui/ozone/platform/wayland/host/wayland_output_manager.h"
+ #include "ui/ozone/platform/wayland/host/wayland_subsurface.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/ozone/platform/wayland/host/wayland_syncobj_timeline.h"
++#endif
+ #include "ui/ozone/platform/wayland/host/wayland_window.h"
+ #include "ui/ozone/platform/wayland/host/wayland_wp_color_management_surface.h"
+ #include "ui/ozone/platform/wayland/host/wayland_wp_color_manager.h"
+@@ -280,6 +283,7 @@ void WaylandSurface::Commit(bool flush) {
+   if (flush)
+     connection_->Flush();
+ 
++#if !BUILDFLAG(IS_HAIKU)
+   if (surface_sync_ && acquire_timeline_ &&
+       !next_explicit_release_request_.is_null()) {
+     auto* buffer_handle = connection_->buffer_manager_host()->GetBufferHandle(
+@@ -294,6 +298,7 @@ void WaylandSurface::Commit(bool flush) {
+         &WaylandSurface::OnFenceAvailable, weak_factory_.GetWeakPtr(),
+         state_.buffer_id, std::move(next_explicit_release_request_)));
+   }
++#endif
+ }
+ 
+ void WaylandSurface::set_surface_buffer_scale(float scale) {
+@@ -408,12 +413,19 @@ void WaylandSurface::EnsureSurfaceSync() {
+ }
+ 
+ void WaylandSurface::EnsureAcquireTimeline() {
++#if !BUILDFLAG(IS_HAIKU)
+   if (!acquire_timeline_) {
+     acquire_timeline_ = WaylandSyncobjAcquireTimeline::Create(connection_);
+   }
++#endif
+ }
+ 
+ std::optional<bool> WaylandSurface::SetExplicitSync() {
++#if BUILDFLAG(IS_HAIKU)
++  // The syncobj manager is never bound on Haiku (ADR-0016 D3).
++  NOTIMPLEMENTED_LOG_ONCE();
++  return false;
++#else
+   if (!connection_->linux_drm_syncobj_manager_v1()) {
+     NOTIMPLEMENTED_LOG_ONCE();
+     return false;
+@@ -476,6 +488,7 @@ std::optional<bool> WaylandSurface::SetExplicitSync() {
+       release_sync_point >> kPointHiShift, release_sync_point & kPointLoMask);
+ 
+   return true;
++#endif  // BUILDFLAG(IS_HAIKU)
+ }
+ 
+ void WaylandSurface::OnFenceAvailable(uint32_t buffer_id,
+diff --git a/ui/ozone/platform/wayland/host/wayland_surface.h b/ui/ozone/platform/wayland/host/wayland_surface.h
+index 56ba82cee44..966f82cdd57 100644
+--- a/ui/ozone/platform/wayland/host/wayland_surface.h
++++ b/ui/ozone/platform/wayland/host/wayland_surface.h
+@@ -6,6 +6,8 @@
+ #define UI_OZONE_PLATFORM_WAYLAND_HOST_WAYLAND_SURFACE_H_
+ 
+ #include <cstdint>
++
++#include "build/build_config.h"
+ #include <memory>
+ #include <optional>
+ #include <vector>
+@@ -360,7 +362,9 @@ class WaylandSurface {
+   wl::Object<wp_viewport> viewport_;
+   wl::Object<zcr_blending_v1> blending_;
+   wl::Object<wp_linux_drm_syncobj_surface_v1> surface_sync_;
++#if !BUILDFLAG(IS_HAIKU)  // No DRM syncobj on Haiku (ADR-0016 D3).
+   std::unique_ptr<WaylandSyncobjAcquireTimeline> acquire_timeline_;
++#endif
+   wl::Object<overlay_prioritized_surface> overlay_priority_surface_;
+   wl::Object<wp_content_type_v1> content_type_;
+   wl::Object<wp_fractional_scale_v1> fractional_scale_;
+diff --git a/ui/ozone/platform/wayland/host/wayland_tablet_tool.cc b/ui/ozone/platform/wayland/host/wayland_tablet_tool.cc
+index 76407b30525..13ad15824cd 100644
+--- a/ui/ozone/platform/wayland/host/wayland_tablet_tool.cc
++++ b/ui/ozone/platform/wayland/host/wayland_tablet_tool.cc
+@@ -5,7 +5,12 @@
+ #include "ui/ozone/platform/wayland/host/wayland_tablet_tool.h"
+ 
+ #include <cursor-shape-v1-client-protocol.h>
++#include "build/build_config.h"
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/ozone/platform/wayland/common/haiku_input_event_codes.h"
++#else
+ #include <linux/input-event-codes.h>
++#endif
+ #include <tablet-unstable-v2-client-protocol.h>
+ 
+ #include "ui/events/event.h"
+diff --git a/ui/ozone/platform/wayland/ozone_platform_wayland.cc b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+index a9a7921e566..7935c031500 100644
+--- a/ui/ozone/platform/wayland/ozone_platform_wayland.cc
++++ b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+@@ -22,7 +22,11 @@
+ #include "ui/base/buildflags.h"
+ #include "ui/base/cursor/cursor_factory.h"
+ #include "ui/base/dragdrop/os_exchange_data_provider_factory_ozone.h"
++#if BUILDFLAG(IS_HAIKU)
++#include "ui/base/ime/input_method_minimal.h"
++#else
+ #include "ui/base/ime/linux/input_method_auralinux.h"
++#endif
+ #include "ui/base/ime/linux/linux_input_method_context_factory.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/display/display_switches.h"
+@@ -40,7 +44,9 @@
+ #include "ui/ozone/platform/wayland/gpu/wayland_gl_egl_utility.h"
+ #include "ui/ozone/platform/wayland/gpu/wayland_overlay_manager.h"
+ #include "ui/ozone/platform/wayland/gpu/wayland_surface_factory.h"
++#if !BUILDFLAG(IS_HAIKU)
+ #include "ui/ozone/platform/wayland/host/drm_syncobj_ioctl_wrapper.h"
++#endif
+ #include "ui/ozone/platform/wayland/host/linux_ui_delegate_wayland.h"
+ #include "ui/ozone/platform/wayland/host/wayland_buffer_manager_connector.h"
+ #include "ui/ozone/platform/wayland/host/wayland_buffer_manager_host.h"
+@@ -183,8 +189,14 @@ class OzonePlatformWayland : public OzonePlatform,
+   std::unique_ptr<InputMethod> CreateInputMethod(
+       ImeKeyEventDispatcher* ime_key_event_dispatcher,
+       gfx::AcceleratedWidget widget) override {
++#if BUILDFLAG(IS_HAIKU)
++    // No Linux IME on Haiku (deferred.md: Linux IME context): plain key
++    // events, as with the headless platform.
++    return std::make_unique<InputMethodMinimal>(ime_key_event_dispatcher);
++#else
+     return std::make_unique<InputMethodAuraLinux>(ime_key_event_dispatcher,
+                                                   widget);
++#endif
+   }
+ 
+   PlatformMenuUtils* GetPlatformMenuUtils() override {
+@@ -291,11 +303,13 @@ class OzonePlatformWayland : public OzonePlatform,
+       return false;
+     }
+ 
++#if !BUILDFLAG(IS_HAIKU)  // No DRM on Haiku (ADR-0016 D3).
+     if (drm_render_node_fd.is_valid()) {
+       connection_->buffer_manager_host()->SetDrmSyncobjWrapper(
+           std::make_unique<DrmSyncobjIoctlWrapper>(
+               std::move(drm_render_node_fd)));
+     }
++#endif
+ 
+     buffer_manager_connector_ = std::make_unique<WaylandBufferManagerConnector>(
+         connection_.get(), connection_->buffer_manager_host());
+diff --git a/ui/ozone/public/ozone_ui_controls_test_helper.cc b/ui/ozone/public/ozone_ui_controls_test_helper.cc
+index ce27895389a..9f8f3852f57 100644
+--- a/ui/ozone/public/ozone_ui_controls_test_helper.cc
++++ b/ui/ozone/public/ozone_ui_controls_test_helper.cc
+@@ -11,11 +11,11 @@
+ 
+ namespace ui {
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ void OzoneUIControlsTestHelper::ForceUseScreenCoordinatesOnce() {
+   NOTREACHED();
+ }
+-#endif  // BUILDFLAG(IS_LINUX)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ 
+ std::unique_ptr<OzoneUIControlsTestHelper> CreateOzoneUIControlsTestHelper() {
+   return PlatformObject<OzoneUIControlsTestHelper>::Create();
+diff --git a/ui/ozone/public/ozone_ui_controls_test_helper.h b/ui/ozone/public/ozone_ui_controls_test_helper.h
+index baf2f76d8c2..fc9814b1746 100644
+--- a/ui/ozone/public/ozone_ui_controls_test_helper.h
++++ b/ui/ozone/public/ozone_ui_controls_test_helper.h
+@@ -62,7 +62,7 @@ class OzoneUIControlsTestHelper {
+   // aura::Window.
+   virtual bool MustUseUiControlsForMoveCursorTo() = 0;
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   virtual void ForceUseScreenCoordinatesOnce();
+ #endif
+ };
+diff --git a/ui/platform_window/BUILD.gn b/ui/platform_window/BUILD.gn
+index 4c926e242d2..6424e770f58 100644
+--- a/ui/platform_window/BUILD.gn
++++ b/ui/platform_window/BUILD.gn
+@@ -56,6 +56,17 @@ component("platform_window") {
+     ]
+     deps += [ "//ui/base/dragdrop/mojom:mojom_headers" ]
+   }
++
++  if (is_haiku) {
++    # Ozone-Wayland (stage 5, ADR-0016) uses these window extensions.
++    sources += [
++      "extensions/system_modal_extension.cc",
++      "extensions/system_modal_extension.h",
++      "extensions/wayland_extension.cc",
++      "extensions/wayland_extension.h",
++    ]
++    deps += [ "//ui/base/dragdrop/mojom:mojom_headers" ]
++  }
+ }
+ 
+ group("platform_impls") {
+diff --git a/ui/platform_window/platform_window_delegate.cc b/ui/platform_window/platform_window_delegate.cc
+index eb674ab87b2..722258ced35 100644
+--- a/ui/platform_window/platform_window_delegate.cc
++++ b/ui/platform_window/platform_window_delegate.cc
+@@ -63,7 +63,7 @@ gfx::Insets PlatformWindowDelegate::CalculateInsetsInDIP(
+   return gfx::Insets();
+ }
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+ void PlatformWindowDelegate::OnWindowTiledStateChanged(
+     WindowTiledEdges new_tiled_edges) {}
+ #endif
+diff --git a/ui/platform_window/platform_window_delegate.h b/ui/platform_window/platform_window_delegate.h
+index 8163250339a..8c9966c2ec6 100644
+--- a/ui/platform_window/platform_window_delegate.h
++++ b/ui/platform_window/platform_window_delegate.h
+@@ -147,7 +147,7 @@ class COMPONENT_EXPORT(PLATFORM_WINDOW) PlatformWindowDelegate {
+   virtual void OnWindowStateChanged(PlatformWindowState old_state,
+                                     PlatformWindowState new_state) = 0;
+ 
+-#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU)
+   // Notifies the delegate that the tiled state of the window edges has changed.
+   virtual void OnWindowTiledStateChanged(WindowTiledEdges new_tiled_edges);
+ #endif
+diff --git a/ui/platform_window/platform_window_init_properties.h b/ui/platform_window/platform_window_init_properties.h
+index 8183a5c7334..fcf06baf740 100644
+--- a/ui/platform_window/platform_window_init_properties.h
++++ b/ui/platform_window/platform_window_init_properties.h
+@@ -55,7 +55,7 @@ class WorkspaceExtensionDelegate;
+ class ScenicWindowDelegate;
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ class X11ExtensionDelegate;
+ #endif
+ 
+@@ -116,7 +116,7 @@ struct COMPONENT_EXPORT(PLATFORM_WINDOW) PlatformWindowInitProperties {
+ 
+   PlatformWindowShadowType shadow_type = PlatformWindowShadowType::kDefault;
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+   bool prefer_dark_theme = false;
+   raw_ptr<gfx::ImageSkia> icon = nullptr;
+   std::optional<SkColor> background_color;
+-- 
+2.53.0
+

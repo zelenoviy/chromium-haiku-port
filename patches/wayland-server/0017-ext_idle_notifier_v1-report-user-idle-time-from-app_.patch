@@ -1,0 +1,295 @@
+From b30e2096daf2f24819642f1b81befff8ffa4a51e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 04:04:10 +0700
+Subject: [PATCH 17/18] ext_idle_notifier_v1: report user idle time from
+ app_server's idle_time()
+
+Chromium binds ext_idle_notifier_v1 (version 1) for the Idle Detection
+API and its own idle state. Without it Chromium has no way to know that
+the user is away on Haiku.
+
+app_server keeps the time of the last keyboard or mouse event for the
+whole screen; idle_time() returns how long ago that was. There is no
+notification for it, so while at least one notification object exists
+a handler on the wayland looper polls idle_time() once a second (a
+BMessageRunner that is deleted when the last notification goes away).
+A notification sends idled once the idle time reaches its timeout and
+resumed as soon as the idle time goes down, so input between two polls
+still counts. A notification created while the user is already idle
+sends idled at once.
+
+The global is advertised at version 2. get_input_idle_notification
+differs only in ignoring idle inhibitors, and this server has none, so
+both requests behave the same. If zwp_idle_inhibit_manager_v1 is added
+later, get_idle_notification has to honour it.
+---
+ HaikuIdleNotify.cpp | 189 ++++++++++++++++++++++++++++++++++++++++++++
+ HaikuIdleNotify.h   |  10 +++
+ WaylandServer.cpp   |   2 +
+ meson.build         |   3 +
+ 4 files changed, 204 insertions(+)
+ create mode 100644 HaikuIdleNotify.cpp
+ create mode 100644 HaikuIdleNotify.h
+
+diff --git a/HaikuIdleNotify.cpp b/HaikuIdleNotify.cpp
+new file mode 100644
+index 0000000..f5ac979
+--- /dev/null
++++ b/HaikuIdleNotify.cpp
+@@ -0,0 +1,189 @@
++// ext_idle_notifier_v1: tell the client when the user has not touched the keyboard or the mouse for a
++// given time (idled), and when input comes again (resumed). Chromium uses it for the Idle Detection API
++// and for its own idle state (chrome.idle, presence in web apps).
++//
++// app_server keeps the time of the last input event for the whole screen, and idle_time() returns how
++// long ago that was (microseconds). There is no notification for it, so while at least one
++// notification object exists the server asks idle_time() about once a second on the wayland looper.
++// A notification is idle once idle_time() reaches its timeout; it resumes as soon as idle_time() goes
++// down (new input), so a short input between two polls still counts.
++//
++// Both requests behave the same: get_input_idle_notification (version 2) ignores idle inhibitors, and
++// this server has none (no zwp_idle_inhibit_manager_v1). If an inhibitor is added later,
++// get_idle_notification has to take it into account.
++#include "HaikuIdleNotify.h"
++#include "ExtIdleNotifyV1.h"
++#include "WaylandServer.h"
++#include "AppKitPtrs.h"
++
++#include <AutoDeleter.h>
++#include <Handler.h>
++#include <InterfaceDefs.h>
++#include <Looper.h>
++#include <Message.h>
++#include <MessageRunner.h>
++#include <Messenger.h>
++#include <OS.h>
++#include <util/DoublyLinkedList.h>
++
++#include <new>
++
++extern const struct wl_interface ext_idle_notifier_v1_interface;
++
++
++enum {
++	IDLE_NOTIFIER_VERSION = 2,
++};
++
++static const bigtime_t kIdlePollInterval = 1000000;
++
++
++class HaikuIdleNotifier: public ExtIdleNotifierV1 {
++protected:
++	virtual ~HaikuIdleNotifier() = default;
++
++public:
++	void HandleGetIdleNotification(uint32_t id, uint32_t timeout, struct wl_resource *seat) final;
++	void HandleGetInputIdleNotification(uint32_t id, uint32_t timeout, struct wl_resource *seat) final;
++};
++
++class HaikuIdleNotification: public ExtIdleNotificationV1 {
++private:
++	DoublyLinkedListLink<HaikuIdleNotification> fLink;
++	bigtime_t fTimeout;
++	bigtime_t fLastIdle = 0;
++	bool fIdle = false;
++
++protected:
++	virtual ~HaikuIdleNotification();
++
++public:
++	typedef DoublyLinkedList<HaikuIdleNotification, DoublyLinkedListMemberGetLink<HaikuIdleNotification, &HaikuIdleNotification::fLink>> List;
++
++	HaikuIdleNotification(bigtime_t timeout): fTimeout(timeout) {}
++	void Update(bigtime_t idle);
++};
++
++// Lives on the wayland looper, so its poll messages run with the looper locked, like requests.
++class IdleWatcher: public BHandler {
++private:
++	HaikuIdleNotification::List fNotifications;
++	BMessageRunner *fRunner = NULL;
++
++public:
++	enum {
++		pollMsg = 'IdlP',
++	};
++
++	IdleWatcher(): BHandler("idleWatcher") {}
++	void Add(HaikuIdleNotification *notification);
++	void Remove(HaikuIdleNotification *notification);
++	void MessageReceived(BMessage *msg) final;
++};
++
++// Never deleted: it is attached to the wayland looper for the life of the process.
++static IdleWatcher *sIdleWatcher = NULL;
++
++
++void HaikuIdleNotification::Update(bigtime_t idle)
++{
++	if (fIdle && idle < fLastIdle) {
++		fIdle = false;
++		SendResumed();
++	}
++	if (!fIdle && idle >= fTimeout) {
++		fIdle = true;
++		SendIdled();
++	}
++	fLastIdle = idle;
++}
++
++HaikuIdleNotification::~HaikuIdleNotification()
++{
++	if (sIdleWatcher != NULL)
++		sIdleWatcher->Remove(this);
++}
++
++
++void IdleWatcher::Add(HaikuIdleNotification *notification)
++{
++	fNotifications.Insert(notification);
++	if (fRunner == NULL) {
++		BMessage poll(pollMsg);
++		fRunner = new(std::nothrow) BMessageRunner(BMessenger(this), &poll, kIdlePollInterval);
++	}
++	notification->Update(idle_time());
++}
++
++void IdleWatcher::Remove(HaikuIdleNotification *notification)
++{
++	fNotifications.Remove(notification);
++	if (fNotifications.IsEmpty()) {
++		delete fRunner;
++		fRunner = NULL;
++	}
++}
++
++void IdleWatcher::MessageReceived(BMessage *msg)
++{
++	if (msg->what == pollMsg) {
++		if (fNotifications.IsEmpty())
++			return;
++		bigtime_t idle = idle_time();
++		for (HaikuIdleNotification *notification = fNotifications.First(); notification != NULL;
++				notification = fNotifications.GetNext(notification)) {
++			notification->Update(idle);
++		}
++		return;
++	}
++	BHandler::MessageReceived(msg);
++}
++
++
++HaikuIdleNotifierGlobal *HaikuIdleNotifierGlobal::Create(struct wl_display *display)
++{
++	ObjectDeleter<HaikuIdleNotifierGlobal> global(new(std::nothrow) HaikuIdleNotifierGlobal());
++	if (!global.IsSet()) return NULL;
++	if (!global->Init(display, &ext_idle_notifier_v1_interface, IDLE_NOTIFIER_VERSION)) return NULL;
++	return global.Detach();
++}
++
++void HaikuIdleNotifierGlobal::Bind(struct wl_client *wl_client, uint32_t version, uint32_t id)
++{
++	HaikuIdleNotifier *notifier = new(std::nothrow) HaikuIdleNotifier();
++	if (notifier == NULL) {
++		wl_client_post_no_memory(wl_client);
++		return;
++	}
++	if (!notifier->Init(wl_client, version, id)) {
++		return;
++	}
++}
++
++
++// The seat is not needed: there is one seat, and app_server's idle time covers all input devices.
++void HaikuIdleNotifier::HandleGetIdleNotification(uint32_t id, uint32_t timeout, struct wl_resource *seat)
++{
++	if (sIdleWatcher == NULL) {
++		sIdleWatcher = new(std::nothrow) IdleWatcher();
++		if (sIdleWatcher == NULL) {
++			wl_client_post_no_memory(Client());
++			return;
++		}
++		AppKitPtrs::LockedPtr(&gServerHandler)->Looper()->AddHandler(sIdleWatcher);
++	}
++	HaikuIdleNotification *notification = new(std::nothrow) HaikuIdleNotification((bigtime_t)timeout * 1000);
++	if (notification == NULL) {
++		wl_client_post_no_memory(Client());
++		return;
++	}
++	if (!notification->Init(Client(), Version(), id)) {
++		return;
++	}
++	sIdleWatcher->Add(notification);
++}
++
++void HaikuIdleNotifier::HandleGetInputIdleNotification(uint32_t id, uint32_t timeout, struct wl_resource *seat)
++{
++	HandleGetIdleNotification(id, timeout, seat);
++}
+diff --git a/HaikuIdleNotify.h b/HaikuIdleNotify.h
+new file mode 100644
+index 0000000..81a01c3
+--- /dev/null
++++ b/HaikuIdleNotify.h
+@@ -0,0 +1,10 @@
++#pragma once
++#include "WlGlobal.h"
++
++
++class HaikuIdleNotifierGlobal: public WlGlocal {
++public:
++	static HaikuIdleNotifierGlobal *Create(struct wl_display *display);
++	virtual ~HaikuIdleNotifierGlobal() = default;
++	void Bind(struct wl_client *wl_client, uint32_t version, uint32_t id) override;
++};
+diff --git a/WaylandServer.cpp b/WaylandServer.cpp
+index fe47e90..3e2ae87 100644
+--- a/WaylandServer.cpp
++++ b/WaylandServer.cpp
+@@ -16,6 +16,7 @@
+ #include "HaikuXdgToplevelDrag.h"
+ #include "HaikuCursorShape.h"
+ #include "HaikuFractionalScale.h"
++#include "HaikuIdleNotify.h"
+ #include "WaylandEnv.h"
+ 
+ #include <wayland-server-core.h>
+@@ -169,6 +170,7 @@ extern "C" _EXPORT int wl_ips_client_connected(void **clientOut, void *clientDis
+ 		Assert(HaikuXdgToplevelDragGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuCursorShapeManagerGlobal::Create(sDisplay) != NULL);
+ 		Assert(HaikuFractionalScaleManagerGlobal::Create(sDisplay) != NULL);
++		Assert(HaikuIdleNotifierGlobal::Create(sDisplay) != NULL);
+ 	}
+ 	fprintf(stderr, "display: %p\n", sDisplay);
+ 	struct wl_client *client = wl_client_create_ips(sDisplay, clientDisplay, display_enqueue);
+diff --git a/meson.build b/meson.build
+index ec96c62..07efb0c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -32,6 +32,7 @@ protocols = {
+ 	'text-input-unstable-v3': wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml',
+ 	'cursor-shape-v1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	'fractional-scale-v1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
++	'ext-idle-notify-v1': wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml',
+ 	# only for zwp_tablet_tool_v2_interface, which cursor-shape-v1 refers to
+ 	'tablet-unstable-v2': wl_protocol_dir / 'unstable/tablet/tablet-unstable-v2.xml',
+ 	'server-decoration': 'protocols/server-decoration.xml',
+@@ -81,6 +82,7 @@ protocols_cpp = {
+ 	'TextInputUnstableV3': wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml',
+ 	'CursorShapeV1': wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+ 	'FractionalScaleV1': wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml',
++	'ExtIdleNotifyV1': wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml',
+ 	'ServerDecoration': 'protocols/server-decoration.xml',
+ }
+ 
+@@ -121,6 +123,7 @@ shared_library('wayland-server-inproc',
+ 		'HaikuXdgToplevelDrag.cpp',
+ 		'HaikuCursorShape.cpp',
+ 		'HaikuFractionalScale.cpp',
++		'HaikuIdleNotify.cpp',
+ 		'HaikuServerDecoration.cpp',
+ 		'HaikuOutput.cpp',
+ 		'HaikuSeat.cpp',
+-- 
+2.53.0
+

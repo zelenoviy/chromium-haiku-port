@@ -1,0 +1,51 @@
+From 606ae4a4e491c13daac4dc6794c31ab5485a65fe Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 06:00:43 +0700
+Subject: [PATCH 094/129] Haiku: software compositing by default, no-sandbox
+ warning (stage 6.6)
+
+There is no EGL display yet, so the GPU process failed and restarted in a loop before falling back. Append --disable-gpu in the browser process unless HAIKU_ENABLE_GPU=1 (postponed to stage 8, docs/deferred.md). The process sandbox is not implemented (stage 9); log it instead of requiring --no-sandbox, which only shows the BadFlags infobar.
+---
+ chrome/app/chrome_main_delegate.cc | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index e9d91152301..d2b3568991d 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/app/chrome_main_delegate.h"
+ 
+ #include <stddef.h>
++#include <stdlib.h>
+ 
+ #include <string>
+ #include <variant>
+@@ -1273,6 +1274,24 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+   const bool is_browser = false;
+ #endif  // !defined(BUILDING_CHROME_RENDERER)
+ 
++#if BUILDFLAG(IS_HAIKU) && !defined(BUILDING_CHROME_RENDERER)
++  if (is_browser) {
++    // There is no GPU stack on Haiku yet (no EGL display: every GPU process
++    // start fails, the browser restarts it and races its own fallback; deferred
++    // to stage 8), so run with software compositing by default. Children get
++    // the switch from the browser. HAIKU_ENABLE_GPU=1 keeps the GPU path for
++    // the stage 8 work.
++    if (!getenv("HAIKU_ENABLE_GPU")) {
++      base::CommandLine::ForCurrentProcess()->AppendSwitch(
++          switches::kDisableGpu);
++    }
++    // No process sandbox on Haiku until stage 9 (deferred.md "Sandbox"): the
++    // child delegates are stubs, so --no-sandbox is not needed and not passed.
++    LOG(WARNING) << "Haiku: process sandbox not implemented, browser children "
++                    "run unsandboxed";
++  }
++#endif  // BUILDFLAG(IS_HAIKU) && !defined(BUILDING_CHROME_RENDERER)
++
+ #if BUILDFLAG(IS_WIN)
+   // Browser should not be sandboxed.
+   if (is_browser && IsSandboxedProcess()) {
+-- 
+2.53.0
+

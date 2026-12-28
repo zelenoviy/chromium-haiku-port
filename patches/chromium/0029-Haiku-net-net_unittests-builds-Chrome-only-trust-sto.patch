@@ -1,0 +1,165 @@
+From 3fc4d5c46f73a80e99d5b3ca5c10a95675a528c4 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 22:20:24 +0700
+Subject: [PATCH 029/129] Haiku net: net_unittests builds (Chrome-only trust
+ store, passive NetworkChangeNotifier, MIME stubs, builtin TestRootCerts)
+
+(cherry picked from commit a419599cfa2f65b736c498b3d25209696aeec68e)
+
+Informed by R Chromium (rainygirl): platform_mime_util_haiku.cc (same shape,
+  rewritten).
+---
+ net/BUILD.gn                                  | 11 +++++-
+ net/base/network_change_notifier.cc           |  7 +++-
+ .../network_interfaces_getifaddrs_unittest.cc |  5 +++
+ net/base/platform_mime_util_haiku.cc          | 34 +++++++++++++++++++
+ net/cert/internal/system_trust_store.cc       |  9 +++++
+ tools/haiku_stage3/BUILD.gn                   |  1 +
+ 6 files changed, 65 insertions(+), 2 deletions(-)
+ create mode 100644 net/base/platform_mime_util_haiku.cc
+
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+index 5a36a90a6c4..b3c5c58dded 100644
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1502,6 +1502,15 @@ component("net") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [
++      "base/platform_mime_util_haiku.cc",
++
++      # No system certificate store to add a test root to.
++      "cert/test_root_certs_builtin.cc",
++    ]
++  }
++
+   if (is_mac) {
+     sources += [
+       "base/network_notification_thread_mac.cc",
+@@ -1641,7 +1650,7 @@ component("net") {
+     sources += [ "disk_cache/blockfile/mapped_file_posix.cc" ]
+   }
+ 
+-  if (is_android || is_chromeos || is_linux) {
++  if (is_android || is_chromeos || is_linux || is_haiku) {
+     sources += [
+       "base/network_change_notifier_passive.cc",
+       "base/network_change_notifier_passive.h",
+diff --git a/net/base/network_change_notifier.cc b/net/base/network_change_notifier.cc
+index 6294bbec439..9d70fa3a810 100644
+--- a/net/base/network_change_notifier.cc
++++ b/net/base/network_change_notifier.cc
+@@ -38,7 +38,7 @@
+ #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
+ #elif BUILDFLAG(IS_APPLE)
+ #include "net/base/network_change_notifier_apple.h"
+-#elif BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
+ #include "net/base/network_change_notifier_passive.h"
+ #elif BUILDFLAG(IS_FUCHSIA)
+ #include "net/base/network_change_notifier_fuchsia.h"
+@@ -313,6 +313,11 @@ std::unique_ptr<NetworkChangeNotifier> NetworkChangeNotifier::CreateIfNeeded(
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return std::make_unique<NetworkChangeNotifierFuchsia>(
+       /*require_wlan=*/false);
++#elif BUILDFLAG(IS_HAIKU)
++  // Haiku has no native change source wired up yet: report the initial type and
++  // never fire network-change events.
++  return std::make_unique<NetworkChangeNotifierPassive>(initial_type,
++                                                        initial_subtype);
+ #else
+   NOTIMPLEMENTED();
+   return nullptr;
+diff --git a/net/base/network_interfaces_getifaddrs_unittest.cc b/net/base/network_interfaces_getifaddrs_unittest.cc
+index e7cce610cf4..48a99fca9d7 100644
+--- a/net/base/network_interfaces_getifaddrs_unittest.cc
++++ b/net/base/network_interfaces_getifaddrs_unittest.cc
+@@ -20,6 +20,11 @@
+ #include "net/base/network_interfaces_getifaddrs_android.h"
+ #endif
+ 
++#if BUILDFLAG(IS_HAIKU)
++// Haiku has no IFF_RUNNING; net/base/network_interfaces_getifaddrs.cc checks IFF_LINK instead.
++#define IFF_RUNNING IFF_LINK
++#endif
++
+ namespace net {
+ namespace {
+ 
+diff --git a/net/base/platform_mime_util_haiku.cc b/net/base/platform_mime_util_haiku.cc
+new file mode 100644
+index 00000000000..f22094b3e58
+--- /dev/null
++++ b/net/base/platform_mime_util_haiku.cc
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <string_view>
++#include <unordered_set>
++
++#include "base/files/file_path.h"
++#include "net/base/platform_mime_util.h"
++
++namespace net {
++
++// Haiku keeps its MIME database in the BMimeType registry (libbe), which //net
++// must not link. Chromium's built-in extension table is the only source, which
++// is what these "not found" answers mean.
++
++bool PlatformMimeUtil::GetPlatformMimeTypeFromExtension(
++    const base::FilePath::StringType& ext,
++    std::string* result) const {
++  return false;
++}
++
++bool PlatformMimeUtil::GetPlatformPreferredExtensionForMimeType(
++    std::string_view mime_type,
++    base::FilePath::StringType* extension) const {
++  return false;
++}
++
++void PlatformMimeUtil::GetPlatformExtensionsForMimeType(
++    std::string_view mime_type,
++    std::unordered_set<base::FilePath::StringType>* extensions) const {}
++
++}  // namespace net
+diff --git a/net/cert/internal/system_trust_store.cc b/net/cert/internal/system_trust_store.cc
+index b8462e07986..ca4409357ce 100644
+--- a/net/cert/internal/system_trust_store.cc
++++ b/net/cert/internal/system_trust_store.cc
+@@ -378,6 +378,15 @@ void InitializeTrustStoreWinSystem() {
+       base::BindOnce(&InitializeTrustStoreForCRSOnWorkerThread));
+ }
+ 
++#elif BUILDFLAG(IS_HAIKU)
++
++// Haiku has no system certificate store that Chromium reads: the Chrome Root
++// Store (chrome_root_store_only) is the whole answer.
++std::unique_ptr<SystemTrustStore> CreateSslSystemTrustStoreChromeRoot(
++    std::unique_ptr<TrustStoreChrome> chrome_root) {
++  return CreateChromeOnlySystemTrustStore(std::move(chrome_root));
++}
++
+ #elif BUILDFLAG(IS_ANDROID)
+ 
+ #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
+diff --git a/tools/haiku_stage3/BUILD.gn b/tools/haiku_stage3/BUILD.gn
+index 7b95ea4a7c1..6be3771d798 100644
+--- a/tools/haiku_stage3/BUILD.gn
++++ b/tools/haiku_stage3/BUILD.gn
+@@ -15,6 +15,7 @@ group("haiku_stage3") {
+     "//third_party/boringssl:boringssl_ssl_tests",
+     "//ipc:ipc_tests",
+     "//mojo:mojo_unittests",
++    "//net:net_unittests",
+     "//v8:d8",
+     "//v8/test/unittests:v8_unittests",
+   ]
+-- 
+2.53.0
+

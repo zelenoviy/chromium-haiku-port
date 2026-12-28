@@ -1,0 +1,184 @@
+From b940f20ac6103b8ca64b2d12b3c51903af8ad2ef Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 24 Dec 2026 17:17:08 +0700
+Subject: [PATCH] Haiku: desktop screen capture via BScreen::GetBitmap (API v9,
+ stage 7.4)
+
+---
+ modules/desktop_capture/BUILD.gn              | 10 ++-
+ modules/desktop_capture/DEPS                  |  3 +
+ .../desktop_capture/screen_capturer_haiku.cc  | 87 +++++++++++++++++++
+ .../desktop_capture/screen_capturer_haiku.h   | 30 +++++++
+ 4 files changed, 129 insertions(+), 1 deletion(-)
+ create mode 100644 modules/desktop_capture/screen_capturer_haiku.cc
+ create mode 100644 modules/desktop_capture/screen_capturer_haiku.h
+
+diff --git a/modules/desktop_capture/BUILD.gn b/modules/desktop_capture/BUILD.gn
+index f0cf323bc0..08c31337fc 100644
+--- a/modules/desktop_capture/BUILD.gn
++++ b/modules/desktop_capture/BUILD.gn
+@@ -756,9 +756,17 @@ rtc_library("desktop_capture") {
+       !is_fuchsia) {
+     sources += [
+       "mouse_cursor_monitor_null.cc",
+-      "screen_capturer_null.cc",
+       "window_capturer_null.cc",
+     ]
++    if (is_haiku) {
++      sources += [
++        "screen_capturer_haiku.cc",
++        "screen_capturer_haiku.h",
++      ]
++      deps += [ "//ui/haiku_native" ]
++    } else {
++      sources += [ "screen_capturer_null.cc" ]
++    }
+   }
+ 
+   deps += [
+diff --git a/modules/desktop_capture/DEPS b/modules/desktop_capture/DEPS
+index 74327f736e..705a8d6c93 100644
+--- a/modules/desktop_capture/DEPS
++++ b/modules/desktop_capture/DEPS
+@@ -14,6 +14,9 @@ specific_include_rules = {
+   "desktop_frame_provider\\.h": [
+     "+sdk/objc",
+   ],
++  "screen_capturer_haiku\\.cc": [
++    "+ui/haiku_native",
++  ],
+   "screen_capturer_mac\\.mm": [
+     "+sdk/objc",
+   ],
+diff --git a/modules/desktop_capture/screen_capturer_haiku.cc b/modules/desktop_capture/screen_capturer_haiku.cc
+new file mode 100644
+index 0000000000..a50a6a2b58
+--- /dev/null
++++ b/modules/desktop_capture/screen_capturer_haiku.cc
+@@ -0,0 +1,87 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "modules/desktop_capture/screen_capturer_haiku.h"
++
++#include <cstring>
++#include <memory>
++#include <utility>
++
++#include "modules/desktop_capture/desktop_frame.h"
++#include "modules/desktop_capture/desktop_geometry.h"
++#include "rtc_base/checks.h"
++#include "rtc_base/logging.h"
++#include "rtc_base/time_utils.h"
++#include "ui/haiku_native/haiku_native.h"
++
++namespace webrtc {
++
++namespace {
++constexpr DesktopCapturer::SourceId kHaikuPrimaryScreenId = 0;
++}  // namespace
++
++// static
++std::unique_ptr<DesktopCapturer> DesktopCapturer::CreateRawScreenCapturer(
++    const DesktopCaptureOptions& options) {
++  return std::make_unique<ScreenCapturerHaiku>(options);
++}
++
++ScreenCapturerHaiku::ScreenCapturerHaiku(const DesktopCaptureOptions&) {}
++
++ScreenCapturerHaiku::~ScreenCapturerHaiku() = default;
++
++void ScreenCapturerHaiku::Start(Callback* callback) {
++  RTC_DCHECK(!callback_);
++  RTC_DCHECK(callback);
++  callback_ = callback;
++}
++
++bool ScreenCapturerHaiku::GetSourceList(SourceList* screens) {
++  RTC_DCHECK(screens->empty());
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_screen_capture(api)) {
++    return true;
++  }
++  screens->push_back({kHaikuPrimaryScreenId, "Haiku Desktop"});
++  return true;
++}
++
++bool ScreenCapturerHaiku::SelectSource(SourceId id) {
++  return id == kFullDesktopScreenId || id == kHaikuPrimaryScreenId;
++}
++
++void ScreenCapturerHaiku::CaptureFrame() {
++  RTC_DCHECK(callback_);
++  int64_t start_ms = TimeMillis();
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_screen_capture(api)) {
++    callback_->OnCaptureResult(Result::ERROR_PERMANENT, nullptr);
++    return;
++  }
++
++  hn_screen_frame raw = {};
++  raw.struct_size = sizeof(raw);
++  if (api->screen_capture(1, &raw) != 0 || !raw.pixels || raw.width <= 0 ||
++      raw.height <= 0) {
++    api->screen_capture_free(&raw);
++    callback_->OnCaptureResult(Result::ERROR_TEMPORARY, nullptr);
++    return;
++  }
++
++  auto frame = std::make_unique<BasicDesktopFrame>(
++      DesktopSize(raw.width, raw.height));
++  const int row_bytes = raw.width * DesktopFrame::kBytesPerPixel;
++  for (int y = 0; y < raw.height; ++y) {
++    std::memcpy(frame->data() + y * frame->stride(),
++                raw.pixels + y * raw.stride, row_bytes);
++  }
++  api->screen_capture_free(&raw);
++
++  frame->mutable_updated_region()->SetRect(
++      DesktopRect::MakeWH(frame->size().width(), frame->size().height()));
++  frame->set_capture_time_ms(TimeMillis() - start_ms);
++  callback_->OnCaptureResult(Result::SUCCESS, std::move(frame));
++}
++
++}  // namespace webrtc
+diff --git a/modules/desktop_capture/screen_capturer_haiku.h b/modules/desktop_capture/screen_capturer_haiku.h
+new file mode 100644
+index 0000000000..3268851da5
+--- /dev/null
++++ b/modules/desktop_capture/screen_capturer_haiku.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MODULES_DESKTOP_CAPTURE_SCREEN_CAPTURER_HAIKU_H_
++#define MODULES_DESKTOP_CAPTURE_SCREEN_CAPTURER_HAIKU_H_
++
++#include "modules/desktop_capture/desktop_capture_options.h"
++#include "modules/desktop_capture/desktop_capturer.h"
++
++namespace webrtc {
++
++class ScreenCapturerHaiku : public DesktopCapturer {
++ public:
++  explicit ScreenCapturerHaiku(const DesktopCaptureOptions& options);
++  ~ScreenCapturerHaiku() override;
++
++  // DesktopCapturer:
++  void Start(Callback* callback) override;
++  void CaptureFrame() override;
++  bool GetSourceList(SourceList* screens) override;
++  bool SelectSource(SourceId id) override;
++
++ private:
++  Callback* callback_ = nullptr;
++};
++
++}  // namespace webrtc
++
++#endif  // MODULES_DESKTOP_CAPTURE_SCREEN_CAPTURER_HAIKU_H_
+-- 
+2.53.0
+

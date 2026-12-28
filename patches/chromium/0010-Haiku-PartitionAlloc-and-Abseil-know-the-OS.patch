@@ -1,0 +1,196 @@
+From b007d7a3e661c54cb85a3557b26184e2e3d2671a Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Wed, 9 Dec 2026 13:56:57 +0700
+Subject: [PATCH 010/129] Haiku: PartitionAlloc and Abseil know the OS
+
+* PartitionAlloc build_config.h: PA_IS_HAIKU / PA_BUILDFLAG(IS_HAIKU), part
+  of IS_POSIX (not IS_BSD). sys/syscall.h is not included on Haiku (it has
+  none; the syscall() uses are Linux-only).
+* Abseil sysinfo GetTID(): kernel thread_id via find_thread() (pthread_t is
+  a pointer on Haiku).
+* Abseil cctz: explicit narrowing casts; Haiku's int_fast8_t/uint_fast8_t
+  are 32-bit, so the implicit conversions to *_least8_t fail
+  -Wimplicit-int-conversion.
+
+(cherry picked from commit f430cb79347f621821bba1905f9be94dcf4c8ba1)
+---
+ .../src/partition_alloc/build_config.h            | 15 ++++++++++++---
+ .../page_allocator_internals_posix.h              |  5 ++++-
+ .../partition_alloc_base/rand_util_posix.cc       |  2 ++
+ .../abseil-cpp/absl/base/internal/sysinfo.cc      |  7 +++++++
+ .../cctz/include/cctz/civil_time_detail.h         |  7 ++++++-
+ .../absl/time/internal/cctz/src/time_zone_info.cc | 10 ++++++----
+ 6 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/build_config.h b/base/allocator/partition_allocator/src/partition_alloc/build_config.h
+index a124902743e..4348ef0dd93 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/build_config.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/build_config.h
+@@ -17,8 +17,8 @@
+ // This files contains the following definition:
+ //
+ // Operating system:
+-//   IS_IOS / IS_AIX / IS_ASMJS / IS_FREEBSD / IS_FUCHSIA / IS_LINUX / IS_MAC /
+-//   IS_NETBSD / IS_OPENBSD / IS_QNX / IS_SOLARIS / IS_WIN
++//   IS_IOS / IS_AIX / IS_ASMJS / IS_FREEBSD / IS_FUCHSIA / IS_HAIKU / IS_LINUX /
++//   IS_MAC / IS_NETBSD / IS_OPENBSD / IS_QNX / IS_SOLARIS / IS_WIN
+ //
+ // Operating system family:
+ //   IS_APPLE / IS_BSD / IS_POSIX
+@@ -104,6 +104,8 @@
+ #define PA_IS_AIX
+ #elif defined(__asmjs__) || defined(__wasm__)
+ #define PA_IS_ASMJS
++#elif defined(__HAIKU__)
++#define PA_IS_HAIKU
+ #endif
+ 
+ // NOTE: Adding a new port? Please follow
+@@ -120,7 +122,7 @@
+ #if defined(PA_IS_AIX) || defined(PA_IS_ASMJS) || defined(PA_IS_FREEBSD) ||  \
+     defined(PA_IS_IOS) || defined(PA_IS_LINUX) || defined(PA_IS_CHROMEOS) || \
+     defined(PA_IS_MAC) || defined(PA_IS_NETBSD) || defined(PA_IS_OPENBSD) || \
+-    defined(PA_IS_QNX) || defined(PA_IS_SOLARIS) ||                          \
++    defined(PA_IS_QNX) || defined(PA_IS_SOLARIS) || defined(PA_IS_HAIKU) ||  \
+     PA_BUILDFLAG(IS_ANDROID) || PA_BUILDFLAG(IS_CHROMEOS)
+ #define PA_IS_POSIX
+ #endif
+@@ -426,6 +428,13 @@
+ #endif
+ #undef PA_IS_FUCHSIA
+ 
++#if defined(PA_IS_HAIKU)
++#define PA_BUILDFLAG_INTERNAL_IS_HAIKU() (1)
++#else
++#define PA_BUILDFLAG_INTERNAL_IS_HAIKU() (0)
++#endif
++#undef PA_IS_HAIKU
++
+ #if defined(PA_IS_IOS)
+ #define PA_BUILDFLAG_INTERNAL_IS_IOS() (1)
+ #else
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+index 2c35ada4f83..5b7db31ceec 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+@@ -6,7 +6,6 @@
+ #define PARTITION_ALLOC_PAGE_ALLOCATOR_INTERNALS_POSIX_H_
+ 
+ #include <sys/mman.h>
+-#include <sys/syscall.h>
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -19,6 +18,10 @@
+ #include "partition_alloc/linux_name_region.h"
+ #include "partition_alloc/oom.h"
+ #include "partition_alloc/page_allocator.h"
++
++#if !PA_BUILDFLAG(IS_HAIKU)
++#include <sys/syscall.h>
++#endif
+ #include "partition_alloc/partition_alloc_base/compiler_specific.h"
+ #include "partition_alloc/partition_alloc_base/posix/eintr_wrapper.h"
+ #include "partition_alloc/partition_alloc_check.h"
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/rand_util_posix.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/rand_util_posix.cc
+index a3874e5b412..1b8b5aa357d 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/rand_util_posix.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/rand_util_posix.cc
+@@ -18,7 +18,9 @@
+ #include <CommonCrypto/CommonRandom.h>
+ #else
+ #include <fcntl.h>
++#if !PA_BUILDFLAG(IS_HAIKU)
+ #include <sys/syscall.h>
++#endif
+ #include <unistd.h>
+ #include <cerrno>
+ 
+diff --git a/third_party/abseil-cpp/absl/base/internal/sysinfo.cc b/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
+index 19fef81c60b..42bde3125d9 100644
+--- a/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
++++ b/third_party/abseil-cpp/absl/base/internal/sysinfo.cc
+@@ -71,6 +71,8 @@
+ 
+ #if defined(__FREERTOS__)
+ #include <task.h>
++#if defined(__HAIKU__)
++#include <OS.h>
+ #endif
+ 
+ namespace absl {
+@@ -465,6 +467,11 @@ pid_t GetTID() { return getthrid(); }
+ 
+ pid_t GetTID() { return static_cast<pid_t>(_lwp_self()); }
+ 
++#elif defined(__HAIKU__)
++
++// Haiku's pthread_t is a pointer; the kernel thread_id is an int32.
++pid_t GetTID() { return static_cast<pid_t>(find_thread(nullptr)); }
++
+ #elif defined(__Fuchsia__)
+ 
+ pid_t GetTID() {
+diff --git a/third_party/abseil-cpp/absl/time/internal/cctz/include/cctz/civil_time_detail.h b/third_party/abseil-cpp/absl/time/internal/cctz/include/cctz/civil_time_detail.h
+index fe3b8bdf822..cd2ea3824c1 100644
+--- a/third_party/abseil-cpp/absl/time/internal/cctz/include/cctz/civil_time_detail.h
++++ b/third_party/abseil-cpp/absl/time/internal/cctz/include/cctz/civil_time_detail.h
+@@ -58,7 +58,12 @@ using second_t = std::int_fast8_t;  // [0:59]
+ struct fields {
+   CONSTEXPR_M fields(year_t year, month_t month, day_t day, hour_t hour,
+                      minute_t minute, second_t second)
+-      : y(year), m(month), d(day), hh(hour), mm(minute), ss(second) {}
++      : y(year),
++        m(static_cast<std::int_least8_t>(month)),
++        d(static_cast<std::int_least8_t>(day)),
++        hh(static_cast<std::int_least8_t>(hour)),
++        mm(static_cast<std::int_least8_t>(minute)),
++        ss(static_cast<std::int_least8_t>(second)) {}
+   std::int_least64_t y;
+   std::int_least8_t m;
+   std::int_least8_t d;
+diff --git a/third_party/abseil-cpp/absl/time/internal/cctz/src/time_zone_info.cc b/third_party/abseil-cpp/absl/time/internal/cctz/src/time_zone_info.cc
+index 5cee53faccc..b0410eaaf23 100644
+--- a/third_party/abseil-cpp/absl/time/internal/cctz/src/time_zone_info.cc
++++ b/third_party/abseil-cpp/absl/time/internal/cctz/src/time_zone_info.cc
+@@ -779,7 +779,8 @@ bool TimeZoneInfo::Load(ZoneInfoSource* zip) {
+   }
+   bool seen_type_0 = false;
+   for (std::size_t i = 0; i != hdr.timecnt; ++i) {
+-    transitions_[i].type_index = Decode8(bp++);
++    transitions_[i].type_index =
++        static_cast<std::uint_least8_t>(Decode8(bp++));
+     if (transitions_[i].type_index >= hdr.typecnt) return false;
+     if (transitions_[i].type_index == 0) seen_type_0 = true;
+   }
+@@ -795,7 +796,8 @@ bool TimeZoneInfo::Load(ZoneInfoSource* zip) {
+       return false;
+     bp += 4;
+     transition_types_[i].is_dst = (Decode8(bp++) != 0);
+-    transition_types_[i].abbr_index = Decode8(bp++);
++    transition_types_[i].abbr_index =
++        static_cast<std::uint_least8_t>(Decode8(bp++));
+     if (transition_types_[i].abbr_index >= hdr.charcnt) return false;
+   }
+ 
+@@ -862,7 +864,7 @@ bool TimeZoneInfo::Load(ZoneInfoSource* zip) {
+   if (transitions_.empty() || transitions_.front().unix_time >= 0) {
+     Transition& tr(*transitions_.emplace(transitions_.begin()));
+     tr.unix_time = -(1LL << 59);  // -18267312070-10-26T17:01:52+00:00
+-    tr.type_index = default_transition_type_;
++    tr.type_index = static_cast<std::uint_least8_t>(default_transition_type_);
+   }
+ 
+   // Extend the transitions using the future specification.
+@@ -878,7 +880,7 @@ bool TimeZoneInfo::Load(ZoneInfoSource* zip) {
+     const std::uint_fast8_t type_index = last.type_index;
+     Transition& tr(*transitions_.emplace(transitions_.end()));
+     tr.unix_time = 2147483647;  // 2038-01-19T03:14:07+00:00
+-    tr.type_index = type_index;
++    tr.type_index = static_cast<std::uint_least8_t>(type_index);
+   }
+ 
+   // Compute the local civil time for each transition and the preceding
+-- 
+2.53.0
+

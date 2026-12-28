@@ -1,0 +1,102 @@
+From f374b9e560c117505e48a83da3db93b2ef68aaef Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 17 Dec 2026 02:36:15 +0700
+Subject: [PATCH] wl_data_device: offer files copied in Tracker as
+ text/uri-list
+
+Tracker's copy/cut does not use "refs": each file is its own B_REF_TYPE
+field with a paired int32 copy/move mode field named like it with the first
+letter replaced by 'm'. Only "refs" was read, so a file copied in Tracker was
+not offered at all and pasting it into a client gave nothing; drag worked
+because the drag message carries "refs".
+
+Collect "refs" plus every ref field that has such a mode pair, the way
+Tracker's paste accepts them, skip entries that no longer exist, and use that
+one list for both the META:url and the uri-list conversion. The copy/move
+mode is ignored: a uri-list cannot express a move.
+---
+ HaikuDataDeviceManager.cpp | 51 ++++++++++++++++++++++++++++++++------
+ 1 file changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/HaikuDataDeviceManager.cpp b/HaikuDataDeviceManager.cpp
+index 654bee4..d01da1b 100644
+--- a/HaikuDataDeviceManager.cpp
++++ b/HaikuDataDeviceManager.cpp
+@@ -68,12 +68,48 @@ static status_t DecodeURLPath(const BString &encoded, BString &decoded)
+ 	return B_OK;
+ }
+ 
+-static status_t ConvertRefsToUriList(const BMessage &data, BString &uriList)
++static void AddExistingFileRef(std::vector<entry_ref> &refs, const entry_ref &ref)
++{
++	if (!BEntry(&ref).Exists())
++		return;
++	for (const entry_ref &added : refs) {
++		if (added == ref)
++			return;
++	}
++	refs.push_back(ref);
++}
++
++// Files arrive in two layouts: a drag message has them in "refs"; Tracker's
++// copy/cut (FSClipboard.cpp) stores each file as its own B_REF_TYPE field
++// next to an int32 copy/move mode field, named like the ref field with the
++// first letter replaced by 'm'. Accept a ref field the way Tracker's paste
++// does, by that pair, without parsing the name.
++static void CollectFileRefs(const BMessage &data, std::vector<entry_ref> &refs)
+ {
+-	uriList = "";
+ 	entry_ref ref;
++	for (int32 i = 0; data.FindRef("refs", i, &ref) == B_OK; i++)
++		AddExistingFileRef(refs, ref);
++
++	char *name;
++	type_code type;
++	int32 count;
++	for (int32 i = 0; data.GetInfo(B_REF_TYPE, i, &name, &type, &count) == B_OK; i++) {
++		if (strcmp(name, "refs") == 0)
++			continue;
++		BString modeName(name);
++		modeName.SetByteAt(0, 'm');
++		if (!data.HasInt32(modeName.String()))
++			continue;
++		if (data.FindRef(name, &ref) == B_OK)
++			AddExistingFileRef(refs, ref);
++	}
++}
++
++static status_t ConvertRefsToUriList(const std::vector<entry_ref> &refs, BString &uriList)
++{
++	uriList = "";
+ 
+-	for (int32 i = 0; data.FindRef("refs", i, &ref) == B_OK; i++) {
++	for (const entry_ref &ref : refs) {
+ 		BEntry entry(&ref);
+ 		if (entry.InitCheck() != B_OK)
+ 			continue;
+@@ -589,9 +625,10 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 			}
+ 		}
+ 
+-		if (data.HasRef("refs")) {
+-			entry_ref ref;
+-			for (int32 i = 0; data.FindRef("refs", i, &ref) == B_OK; i++) {
++		std::vector<entry_ref> fileRefs;
++		CollectFileRefs(data, fileRefs);
++		if (!fileRefs.empty()) {
++			for (const entry_ref &ref : fileRefs) {
+ 				BNode node(&ref);
+ 				if (node.InitCheck() == B_OK) {
+ 					char attrBuf[1024];
+@@ -630,7 +667,7 @@ HaikuDataOffer *HaikuDataOffer::Create(HaikuDataDevice *dataDevice, const BMessa
+ 			}
+ 
+ 			BString uriList;
+-			if (ConvertRefsToUriList(data, uriList) == B_OK) {
++			if (ConvertRefsToUriList(fileRefs, uriList) == B_OK) {
+ 				dataOffer->fData.AddData("text/uri-list", B_MIME_TYPE, uriList.String(), uriList.Length());
+ 				dataOffer->SendOffer("text/uri-list");
+ 
+-- 
+2.53.0
+

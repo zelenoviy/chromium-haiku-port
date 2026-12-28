@@ -1,0 +1,2261 @@
+From d1c45e91afea860ed626db2e7c8a6f3982b7114e Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Thu, 24 Dec 2026 18:41:03 +0700
+Subject: [PATCH] haiku: stage 7.5 BPrintJob printing (API v10) and in-process
+ Crashpad with crash-key annotations
+
+Printing: enable_basic_print_dialog on Haiku, PrintBackendHaiku enumerates
+/boot/home/config/settings/printers and the print_server active printer,
+PrintingContextHaiku drives BPrintJob through the native shim (API v10:
+print_list_printers, print_job_*). Pages are PDF from the metafile,
+rasterized by a PDFium callback registered by the browser process, and
+spooled as BGRA32 bitmaps via BBitmap/BView::DrawBitmap. Without an active
+printer, without print_server or without be_app the shim returns a clean
+error and shows no alert.
+
+Crashpad: crashpad_haiku.cc installs SA_SIGINFO handlers (SIGSEGV, SIGABRT,
+SIGFPE, SIGILL, SIGBUS, SIGTRAP) on an alternate stack, writes a minidump
+in-process with MinidumpFileWriter into the Crashpad database under
+~/.config/chromium/Crash Reports (system info with uname, exception with
+AMD64 context from the Haiku ucontext, threads via get_next_thread_info,
+modules via get_next_image_info, annotations), then restores SIG_DFL and
+re-raises. No crashpad_handler process: Haiku has no ptrace/procfs.
+Crash keys use Crashpad annotations (use_crash_key_stubs off on Haiku),
+AppendStringAnnotationsCommandLineSwitch works, prod/ver/ptype/haiku-os/
+ozone-platform annotations are recorded. Small Haiku portability fixes in
+third_party/crashpad (paths, uuid, address types, signal names, metrics).
+
+print_compositor: skip the sandbox-support DCHECK on Haiku (no sandbox),
+which aborted --print-to-pdf.
+
+Also records the webrtc gitlink b940f20ac6 (stage 7.4).
+---
+ chrome/app/chrome_main_delegate.cc            |   8 +-
+ chrome/browser/chrome_browser_main_posix.cc   |  50 ++
+ chrome/common/crash_keys.cc                   |   1 -
+ components/crash/core/app/BUILD.gn            |  11 +-
+ components/crash/core/app/crashpad.h          |   6 +-
+ components/crash/core/app/crashpad_haiku.cc   | 482 +++++++++++++++++-
+ components/crash/core/common/BUILD.gn         |   4 +-
+ .../print_compositor/print_compositor_impl.cc |   3 +-
+ printing/BUILD.gn                             |  12 +
+ printing/DEPS                                 |   1 +
+ printing/backend/BUILD.gn                     |   6 +
+ printing/backend/print_backend_haiku.cc       | 185 +++++++
+ printing/buildflags/buildflags.gni            |   2 +-
+ printing/printing_context_haiku.cc            | 335 ++++++++++++
+ printing/printing_context_haiku.h             |  75 +++
+ .../crashpad/build/crashpad_buildconfig.gni   |   1 +
+ third_party/crashpad/crashpad/client/BUILD.gn |   4 +-
+ .../minidump/minidump_misc_info_writer.cc     |   2 +
+ third_party/crashpad/crashpad/util/BUILD.gn   |   4 +
+ .../crashpad/util/misc/address_types.h        |   7 +
+ .../crashpad/crashpad/util/misc/metrics.cc    |   2 +
+ .../crashpad/util/misc/paths_haiku.cc         |  26 +
+ .../crashpad/crashpad/util/misc/uuid.cc       |   2 +-
+ .../crashpad/util/posix/close_multiple.cc     |   2 +-
+ .../crashpad/util/posix/drop_privileges.cc    |   3 +
+ .../util/posix/symbolic_constants_posix.cc    |  37 +-
+ third_party/webrtc                            |   2 +-
+ ui/haiku_native/BUILD.gn                      |   6 +
+ ui/haiku_native/haiku_m3_unittest.cc          |   2 +-
+ ui/haiku_native/haiku_native_api.h            |  71 ++-
+ ui/haiku_native/haiku_popup_unittest.cc       |   2 +-
+ .../haiku_v10_crashpad_unittest.cc            |  88 ++++
+ .../haiku_v10_printing_unittest.cc            | 289 +++++++++++
+ 33 files changed, 1686 insertions(+), 45 deletions(-)
+ create mode 100644 printing/backend/print_backend_haiku.cc
+ create mode 100644 printing/printing_context_haiku.cc
+ create mode 100644 printing/printing_context_haiku.h
+ create mode 100644 third_party/crashpad/crashpad/util/misc/paths_haiku.cc
+ create mode 100644 ui/haiku_native/haiku_v10_crashpad_unittest.cc
+ create mode 100644 ui/haiku_native/haiku_v10_printing_unittest.cc
+
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 42be2cd17ed..33d790030d6 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -177,7 +177,7 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_HAIKU) || BUILDFLAG(IS_CHROMEOS)
+ #include "components/crash/core/app/crashpad.h"
+ #endif
+ 
+@@ -1766,9 +1766,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
+     CHECK(!loaded_locale.empty()) << "Locale could not be found for " << locale;
+   }
+ 
+-// Haiku: crashpad is postponed (docs/deferred.md "Crashpad in chrome"); V8 installs its own
+-// wasm trap handler (content::ContentRendererClient::SetUpWebAssemblyTrapHandler).
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
+   // Zygote needs to call InitCrashReporter() in RunZygote().
+   if (process_type != switches::kZygoteProcess &&
+       !command_line.HasSwitch(switches::kDisableCrashpadForTesting)) {
+@@ -1793,7 +1791,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
+         v8::TryHandleWebAssemblyTrapPosix);
+ #endif  // BUILDFLAG(IS_ANDROID)
+   }
+-#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_HAIKU)
++#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   CHECK_EQ(base::android::GetLibraryProcessType(),
+diff --git a/chrome/browser/chrome_browser_main_posix.cc b/chrome/browser/chrome_browser_main_posix.cc
+index a5992471988..9b06ac15638 100644
+--- a/chrome/browser/chrome_browser_main_posix.cc
++++ b/chrome/browser/chrome_browser_main_posix.cc
+@@ -28,6 +28,19 @@
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/common/result_codes.h"
++#if BUILDFLAG(IS_HAIKU)
++#include "pdf/buildflags.h"
++#include "printing/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_PRINTING) && BUILDFLAG(ENABLE_PDF)
++#include <algorithm>
++#include <cmath>
++#include "pdf/pdf.h"
++#include "printing/printing_context_haiku.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/geometry/size_f.h"
++#endif
++#endif
++
+ 
+ using content::BrowserThread;
+ 
+@@ -178,6 +191,43 @@ int ChromeBrowserMainPartsPosix::PreEarlyInitialization() {
+ 
+ void ChromeBrowserMainPartsPosix::PostCreateMainMessageLoop() {
+   ChromeBrowserMainParts::PostCreateMainMessageLoop();
++#if BUILDFLAG(IS_HAIKU) && BUILDFLAG(ENABLE_PRINTING) && BUILDFLAG(ENABLE_PDF)
++  printing::PrintingContextHaiku::SetPdfRendererCallback(base::BindRepeating(
++      [](base::span<const uint8_t> pdf_data, int page_index, int dpi_x,
++         int dpi_y, std::vector<uint8_t>* out_bgra, int* out_width,
++         int* out_height, int* out_page_count) -> bool {
++        int page_count = 0;
++        if (!chrome_pdf::GetPDFDocInfo(pdf_data, &page_count, nullptr) ||
++            page_count <= 0 || page_index < 0 || page_index >= page_count) {
++          return false;
++        }
++        if (out_page_count) {
++          *out_page_count = page_count;
++        }
++        std::optional<gfx::SizeF> page_pt =
++            chrome_pdf::GetPDFPageSizeByIndex(pdf_data, page_index);
++        if (!page_pt || page_pt->width() <= 0 || page_pt->height() <= 0) {
++          return false;
++        }
++        int width = std::max(
++            1, static_cast<int>(std::lround(page_pt->width() * dpi_x / 72.0)));
++        int height = std::max(
++            1, static_cast<int>(std::lround(page_pt->height() * dpi_y / 72.0)));
++        out_bgra->assign(static_cast<size_t>(width) * height * 4, 0xFF);
++        chrome_pdf::RenderOptions opts;
++        opts.autorotate = true;
++        opts.use_color = true;
++        if (!chrome_pdf::RenderPDFPageToBitmap(
++                pdf_data, page_index, out_bgra->data(),
++                gfx::Size(width, height), gfx::Size(dpi_x, dpi_y), opts)) {
++          return false;
++        }
++        *out_width = width;
++        *out_height = height;
++        return true;
++      }));
++#endif
++
+ 
+   // Exit in response to SIGINT, SIGTERM, etc.
+   InstallShutdownSignalHandlers(
+diff --git a/chrome/common/crash_keys.cc b/chrome/common/crash_keys.cc
+index ef872f977d6..1f875cf791c 100644
+--- a/chrome/common/crash_keys.cc
++++ b/chrome/common/crash_keys.cc
+@@ -128,7 +128,6 @@ void AllocateCrashKeyInBrowserAndChildren(std::string_view key,
+ 
+ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
+ #if !BUILDFLAG(USE_CRASHPAD_ANNOTATION)
+-  // Haiku: crash keys are stubs without Value() (docs/deferred.md "Crashpad in chrome").
+   return;
+ #else
+   std::string string_annotations;
+diff --git a/components/crash/core/app/BUILD.gn b/components/crash/core/app/BUILD.gn
+index a542e149e34..0cde46b1c9c 100644
+--- a/components/crash/core/app/BUILD.gn
++++ b/components/crash/core/app/BUILD.gn
+@@ -169,15 +169,16 @@ static_library("app") {
+   }
+ 
+   if (is_haiku) {
+-    # Crashpad has no Haiku client yet; postponed to stage 7 (docs/deferred.md
+-    # "Crashpad in chrome"). The crash_reporter API is a no-op on Haiku.
++    # Haiku: uses Crashpad's real CrashReportDatabase, AnnotationList, and
++    # MinidumpFileWriter with Haiku native signal/image/thread APIs (Haiku has
++    # no Linux ptrace/procfs/epoll for the Linux crashpad_handler daemon).
+     sources -= [ "crashpad.cc" ]
+     sources += [ "crashpad_haiku.cc" ]
+     deps -= [
+-      "//third_party/crashpad/crashpad/client",
+       "//third_party/crashpad/crashpad/handler:common",
+-      "//third_party/crashpad/crashpad/minidump",
+-      "//third_party/crashpad/crashpad/util",
++    ]
++    deps += [
++      "//components/crash/core/common",
+     ]
+   }
+ 
+diff --git a/components/crash/core/app/crashpad.h b/components/crash/core/app/crashpad.h
+index 2d103dc7438..af5a39f0fb2 100644
+--- a/components/crash/core/app/crashpad.h
++++ b/components/crash/core/app/crashpad.h
+@@ -26,7 +26,7 @@
+ #include "base/win/windows_types.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ #include <signal.h>
+ #endif
+ 
+@@ -287,7 +287,7 @@ void StartProcessingPendingReports();
+ void AllowMemoryRange(void* begin, size_t size);
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ // Install a handler that gets a chance to handle faults before Crashpad. This
+ // is used by V8 for trap-based bounds checks.
+ void SetFirstChanceExceptionHandler(bool (*handler)(int, siginfo_t*, void*));
+@@ -295,7 +295,7 @@ void SetFirstChanceExceptionHandler(bool (*handler)(int, siginfo_t*, void*));
+ // Gets the socket and process ID of the Crashpad handler connected to this
+ // process, valid if this function returns `true`.
+ bool GetHandlerSocket(int* sock, pid_t* pid);
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_HAIKU)
+ 
+ namespace internal {
+ 
+diff --git a/components/crash/core/app/crashpad_haiku.cc b/components/crash/core/app/crashpad_haiku.cc
+index 62f7f91c11d..57a7c18013c 100644
+--- a/components/crash/core/app/crashpad_haiku.cc
++++ b/components/crash/core/app/crashpad_haiku.cc
+@@ -2,62 +2,508 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-// Haiku: crashpad has no Haiku client yet (postponed to stage 7, see the
+-// port's docs/deferred.md "Crashpad in chrome"). This file stands in for
+-// crashpad.cc: crash reporting is off, there is no crash database.
++#include "components/crash/core/app/crashpad.h"
+ 
++#include <image.h>
++#include <kernel/OS.h>
++#include <signal.h>
+ #include <stdint.h>
++#include <string.h>
++#include <sys/utsname.h>
++#include <unistd.h>
+ 
++#include <atomic>
++#include <map>
++#include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
++#include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "base/time/time.h"
+-#include "components/crash/core/app/crashpad.h"
++#include "components/crash/core/app/crash_reporter_client.h"
++#include "components/crash/core/common/crash_key.h"
++#include "third_party/crashpad/crashpad/client/annotation.h"
++#include "third_party/crashpad/crashpad/client/annotation_list.h"
++#include "third_party/crashpad/crashpad/client/crash_report_database.h"
++#include "third_party/crashpad/crashpad/client/settings.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_context.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_context_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_crashpad_info_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_exception_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_file_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_misc_info_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_module_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_simple_string_dictionary_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_system_info_writer.h"
++#include "third_party/crashpad/crashpad/minidump/minidump_thread_writer.h"
+ 
+ namespace crash_reporter {
+ 
++namespace {
++
++constexpr int kCrashSignals[] = {
++    SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGBUS, SIGTRAP,
++};
++
++struct CrashpadHaikuState {
++  std::mutex lock;
++  base::FilePath database_path;
++  std::unique_ptr<crashpad::CrashReportDatabase> database;
++  std::map<std::string, std::string> process_annotations;
++  std::string haiku_os_version;
++  bool initialized = false;
++  bool handlers_installed = false;
++  std::vector<uint8_t> alt_stack;
++};
++
++CrashpadHaikuState& GetState() {
++  static base::NoDestructor<CrashpadHaikuState> state;
++  return *state;
++}
++
++std::atomic<bool (*)(int, siginfo_t*, void*)> g_first_chance_handler{nullptr};
++std::atomic<bool> g_in_crash_handler{false};
++
++std::string QueryHaikuVersionString() {
++  struct utsname u = {};
++  if (uname(&u) == 0) {
++    return std::string(u.sysname) + " " + u.release + " " + u.version;
++  }
++  return "Haiku";
++}
++
++std::map<std::string, std::string> CollectAllAnnotations(
++    const CrashpadHaikuState& state) {
++  std::map<std::string, std::string> result = state.process_annotations;
++  if (auto* list = crashpad::AnnotationList::Get()) {
++    for (crashpad::Annotation* ann : *list) {
++      if (!ann || !ann->is_set()) {
++        continue;
++      }
++      if (ann->type() == crashpad::Annotation::Type::kString &&
++          ann->value() != nullptr && ann->size() > 0) {
++        result[ann->name()] = std::string(
++            static_cast<const char*>(ann->value()), ann->size());
++      }
++    }
++  }
++  return result;
++}
++
++std::unique_ptr<crashpad::MinidumpContextAMD64Writer> BuildContextFromUContext(
++    const ucontext_t* uc) {
++  auto ctx_writer = std::make_unique<crashpad::MinidumpContextAMD64Writer>();
++  auto* ctx = ctx_writer->context();
++  UNSAFE_TODO(memset(ctx, 0, sizeof(*ctx)));
++  ctx->context_flags = crashpad::kMinidumpContextAMD64All;
++#if defined(__x86_64__)
++  if (uc) {
++    const auto& r = uc->uc_mcontext;
++    ctx->rax = r.rax;
++    ctx->rbx = r.rbx;
++    ctx->rcx = r.rcx;
++    ctx->rdx = r.rdx;
++    ctx->rdi = r.rdi;
++    ctx->rsi = r.rsi;
++    ctx->rbp = r.rbp;
++    ctx->r8 = r.r8;
++    ctx->r9 = r.r9;
++    ctx->r10 = r.r10;
++    ctx->r11 = r.r11;
++    ctx->r12 = r.r12;
++    ctx->r13 = r.r13;
++    ctx->r14 = r.r14;
++    ctx->r15 = r.r15;
++    ctx->rsp = r.rsp;
++    ctx->rip = r.rip;
++    ctx->eflags = static_cast<uint32_t>(r.rflags);
++  }
++#endif
++  return ctx_writer;
++}
++
++bool WriteMinidump(int sig,
++                   const siginfo_t* info,
++                   const ucontext_t* uc) {
++  auto& state = GetState();
++  if (!state.database) {
++    return false;
++  }
++
++  std::unique_ptr<crashpad::CrashReportDatabase::NewReport> new_report;
++  if (state.database->PrepareNewCrashReport(&new_report) !=
++          crashpad::CrashReportDatabase::kNoError ||
++      !new_report) {
++    return false;
++  }
++
++  crashpad::MinidumpFileWriter file_writer;
++
++  // 1. System Info stream.
++  auto sys_info = std::make_unique<crashpad::MinidumpSystemInfoWriter>();
++  sys_info->SetCPUArchitecture(crashpad::kMinidumpCPUArchitectureAMD64);
++  system_info haiku_si = {};
++  if (get_system_info(&haiku_si) == B_OK && haiku_si.cpu_count > 0) {
++    sys_info->SetCPUCount(static_cast<uint8_t>(
++        haiku_si.cpu_count > 255 ? 255 : haiku_si.cpu_count));
++  } else {
++    sys_info->SetCPUCount(1);
++  }
++  sys_info->SetOS(crashpad::kMinidumpOSUnknown);
++  sys_info->SetOSVersion(1, 0, 0);
++  sys_info->SetCSDVersion(state.haiku_os_version);
++  file_writer.AddStream(std::move(sys_info));
++
++  // 2. Misc Info stream.
++  auto misc_info = std::make_unique<crashpad::MinidumpMiscInfoWriter>();
++  misc_info->SetProcessID(static_cast<uint32_t>(getpid()));
++  file_writer.AddStream(std::move(misc_info));
++
++  // 3. Exception stream.
++  auto exc_writer = std::make_unique<crashpad::MinidumpExceptionWriter>();
++  exc_writer->SetThreadID(static_cast<uint32_t>(find_thread(nullptr)));
++  exc_writer->SetExceptionCode(static_cast<uint32_t>(sig));
++  uint64_t exc_addr = 0;
++  if (info && info->si_addr) {
++    exc_addr = reinterpret_cast<uintptr_t>(info->si_addr);
++  } else if (uc) {
++#if defined(__x86_64__)
++    exc_addr = uc->uc_mcontext.rip;
++#endif
++  }
++  exc_writer->SetExceptionAddress(exc_addr);
++  exc_writer->SetContext(BuildContextFromUContext(uc));
++  file_writer.AddStream(std::move(exc_writer));
++
++  // 4. Thread list stream via Haiku get_next_thread_info().
++  auto thread_list = std::make_unique<crashpad::MinidumpThreadListWriter>();
++  {
++    int32 cookie = 0;
++    thread_info ti = {};
++    thread_id self_tid = find_thread(nullptr);
++    while (get_next_thread_info(B_CURRENT_TEAM, &cookie, &ti) == B_OK) {
++      auto tw = std::make_unique<crashpad::MinidumpThreadWriter>();
++      tw->SetThreadID(static_cast<uint32_t>(ti.thread));
++      tw->SetPriority(ti.priority);
++      tw->SetContext(BuildContextFromUContext(ti.thread == self_tid ? uc
++                                                                    : nullptr));
++      thread_list->AddThread(std::move(tw));
++    }
++  }
++  file_writer.AddStream(std::move(thread_list));
++
++  // 5. Module list stream via Haiku get_next_image_info().
++  auto module_list = std::make_unique<crashpad::MinidumpModuleListWriter>();
++  {
++    int32 cookie = 0;
++    image_info ii = {};
++    while (get_next_image_info(B_CURRENT_TEAM, &cookie, &ii) == B_OK) {
++      auto mw = std::make_unique<crashpad::MinidumpModuleWriter>();
++      mw->SetName(ii.name);
++      mw->SetImageBaseAddress(reinterpret_cast<uintptr_t>(ii.text));
++      mw->SetImageSize(static_cast<uint32_t>(ii.text_size + ii.data_size));
++      module_list->AddModule(std::move(mw));
++    }
++  }
++  file_writer.AddStream(std::move(module_list));
++
++  // 6. Crashpad info stream with all Crashpad annotations & crash keys.
++  auto cp_info = std::make_unique<crashpad::MinidumpCrashpadInfoWriter>();
++  auto annotations = CollectAllAnnotations(state);
++  if (!annotations.empty()) {
++    auto dict =
++        std::make_unique<crashpad::MinidumpSimpleStringDictionaryWriter>();
++    for (const auto& [k, v] : annotations) {
++      auto entry = std::make_unique<
++          crashpad::MinidumpSimpleStringDictionaryEntryWriter>();
++      entry->SetKeyValue(k, v);
++      dict->AddEntry(std::move(entry));
++    }
++    cp_info->SetSimpleAnnotations(std::move(dict));
++  }
++  file_writer.AddStream(std::move(cp_info));
++
++  if (!file_writer.WriteEverything(new_report->Writer())) {
++    return false;
++  }
++
++  crashpad::UUID uuid;
++  return state.database->FinishedWritingCrashReport(std::move(new_report),
++                                                    &uuid) ==
++         crashpad::CrashReportDatabase::kNoError;
++}
++
++void CrashSignalHandler(int sig, siginfo_t* info, void* ucontext_ptr) {
++  auto first_chance = g_first_chance_handler.load(std::memory_order_acquire);
++  if (first_chance && first_chance(sig, info, ucontext_ptr)) {
++    return;
++  }
++
++  bool expected = false;
++  if (g_in_crash_handler.compare_exchange_strong(expected, true)) {
++    WriteMinidump(sig, info, static_cast<const ucontext_t*>(ucontext_ptr));
++  }
++
++  // Restore default disposition and re-raise so Haiku exit status /
++  // debug_server receives the exact original signal.
++  struct sigaction sa = {};
++  sa.sa_handler = SIG_DFL;
++  sigemptyset(&sa.sa_mask);
++  sigaction(sig, &sa, nullptr);
++  raise(sig);
++}
++
++void InstallCrashSignalHandlers(CrashpadHaikuState& state) {
++  if (state.handlers_installed) {
++    return;
++  }
++  constexpr size_t kAltStackSize = 64 * 1024;
++  state.alt_stack.resize(kAltStackSize);
++  stack_t ss = {};
++  ss.ss_sp = state.alt_stack.data();
++  ss.ss_size = state.alt_stack.size();
++  ss.ss_flags = 0;
++  sigaltstack(&ss, nullptr);
++
++  struct sigaction sa = {};
++  sa.sa_sigaction = &CrashSignalHandler;
++  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++  sigemptyset(&sa.sa_mask);
++  for (int sig : kCrashSignals) {
++    sigaction(sig, &sa, nullptr);
++  }
++  state.handlers_installed = true;
++}
++
++void PopulateProcessAnnotations(CrashpadHaikuState& state,
++                                const std::string& process_type) {
++  state.haiku_os_version = QueryHaikuVersionString();
++  state.process_annotations["haiku-os"] = state.haiku_os_version;
++  state.process_annotations["ptype"] =
++      process_type.empty() ? "browser" : process_type;
++
++  if (auto* client = GetCrashReporterClient()) {
++    CrashReporterClient::ProductInfo info;
++    client->GetProductInfo(&info);
++    if (!info.product_name().empty()) {
++      state.process_annotations["prod"] = std::string(info.product_name());
++    }
++    if (!info.version().empty()) {
++      state.process_annotations["ver"] = std::string(info.version());
++    }
++    if (!info.channel().empty()) {
++      state.process_annotations["channel"] = std::string(info.channel());
++    }
++  }
++
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    std::string ozone = cmd->GetSwitchValueASCII("ozone-platform");
++    if (!ozone.empty()) {
++      state.process_annotations["ozone-platform"] = ozone;
++    } else {
++      state.process_annotations["ozone-platform"] = "haiku";
++    }
++  }
++
++  static CrashKeyString<128> kHaikuOsKey("haiku-os");
++  static CrashKeyString<32> kOzonePlatformKey("ozone-platform");
++  kHaikuOsKey.Set(state.haiku_os_version);
++  kOzonePlatformKey.Set(state.process_annotations["ozone-platform"]);
++}
++
++}  // namespace
++
+ bool InitializeCrashpad(bool initial_client, const std::string& process_type) {
+-  return false;
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++
++  crashpad::AnnotationList::Register();
++
++  base::FilePath database_path;
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (cmd->HasSwitch("crash-dumps-dir")) {
++      database_path = cmd->GetSwitchValuePath("crash-dumps-dir");
++    }
++  }
++  if (database_path.empty()) {
++    if (auto* client = GetCrashReporterClient()) {
++      client->GetCrashDumpLocation(&database_path);
++    }
++  }
++  if (database_path.empty()) {
++    return false;
++  }
++
++  base::CreateDirectory(database_path);
++  auto db = crashpad::CrashReportDatabase::Initialize(database_path);
++  if (!db) {
++    LOG(WARNING) << "Crashpad: failed to initialize database at "
++                 << database_path;
++    return false;
++  }
++
++  state.database_path = database_path;
++  state.database = std::move(db);
++  PopulateProcessAnnotations(state, process_type);
++  InstallCrashSignalHandlers(state);
++  state.initialized = true;
++  return true;
+ }
+ 
+-void DestroyCrashpadClient() {}
++void SetFirstChanceExceptionHandler(bool (*handler)(int, siginfo_t*, void*)) {
++  g_first_chance_handler.store(handler, std::memory_order_release);
++}
+ 
+-void SetUploadConsent(bool consent) {}
++void DestroyCrashpadClient() {
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (state.handlers_installed) {
++    struct sigaction sa = {};
++    sa.sa_handler = SIG_DFL;
++    sigemptyset(&sa.sa_mask);
++    for (int sig : kCrashSignals) {
++      sigaction(sig, &sa, nullptr);
++    }
++    state.handlers_installed = false;
++  }
++  state.database.reset();
++  state.initialized = false;
++}
+ 
+-void DumpWithoutCrashing() {}
++void SetUploadConsent(bool consent) {
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (state.database && state.database->GetSettings()) {
++    state.database->GetSettings()->SetUploadsEnabled(consent);
++  }
++}
++
++void DumpWithoutCrashing() {
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (!state.initialized || !state.database) {
++    return;
++  }
++  WriteMinidump(0, nullptr, nullptr);
++}
+ 
+ void GetReports(std::vector<Report>* reports) {
+-  reports->clear();
++  GetReportsImpl(reports);
+ }
+ 
+-void RequestSingleCrashUpload(const std::string& local_id) {}
++void RequestSingleCrashUpload(const std::string& local_id) {
++  RequestSingleCrashUploadImpl(local_id);
++}
+ 
+ std::optional<base::FilePath> GetCrashpadDatabasePath() {
+-  return std::nullopt;
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (!state.initialized || state.database_path.empty()) {
++    return std::nullopt;
++  }
++  return state.database_path;
+ }
+ 
+-void ClearReportsBetween(const base::Time& begin, const base::Time& end) {}
++void ClearReportsBetween(const base::Time& begin, const base::Time& end) {
++  ClearReportsBetweenImpl(begin.ToTimeT(), end.ToTimeT());
++}
+ 
+ void GetReportsImpl(std::vector<Report>* reports) {
+   reports->clear();
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (!state.database) {
++    return;
++  }
++
++  std::vector<crashpad::CrashReportDatabase::Report> pending;
++  if (state.database->GetPendingReports(&pending) ==
++      crashpad::CrashReportDatabase::kNoError) {
++    for (const auto& r : pending) {
++      Report out = {};
++      out.capture_time = r.creation_time;
++      UNSAFE_TODO(strlcpy(out.local_id, r.uuid.ToString().c_str(), sizeof(out.local_id)));
++      out.state = ReportUploadState::Pending;
++      reports->push_back(std::move(out));
++    }
++  }
++
++  std::vector<crashpad::CrashReportDatabase::Report> completed;
++  if (state.database->GetCompletedReports(&completed) ==
++      crashpad::CrashReportDatabase::kNoError) {
++    for (const auto& r : completed) {
++      Report out = {};
++      out.capture_time = r.creation_time;
++      UNSAFE_TODO(strlcpy(out.remote_id, r.id.c_str(), sizeof(out.remote_id)));
++      UNSAFE_TODO(strlcpy(out.local_id, r.uuid.ToString().c_str(), sizeof(out.local_id)));
++      out.state = r.uploaded ? ReportUploadState::Uploaded
++                             : ReportUploadState::NotUploaded;
++      reports->push_back(std::move(out));
++    }
++  }
+ }
+ 
+-void RequestSingleCrashUploadImpl(const std::string& local_id) {}
++void RequestSingleCrashUploadImpl(const std::string& local_id) {
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (!state.database) {
++    return;
++  }
++  crashpad::UUID uuid;
++  if (uuid.InitializeFromString(local_id)) {
++    state.database->RequestUpload(uuid);
++  }
++}
+ 
+ base::FilePath::StringType::const_pointer GetCrashpadDatabasePathImpl() {
+-  return nullptr;
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (!state.initialized || state.database_path.empty()) {
++    return nullptr;
++  }
++  return state.database_path.value().c_str();
+ }
+ 
+-void ClearReportsBetweenImpl(time_t begin, time_t end) {}
++void ClearReportsBetweenImpl(time_t begin, time_t end) {
++  auto& state = GetState();
++  std::lock_guard<std::mutex> guard(state.lock);
++  if (!state.database) {
++    return;
++  }
++  std::vector<crashpad::CrashReportDatabase::Report> pending;
++  if (state.database->GetPendingReports(&pending) ==
++      crashpad::CrashReportDatabase::kNoError) {
++    for (const auto& r : pending) {
++      if (r.creation_time >= begin && r.creation_time <= end) {
++        state.database->DeleteReport(r.uuid);
++      }
++    }
++  }
++  std::vector<crashpad::CrashReportDatabase::Report> completed;
++  if (state.database->GetCompletedReports(&completed) ==
++      crashpad::CrashReportDatabase::kNoError) {
++    for (const auto& r : completed) {
++      if (r.creation_time >= begin && r.creation_time <= end) {
++        state.database->DeleteReport(r.uuid);
++      }
++    }
++  }
++}
+ 
+-// 159 added WriteUserStreamData(); with crash reporting off there is no user
+-// stream to write to.
+ bool WriteUserStreamData(uint32_t user_stream_type,
+                          base::span<const uint8_t> data) {
+-  return false;
++  return WriteUserStreamDataImpl(user_stream_type, data);
+ }
+ 
+ bool WriteUserStreamDataImpl(uint32_t user_stream_type,
+diff --git a/components/crash/core/common/BUILD.gn b/components/crash/core/common/BUILD.gn
+index f431573e635..c44e504b954 100644
+--- a/components/crash/core/common/BUILD.gn
++++ b/components/crash/core/common/BUILD.gn
+@@ -9,7 +9,7 @@ import("//components/gwp_asan/buildflags/buildflags.gni")
+ declare_args() {
+   # If set to true, this will stub out and disable the entire crash key system.
+   # Haiku: no crashpad port yet (stage 7), so crash keys are stubs.
+-  use_crash_key_stubs = is_fuchsia || is_haiku
++  use_crash_key_stubs = is_fuchsia
+ }
+ 
+ group("common") {
+@@ -41,7 +41,7 @@ source_set("shared_memory_user_stream") {
+ }
+ 
+ use_crashpad_annotation =
+-    (is_mac || is_ios || is_win || is_android || is_chromeos ||
++    (is_mac || is_ios || is_win || is_android || is_chromeos || is_haiku ||
+      (is_linux && !is_castos)) && !use_crash_key_stubs
+ 
+ # Make sure that breakpad use is limited to is_castos here so that there's no
+diff --git a/components/services/print_compositor/print_compositor_impl.cc b/components/services/print_compositor/print_compositor_impl.cc
+index acefa5b124e..dd48f8be8ce 100644
+--- a/components/services/print_compositor/print_compositor_impl.cc
++++ b/components/services/print_compositor/print_compositor_impl.cc
+@@ -103,7 +103,8 @@ PrintCompositorImpl::PrintCompositorImpl(
+   SkGraphics::SetImageGeneratorFromEncodedDataFactory(
+       blink::WebImageGenerator::CreateAsSkImageGenerator);
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_HAIKU)
++  // Haiku: no sandbox and no sandbox support object, same as Android.
+   content::UtilityThread::Get()->EnsureBlinkInitializedWithSandboxSupport();
+   // Check that we have sandbox support on this platform.
+   DCHECK(blink::Platform::Current()->GetSandboxSupport());
+diff --git a/printing/BUILD.gn b/printing/BUILD.gn
+index 9aa693b3cb9..251e43d9a71 100644
+--- a/printing/BUILD.gn
++++ b/printing/BUILD.gn
+@@ -253,6 +253,18 @@ component("printing") {
+     ]
+   }
+ 
++  if (is_haiku) {
++    sources += [
++      "printing_context_haiku.cc",
++      "printing_context_haiku.h",
++    ]
++
++    deps += [
++      "//printing/backend",
++      "//ui/haiku_native",
++    ]
++  }
++
+   if (is_linux) {
+     sources += [
+       "printing_context_linux.cc",
+diff --git a/printing/DEPS b/printing/DEPS
+index 3b4727f6c8d..4799c502479 100644
+--- a/printing/DEPS
++++ b/printing/DEPS
+@@ -16,5 +16,6 @@ include_rules = [
+   "+ui/base/resource",
+   "+ui/base/text",
+   "+ui/gfx",
++  "+ui/haiku_native",
+   "+ui/linux",
+ ]
+diff --git a/printing/backend/BUILD.gn b/printing/backend/BUILD.gn
+index 165da663e05..02ad23a63b2 100644
+--- a/printing/backend/BUILD.gn
++++ b/printing/backend/BUILD.gn
+@@ -46,6 +46,12 @@ component("backend") {
+     "//url",
+   ]
+ 
++  if (is_haiku) {
++    defines += [ "PRINT_BACKEND_AVAILABLE" ]
++    sources += [ "print_backend_haiku.cc" ]
++    deps += [ "//ui/haiku_native" ]
++  }
++
+   if (is_chromeos) {
+     # PRINT_BACKEND_AVAILABLE disables the default dummy implementation
+     # print backend and enables a custom implementation instead.
+diff --git a/printing/backend/print_backend_haiku.cc b/printing/backend/print_backend_haiku.cc
+new file mode 100644
+index 00000000000..bd459e8353a
+--- /dev/null
++++ b/printing/backend/print_backend_haiku.cc
+@@ -0,0 +1,185 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "printing/backend/print_backend.h"
++
++#include <algorithm>
++#include <string>
++#include <vector>
++
++#include "base/compiler_specific.h"
++#include "base/memory/scoped_refptr.h"
++#include "printing/mojom/print.mojom.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace printing {
++
++namespace {
++
++constexpr int32_t kMaxPrinters = 64;
++
++PrinterBasicInfo ConvertPrinterInfo(const hn_printer_info& src) {
++  PrinterBasicInfo info;
++  info.printer_name = src.name;
++  info.display_name = src.name;
++  info.printer_description = src.description;
++  if (src.driver[0] != '\0') {
++    info.options["driver"] = src.driver;
++  }
++  return info;
++}
++
++class PrintBackendHaiku : public PrintBackend {
++ public:
++  PrintBackendHaiku() = default;
++  PrintBackendHaiku(const PrintBackendHaiku&) = delete;
++  PrintBackendHaiku& operator=(const PrintBackendHaiku&) = delete;
++
++  mojom::ResultCode EnumeratePrinters(PrinterList& printer_list) override {
++    printer_list.clear();
++    const hn_api* api = haiku_native::GetApi();
++    if (!hn_has_printing(api)) {
++      return mojom::ResultCode::kSuccess;
++    }
++
++    std::vector<hn_printer_info> raw(kMaxPrinters);
++    char default_name[128] = {};
++    int32_t count = api->print_list_printers(raw.data(), kMaxPrinters,
++                                             default_name,
++                                             sizeof(default_name));
++    if (count < 0) {
++      return mojom::ResultCode::kFailed;
++    }
++    int32_t limit = std::min(count, kMaxPrinters);
++    for (int32_t i = 0; i < limit; ++i) {
++      printer_list.push_back(ConvertPrinterInfo(raw[i]));
++    }
++    return mojom::ResultCode::kSuccess;
++  }
++
++  mojom::ResultCode GetDefaultPrinterName(
++      std::string& default_printer) override {
++    default_printer.clear();
++    const hn_api* api = haiku_native::GetApi();
++    if (!hn_has_printing(api)) {
++      return mojom::ResultCode::kSuccess;
++    }
++
++    char default_name[128] = {};
++    int32_t count = api->print_list_printers(nullptr, 0, default_name,
++                                             sizeof(default_name));
++    if (count < 0) {
++      return mojom::ResultCode::kFailed;
++    }
++    default_printer = default_name;
++    return mojom::ResultCode::kSuccess;
++  }
++
++  mojom::ResultCode GetPrinterBasicInfo(
++      const std::string& printer_name,
++      PrinterBasicInfo* printer_info) override {
++    if (!printer_info || printer_name.empty()) {
++      return mojom::ResultCode::kFailed;
++    }
++    PrinterList list;
++    if (EnumeratePrinters(list) != mojom::ResultCode::kSuccess) {
++      return mojom::ResultCode::kFailed;
++    }
++    for (const auto& p : list) {
++      if (p.printer_name == printer_name) {
++        *printer_info = p;
++        return mojom::ResultCode::kSuccess;
++      }
++    }
++    return mojom::ResultCode::kFailed;
++  }
++
++  mojom::ResultCode GetPrinterSemanticCapsAndDefaults(
++      const std::string& printer_name,
++      PrinterSemanticCapsAndDefaults* printer_info) override {
++    if (!printer_info || !IsValidPrinter(printer_name)) {
++      return mojom::ResultCode::kFailed;
++    }
++
++    printer_info->collate_capable = true;
++    printer_info->collate_default = true;
++    printer_info->copies_max = 999;
++    printer_info->duplex_modes = {mojom::DuplexMode::kSimplex};
++    printer_info->duplex_default = mojom::DuplexMode::kSimplex;
++    printer_info->color_changeable = true;
++    printer_info->color_default = true;
++    printer_info->color_model = mojom::ColorModel::kColor;
++    printer_info->bw_model = mojom::ColorModel::kGray;
++    printer_info->dpis = {gfx::Size(300, 300), gfx::Size(600, 600)};
++    printer_info->default_dpi = gfx::Size(300, 300);
++
++    // Standard US Letter & A4 papers (dimensions in microns).
++    PrinterSemanticCapsAndDefaults::Paper letter(
++        /*display_name=*/"Letter",
++        /*vendor_id=*/"na_letter_8.5x11in",
++        /*size_um=*/gfx::Size(215900, 279400),
++        /*printable_area_um=*/gfx::Rect(6350, 6350, 203200, 266700));
++    PrinterSemanticCapsAndDefaults::Paper a4(
++        /*display_name=*/"A4",
++        /*vendor_id=*/"iso_a4_210x297mm",
++        /*size_um=*/gfx::Size(210000, 297000),
++        /*printable_area_um=*/gfx::Rect(6350, 6350, 197300, 284300));
++    printer_info->papers = {letter, a4};
++    printer_info->default_paper = letter;
++    return mojom::ResultCode::kSuccess;
++  }
++
++  std::vector<std::string> GetPrinterDriverInfo(
++      const std::string& printer_name) override {
++    const hn_api* api = haiku_native::GetApi();
++    if (!hn_has_printing(api) || printer_name.empty()) {
++      return {};
++    }
++    std::vector<hn_printer_info> raw(kMaxPrinters);
++    int32_t count = api->print_list_printers(raw.data(), kMaxPrinters,
++                                             nullptr, 0);
++    int32_t limit = std::min(std::max(count, 0), kMaxPrinters);
++    for (int32_t i = 0; i < limit; ++i) {
++      if (printer_name == raw[i].name) {
++        if (raw[i].driver[0] != '\0') {
++          return {std::string(raw[i].driver)};
++        }
++        return {};
++      }
++    }
++    return {};
++  }
++
++  bool IsValidPrinter(const std::string& printer_name) override {
++    if (printer_name.empty()) {
++      return false;
++    }
++    PrinterList list;
++    if (EnumeratePrinters(list) != mojom::ResultCode::kSuccess) {
++      return false;
++    }
++    for (const auto& p : list) {
++      if (p.printer_name == printer_name) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++ private:
++  ~PrintBackendHaiku() override = default;
++};
++
++}  // namespace
++
++// static
++scoped_refptr<PrintBackend> PrintBackend::CreateInstanceImpl(
++    const std::string& /*locale*/) {
++  return base::MakeRefCounted<PrintBackendHaiku>();
++}
++
++}  // namespace printing
+diff --git a/printing/buildflags/buildflags.gni b/printing/buildflags/buildflags.gni
+index 3a243172bd4..8194f3f242c 100644
+--- a/printing/buildflags/buildflags.gni
++++ b/printing/buildflags/buildflags.gni
+@@ -31,7 +31,7 @@ declare_args() {
+ 
+   # Enables the printing system dialog for platforms that support printing
+   # and have a system dialog.
+-  enable_basic_print_dialog = enable_printing && !is_chromeos && !is_haiku
++  enable_basic_print_dialog = enable_printing && !is_chromeos
+ 
+   if (use_fuzzing_engine && (is_linux || is_chromeos)) {
+     # For fuzzing, just restrict to chromeos and linux.
+diff --git a/printing/printing_context_haiku.cc b/printing/printing_context_haiku.cc
+new file mode 100644
+index 00000000000..a244502869a
+--- /dev/null
++++ b/printing/printing_context_haiku.cc
+@@ -0,0 +1,335 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "printing/printing_context_haiku.h"
++
++#include <stdint.h>
++#include <unicode/ulocdata.h>
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/check.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "printing/metafile.h"
++#include "printing/mojom/print.mojom.h"
++#include "printing/print_job_constants.h"
++#include "printing/units.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++namespace printing {
++
++namespace {
++
++PrintingContextHaiku::PdfRendererCallback& GetPdfRendererStorage() {
++  static base::NoDestructor<PrintingContextHaiku::PdfRendererCallback> cb;
++  return *cb;
++}
++
++}  // namespace
++
++// static
++std::unique_ptr<PrintingContext> PrintingContext::CreateImpl(
++    Delegate* delegate,
++    OutOfProcessBehavior out_of_process_behavior) {
++  return std::make_unique<PrintingContextHaiku>(delegate,
++                                                out_of_process_behavior);
++}
++
++// static
++void PrintingContextHaiku::SetPdfRendererCallback(
++    PdfRendererCallback callback) {
++  GetPdfRendererStorage() = std::move(callback);
++}
++
++PrintingContextHaiku::PrintingContextHaiku(
++    Delegate* delegate,
++    OutOfProcessBehavior out_of_process_behavior)
++    : PrintingContext(delegate, out_of_process_behavior) {}
++
++PrintingContextHaiku::~PrintingContextHaiku() {
++  ReleaseContext();
++}
++
++void PrintingContextHaiku::ApplyHaikuSettings(const hn_print_settings& hs) {
++  int x_dpi = hs.x_dpi > 0 ? hs.x_dpi : kDefaultPdfDpi;
++  int y_dpi = hs.y_dpi > 0 ? hs.y_dpi : kDefaultPdfDpi;
++  settings_->set_dpi_xy(x_dpi, y_dpi);
++
++  if (hs.printer_name[0] != '\0') {
++    settings_->set_device_name(base::UTF8ToUTF16(std::string_view(hs.printer_name)));
++  }
++  settings_->set_color(hs.color ? mojom::ColorModel::kColor
++                                : mojom::ColorModel::kGray);
++
++  if (hs.paper_width_pt > 0 && hs.paper_height_pt > 0) {
++    int phys_w = static_cast<int>(
++        std::lround(hs.paper_width_pt * static_cast<double>(x_dpi) / 72.0));
++    int phys_h = static_cast<int>(
++        std::lround(hs.paper_height_pt * static_cast<double>(y_dpi) / 72.0));
++    gfx::Size physical_size(std::max(1, phys_w), std::max(1, phys_h));
++
++    int px = static_cast<int>(
++        std::lround(hs.printable_x_pt * static_cast<double>(x_dpi) / 72.0));
++    int py = static_cast<int>(
++        std::lround(hs.printable_y_pt * static_cast<double>(y_dpi) / 72.0));
++    int pw = static_cast<int>(
++        std::lround(hs.printable_width_pt * static_cast<double>(x_dpi) / 72.0));
++    int ph = static_cast<int>(std::lround(
++        hs.printable_height_pt * static_cast<double>(y_dpi) / 72.0));
++    gfx::Rect printable_area(
++        std::clamp(px, 0, physical_size.width() - 1),
++        std::clamp(py, 0, physical_size.height() - 1),
++        pw > 0 ? std::min(pw, physical_size.width()) : physical_size.width(),
++        ph > 0 ? std::min(ph, physical_size.height()) : physical_size.height());
++    settings_->SetPrinterPrintableArea(physical_size, printable_area, true);
++  }
++}
++
++void PrintingContextHaiku::DestroyJob() {
++  if (!job_) {
++    return;
++  }
++  const hn_api* api = haiku_native::GetApi();
++  if (hn_has_printing(api)) {
++    api->print_job_destroy(job_);
++  }
++  job_ = nullptr;
++}
++
++void PrintingContextHaiku::AskUserForSettings(int max_pages,
++                                              bool has_selection,
++                                              bool is_scripted,
++                                              PrintSettingsCallback callback) {
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_printing(api)) {
++    std::move(callback).Run(mojom::ResultCode::kFailed);
++    return;
++  }
++
++  DestroyJob();
++  job_ = api->print_job_create("Chromium");
++  if (!job_) {
++    std::move(callback).Run(mojom::ResultCode::kFailed);
++    return;
++  }
++
++  hn_print_settings hs = {};
++  int32_t rc = api->print_job_config(job_, /*show_dialog=*/1, &hs);
++  if (rc == 0) {
++    ResetSettings();
++    ApplyHaikuSettings(hs);
++    std::move(callback).Run(mojom::ResultCode::kSuccess);
++    return;
++  }
++
++  DestroyJob();
++  std::move(callback).Run(rc == -1 ? mojom::ResultCode::kCanceled
++                                   : mojom::ResultCode::kFailed);
++}
++
++mojom::ResultCode PrintingContextHaiku::UseDefaultSettings() {
++  DCHECK(!in_print_job_);
++
++  ResetSettings();
++  settings_->set_dpi(kDefaultPdfDpi);
++  gfx::Size physical_size = GetPdfPaperSizeDeviceUnits();
++  gfx::Rect printable_area(0, 0, physical_size.width(), physical_size.height());
++  settings_->SetPrinterPrintableArea(physical_size, printable_area, true);
++
++  const hn_api* api = haiku_native::GetApi();
++  if (hn_has_printing(api)) {
++    hn_print_job* probe = api->print_job_create("Chromium");
++    if (probe) {
++      hn_print_settings hs = {};
++      if (api->print_job_config(probe, /*show_dialog=*/0, &hs) == 0) {
++        ApplyHaikuSettings(hs);
++      }
++      api->print_job_destroy(probe);
++    }
++  }
++
++  return mojom::ResultCode::kSuccess;
++}
++
++gfx::Size PrintingContextHaiku::GetPdfPaperSizeDeviceUnits() {
++  int32_t width = 0;
++  int32_t height = 0;
++  UErrorCode error = U_ZERO_ERROR;
++  if (delegate_) {
++    ulocdata_getPaperSize(delegate_->GetAppLocale().c_str(), &height, &width,
++                          &error);
++  } else {
++    error = U_ILLEGAL_ARGUMENT_ERROR;
++  }
++  int dpi = settings_->device_units_per_inch();
++  if (dpi <= 0) {
++    dpi = kDefaultPdfDpi;
++  }
++  if (error > U_ZERO_ERROR) {
++    width = static_cast<int>(kLetterWidthInch * dpi);
++    height = static_cast<int>(kLetterHeightInch * dpi);
++  } else {
++    float multiplier = dpi / kMicronsPerMil;
++    width = static_cast<int>(width * multiplier);
++    height = static_cast<int>(height * multiplier);
++  }
++  return gfx::Size(width, height);
++}
++
++mojom::ResultCode PrintingContextHaiku::UpdatePrinterSettings(
++    const PrinterSettings& printer_settings) {
++  DCHECK(!in_print_job_);
++
++  if (printer_settings.show_system_dialog) {
++    const hn_api* api = haiku_native::GetApi();
++    if (!hn_has_printing(api)) {
++      return mojom::ResultCode::kFailed;
++    }
++    DestroyJob();
++    job_ = api->print_job_create("Chromium");
++    if (!job_) {
++      return mojom::ResultCode::kFailed;
++    }
++    hn_print_settings hs = {};
++    int32_t rc = api->print_job_config(job_, /*show_dialog=*/1, &hs);
++    if (rc != 0) {
++      DestroyJob();
++      return rc == -1 ? mojom::ResultCode::kCanceled
++                      : mojom::ResultCode::kFailed;
++    }
++    ApplyHaikuSettings(hs);
++    return mojom::ResultCode::kSuccess;
++  }
++
++  if (settings_->dpi() == 0) {
++    UseDefaultSettings();
++  }
++  return mojom::ResultCode::kSuccess;
++}
++
++mojom::ResultCode PrintingContextHaiku::NewDocument(
++    const std::u16string& document_name) {
++  DCHECK(!in_print_job_);
++  in_print_job_ = true;
++  document_name_ = document_name;
++
++  const hn_api* api = haiku_native::GetApi();
++  if (hn_has_printing(api) && !job_) {
++    std::string utf8_name = base::UTF16ToUTF8(document_name);
++    job_ = api->print_job_create(utf8_name.c_str());
++    if (job_) {
++      hn_print_settings hs = {};
++      api->print_job_config(job_, /*show_dialog=*/0, &hs);
++    }
++  }
++  return mojom::ResultCode::kSuccess;
++}
++
++mojom::ResultCode PrintingContextHaiku::PrintDocument(
++    const MetafilePlayer& metafile,
++    const PrintSettings& settings,
++    uint32_t num_pages) {
++  if (abort_printing_) {
++    return mojom::ResultCode::kCanceled;
++  }
++  DCHECK(in_print_job_);
++
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_printing(api) || !job_) {
++    return mojom::ResultCode::kFailed;
++  }
++
++  std::vector<char> pdf_chars;
++  if (!metafile.GetDataAsVector(&pdf_chars) || pdf_chars.empty()) {
++    return mojom::ResultCode::kFailed;
++  }
++  base::span<const uint8_t> pdf_bytes = base::as_byte_span(pdf_chars);
++
++  const auto& renderer = GetPdfRendererStorage();
++  if (!renderer) {
++    LOG(WARNING) << "Haiku printing: PDF renderer callback not registered";
++    return mojom::ResultCode::kFailed;
++  }
++
++  if (api->print_job_begin(job_) != 0) {
++    return mojom::ResultCode::kFailed;
++  }
++
++  int dpi_x = settings.dpi_horizontal() > 0 ? settings.dpi_horizontal() : 300;
++  int dpi_y = settings.dpi_vertical() > 0 ? settings.dpi_vertical() : 300;
++  int total_pages = num_pages > 0 ? static_cast<int>(num_pages) : 1;
++
++  for (int page = 0; page < total_pages; ++page) {
++    if (abort_printing_) {
++      api->print_job_cancel(job_);
++      return mojom::ResultCode::kCanceled;
++    }
++    std::vector<uint8_t> bgra;
++    int width = 0;
++    int height = 0;
++    int detected_pages = 0;
++    if (!renderer.Run(pdf_bytes, page, dpi_x, dpi_y, &bgra, &width, &height,
++                      &detected_pages) ||
++        bgra.empty() || width <= 0 || height <= 0) {
++      api->print_job_cancel(job_);
++      return mojom::ResultCode::kFailed;
++    }
++    if (page == 0 && detected_pages > 0) {
++      total_pages = detected_pages;
++    }
++    if (api->print_job_spool_page_bgra(job_, bgra.data(), width, height,
++                                       width * 4) != 0) {
++      api->print_job_cancel(job_);
++      return mojom::ResultCode::kFailed;
++    }
++  }
++
++  if (api->print_job_commit(job_) != 0) {
++    return mojom::ResultCode::kFailed;
++  }
++  return mojom::ResultCode::kSuccess;
++}
++
++mojom::ResultCode PrintingContextHaiku::DocumentDone() {
++  if (abort_printing_) {
++    return mojom::ResultCode::kCanceled;
++  }
++  DCHECK(in_print_job_);
++
++  DestroyJob();
++  ResetSettings();
++  return mojom::ResultCode::kSuccess;
++}
++
++void PrintingContextHaiku::Cancel() {
++  abort_printing_ = true;
++  in_print_job_ = false;
++  if (job_) {
++    const hn_api* api = haiku_native::GetApi();
++    if (hn_has_printing(api)) {
++      api->print_job_cancel(job_);
++    }
++  }
++}
++
++void PrintingContextHaiku::ReleaseContext() {
++  DestroyJob();
++}
++
++printing::NativeDrawingContext PrintingContextHaiku::context() const {
++  return nullptr;
++}
++
++}  // namespace printing
+diff --git a/printing/printing_context_haiku.h b/printing/printing_context_haiku.h
+new file mode 100644
+index 00000000000..39a05506476
+--- /dev/null
++++ b/printing/printing_context_haiku.h
+@@ -0,0 +1,75 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef PRINTING_PRINTING_CONTEXT_HAIKU_H_
++#define PRINTING_PRINTING_CONTEXT_HAIKU_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <vector>
++
++#include "base/component_export.h"
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "printing/printing_context.h"
++
++struct hn_print_job;
++struct hn_print_settings;
++
++namespace printing {
++
++class COMPONENT_EXPORT(PRINTING) PrintingContextHaiku : public PrintingContext {
++ public:
++  // Callback that renders 0-based page |page_index| of a PDF into a BGRA32
++  // buffer of size |width|x|height| (stride = width * 4). Returns true on
++  // success and writes |out_page_count| when non-null.
++  using PdfRendererCallback = base::RepeatingCallback<bool(
++      base::span<const uint8_t> pdf_data,
++      int page_index,
++      int dpi_x,
++      int dpi_y,
++      std::vector<uint8_t>* out_bgra,
++      int* out_width,
++      int* out_height,
++      int* out_page_count)>;
++
++  static void SetPdfRendererCallback(PdfRendererCallback callback);
++
++  PrintingContextHaiku(Delegate* delegate,
++                       OutOfProcessBehavior out_of_process_behavior);
++  PrintingContextHaiku(const PrintingContextHaiku&) = delete;
++  PrintingContextHaiku& operator=(const PrintingContextHaiku&) = delete;
++  ~PrintingContextHaiku() override;
++
++  // PrintingContext implementation:
++  void AskUserForSettings(int max_pages,
++                          bool has_selection,
++                          bool is_scripted,
++                          PrintSettingsCallback callback) override;
++  mojom::ResultCode UseDefaultSettings() override;
++  gfx::Size GetPdfPaperSizeDeviceUnits() override;
++  mojom::ResultCode UpdatePrinterSettings(
++      const PrinterSettings& printer_settings) override;
++  mojom::ResultCode NewDocument(const std::u16string& document_name) override;
++  mojom::ResultCode PrintDocument(const MetafilePlayer& metafile,
++                                  const PrintSettings& settings,
++                                  uint32_t num_pages) override;
++  mojom::ResultCode DocumentDone() override;
++  void Cancel() override;
++  void ReleaseContext() override;
++  printing::NativeDrawingContext context() const override;
++
++ private:
++  void ApplyHaikuSettings(const hn_print_settings& hs);
++  void DestroyJob();
++
++  std::u16string document_name_;
++  raw_ptr<hn_print_job> job_ = nullptr;
++};
++
++}  // namespace printing
++
++#endif  // PRINTING_PRINTING_CONTEXT_HAIKU_H_
+diff --git a/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni b/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni
+index 2dad4867581..228c5b42a53 100644
+--- a/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni
++++ b/third_party/crashpad/crashpad/build/crashpad_buildconfig.gni
+@@ -70,6 +70,7 @@ if (crashpad_is_in_chromium) {
+   crashpad_is_linux = is_linux || is_chromeos
+   crashpad_is_android = is_android
+   crashpad_is_fuchsia = is_fuchsia
++  crashpad_is_haiku = is_haiku
+ 
+   crashpad_is_posix = is_posix
+ 
+diff --git a/third_party/crashpad/crashpad/client/BUILD.gn b/third_party/crashpad/crashpad/client/BUILD.gn
+index 6d5677f121a..17e7d53786f 100644
+--- a/third_party/crashpad/crashpad/client/BUILD.gn
++++ b/third_party/crashpad/crashpad/client/BUILD.gn
+@@ -67,7 +67,7 @@ crashpad_static_library("client") {
+     ]
+   }
+ 
+-  if (crashpad_is_linux || crashpad_is_android || crashpad_is_fuchsia) {
++  if (crashpad_is_linux || crashpad_is_android || crashpad_is_fuchsia || crashpad_is_haiku) {
+     sources += [
+       "client_argv_handling.cc",
+       "client_argv_handling.h",
+@@ -148,7 +148,7 @@ static_library("common") {
+   if (crashpad_is_win) {
+     sources += [ "crash_report_database_win.cc" ]
+   }
+-  if (crashpad_is_linux || crashpad_is_android || crashpad_is_fuchsia) {
++  if (crashpad_is_linux || crashpad_is_android || crashpad_is_fuchsia || crashpad_is_haiku) {
+     sources += [
+       "crash_report_database_generic.cc",
+       "crashpad_info_note.S",
+diff --git a/third_party/crashpad/crashpad/minidump/minidump_misc_info_writer.cc b/third_party/crashpad/crashpad/minidump/minidump_misc_info_writer.cc
+index 1abb46c3181..7bcc3c86277 100644
+--- a/third_party/crashpad/crashpad/minidump/minidump_misc_info_writer.cc
++++ b/third_party/crashpad/crashpad/minidump/minidump_misc_info_writer.cc
+@@ -159,6 +159,8 @@ std::string MinidumpMiscInfoDebugBuildString() {
+   static constexpr char kOS[] = "win";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   static constexpr char kOS[] = "fuchsia";
++#elif BUILDFLAG(IS_HAIKU)
++  static constexpr char kOS[] = "haiku";
+ #else
+ #error define kOS for this operating system
+ #endif
+diff --git a/third_party/crashpad/crashpad/util/BUILD.gn b/third_party/crashpad/crashpad/util/BUILD.gn
+index b1a2a0c0b0f..1e975fe9f04 100644
+--- a/third_party/crashpad/crashpad/util/BUILD.gn
++++ b/third_party/crashpad/crashpad/util/BUILD.gn
+@@ -568,6 +568,10 @@ crashpad_static_library("util") {
+     }
+   }
+ 
++  if (crashpad_is_haiku) {
++    sources += [ "misc/paths_haiku.cc" ]
++  }
++
+   if (crashpad_is_fuchsia) {
+     sources += [
+       "fuchsia/koid_utilities.cc",
+diff --git a/third_party/crashpad/crashpad/util/misc/address_types.h b/third_party/crashpad/crashpad/util/misc/address_types.h
+index c43d36cdf85..d1fd36d57ef 100644
+--- a/third_party/crashpad/crashpad/util/misc/address_types.h
++++ b/third_party/crashpad/crashpad/util/misc/address_types.h
+@@ -29,6 +29,8 @@
+ #include "util/linux/address_types.h"
+ #elif BUILDFLAG(IS_FUCHSIA)
+ #include <zircon/types.h>
++#elif BUILDFLAG(IS_HAIKU)
++// Uses uint64_t below.
+ #else
+ #error "Unhandled OS type"
+ #endif
+@@ -65,6 +67,11 @@ using VMSize = LinuxVMSize;
+ using VMAddress = zx_vaddr_t;
+ using VMSize = size_t;
+ 
++#elif BUILDFLAG(IS_HAIKU)
++
++using VMAddress = uint64_t;
++using VMSize = uint64_t;
++
+ #endif
+ 
+ //! \brief Type used to represent an offset from a VMAddress, potentially
+diff --git a/third_party/crashpad/crashpad/util/misc/metrics.cc b/third_party/crashpad/crashpad/util/misc/metrics.cc
+index 5f61fd9b387..8a3a742e9a5 100644
+--- a/third_party/crashpad/crashpad/util/misc/metrics.cc
++++ b/third_party/crashpad/crashpad/util/misc/metrics.cc
+@@ -29,6 +29,8 @@
+ #define METRICS_OS_NAME "Linux"
+ #elif BUILDFLAG(IS_FUCHSIA)
+ #define METRICS_OS_NAME "Fuchsia"
++#elif BUILDFLAG(IS_HAIKU)
++#define METRICS_OS_NAME "Haiku"
+ #endif
+ 
+ namespace crashpad {
+diff --git a/third_party/crashpad/crashpad/util/misc/paths_haiku.cc b/third_party/crashpad/crashpad/util/misc/paths_haiku.cc
+new file mode 100644
+index 00000000000..4d3f2619454
+--- /dev/null
++++ b/third_party/crashpad/crashpad/util/misc/paths_haiku.cc
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Crashpad Authors
++// Licensed under the Apache License, Version 2.0
++
++#include "util/misc/paths.h"
++
++#include <image.h>
++
++#include "base/logging.h"
++
++namespace crashpad {
++
++// static
++bool Paths::Executable(base::FilePath* path) {
++  int32 cookie = 0;
++  image_info info;
++  while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
++    if (info.type == B_APP_IMAGE) {
++      *path = base::FilePath(info.name);
++      return true;
++    }
++  }
++  LOG(ERROR) << "get_next_image_info: no B_APP_IMAGE";
++  return false;
++}
++
++}  // namespace crashpad
+diff --git a/third_party/crashpad/crashpad/util/misc/uuid.cc b/third_party/crashpad/crashpad/util/misc/uuid.cc
+index 6b404fdf3c4..9126086277a 100644
+--- a/third_party/crashpad/crashpad/util/misc/uuid.cc
++++ b/third_party/crashpad/crashpad/util/misc/uuid.cc
+@@ -110,7 +110,7 @@ bool UUID::InitializeWithNew() {
+   InitializeFromBytes(uuid);
+   return true;
+ #elif BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_HAIKU)
+   // Linux, Android, and Fuchsia do not provide a UUID generator in a
+   // widely-available system library. On Linux and Android, uuid_generate()
+   // from libuuid is not available everywhere.
+diff --git a/third_party/crashpad/crashpad/util/posix/close_multiple.cc b/third_party/crashpad/crashpad/util/posix/close_multiple.cc
+index 726843ac30c..b34cfa43728 100644
+--- a/third_party/crashpad/crashpad/util/posix/close_multiple.cc
++++ b/third_party/crashpad/crashpad/util/posix/close_multiple.cc
+@@ -77,7 +77,7 @@ bool CloseMultipleNowOrOnExecUsingFDDir(int min_fd,
+                                         const std::set<int>& preserve_fds) {
+ #if BUILDFLAG(IS_APPLE)
+   static constexpr char kFDDir[] = "/dev/fd";
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_HAIKU)
+   static constexpr char kFDDir[] = "/proc/self/fd";
+ #endif
+ 
+diff --git a/third_party/crashpad/crashpad/util/posix/drop_privileges.cc b/third_party/crashpad/crashpad/util/posix/drop_privileges.cc
+index 1976c4fb7b5..8b460edd371 100644
+--- a/third_party/crashpad/crashpad/util/posix/drop_privileges.cc
++++ b/third_party/crashpad/crashpad/util/posix/drop_privileges.cc
+@@ -85,6 +85,9 @@ void DropPrivileges() {
+   // necessary to perform any additional checking anyway.
+   //
+   // TODO(mark): Drop CAP_SETUID and CAP_SETGID if present and non-root?
++#elif BUILDFLAG(IS_HAIKU)
++  PCHECK(setgid(gid) == 0) << "setgid";
++  PCHECK(setuid(uid) == 0) << "setuid";
+ #else
+ #error Port this function to your system.
+ #endif
+diff --git a/third_party/crashpad/crashpad/util/posix/symbolic_constants_posix.cc b/third_party/crashpad/crashpad/util/posix/symbolic_constants_posix.cc
+index 58c9057fbd9..3abb3ea68ae 100644
+--- a/third_party/crashpad/crashpad/util/posix/symbolic_constants_posix.cc
++++ b/third_party/crashpad/crashpad/util/posix/symbolic_constants_posix.cc
+@@ -137,9 +137,44 @@ constexpr const char* kSignalNames[] = {
+     "PWR",
+     "SYS",
+ #endif  // defined(ARCH_CPU_MIPS_FAMILY)
++#elif BUILDFLAG(IS_HAIKU)
++    "HUP",
++    "INT",
++    "QUIT",
++    "ILL",
++    "CHLD",
++    "ABRT",
++    "PIPE",
++    "FPE",
++    "KILL",
++    "STOP",
++    "SEGV",
++    "CONT",
++    "TSTP",
++    "ALRM",
++    "TERM",
++    "TTIN",
++    "TTOU",
++    "USR1",
++    "USR2",
++    "WINCH",
++    "KILLTHR",
++    "TRAP",
++    "POLL",
++    "PROF",
++    "SYS",
++    "URG",
++    "VTALRM",
++    "XCPU",
++    "XFSZ",
++    "BUS",
++    "RESERVED1",
++    "RESERVED2",
+ #endif
+ };
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_HAIKU)
++static_assert(std::size(kSignalNames) == 33, "kSignalNames length");
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+ // NSIG is 64 to account for real-time signals.
+ static_assert(std::size(kSignalNames) == 32, "kSignalNames length");
+ #else
+diff --git a/third_party/webrtc b/third_party/webrtc
+index b2ce69df42b..b940f20ac61 160000
+--- a/third_party/webrtc
++++ b/third_party/webrtc
+@@ -1 +1 @@
+-Subproject commit b2ce69df42b5d5d418183229a8211a7546f2164b
++Subproject commit b940f20ac6103b8ca64b2d12b3c51903af8ad2ef
+diff --git a/ui/haiku_native/BUILD.gn b/ui/haiku_native/BUILD.gn
+index 8377a3092a3..7a9f2f3bbea 100644
+--- a/ui/haiku_native/BUILD.gn
++++ b/ui/haiku_native/BUILD.gn
+@@ -36,6 +36,8 @@ test("haiku_native_unittests") {
+     "haiku_popup_unittest.cc",
+     "haiku_theme_unittest.cc",
+     "haiku_v9_api_unittest.cc",
++    "haiku_v10_printing_unittest.cc",
++    "haiku_v10_crashpad_unittest.cc",
+     "select_file_dialog_haiku_unittest.cc",
+   ]
+   # haiku_input.cc is already in //ui/ozone/platform/haiku:haiku, which this
+@@ -58,6 +60,10 @@ test("haiku_native_unittests") {
+     "//ui/shell_dialogs",
+     "//ui/base",
+     "//ui/base:test_support",
++    "//printing",
++    "//printing/backend",
++    "//components/crash/core/app",
++    "//components/crash/core/common",
+   ]
+   data_deps = [ "//ui/resources:ui_test_pak_data" ]
+ }
+diff --git a/ui/haiku_native/haiku_m3_unittest.cc b/ui/haiku_native/haiku_m3_unittest.cc
+index a49f155ece2..cb6b9688cbb 100644
+--- a/ui/haiku_native/haiku_m3_unittest.cc
++++ b/ui/haiku_native/haiku_m3_unittest.cc
+@@ -174,7 +174,7 @@ TEST(HaikuM3Test, DropMimeKind) {
+ 
+ TEST(HaikuM3Test, AbiVersion4Layout) {
+   EXPECT_EQ(4, HN_WINDOW_API_VERSION);
+-  EXPECT_EQ(9, HN_API_VERSION);
++  EXPECT_EQ(10, HN_API_VERSION);
+   EXPECT_GT(offsetof(hn_window_api, screen_watch),
+             offsetof(hn_window_api, window_create_ex));
+   EXPECT_GT(offsetof(hn_window_event, ime_opcode),
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index 3314a0263a0..3a82c823040 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -36,7 +36,7 @@ extern "C" {
+  * older library keeps the older services working. Do not ask get_api() for
+  * HN_API_VERSION from Chromium's Load(): an older shim would return NULL and
+  * Wayland file panels would break. The native platform checks hn_has_window(). */
+-#define HN_API_VERSION 9
++#define HN_API_VERSION 10
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -635,6 +635,33 @@ static inline void hn_window_style(uint32_t kind, int parent_is_normal,
+     *flags |= HN_FLAG_AVOID_FRONT;
+ }
+ 
++
++/* Version 10: Native printing via BPrintJob and Haiku printer settings. */
++typedef struct hn_printer_info {
++  char name[128];
++  char driver[128];
++  char description[256];
++  int32_t is_default;
++  int32_t state; /* 0 = ready, 1 = busy/other */
++} hn_printer_info;
++
++typedef struct hn_print_settings {
++  char printer_name[128];
++  int32_t paper_width_pt;      /* PaperRect width in 1/72" points */
++  int32_t paper_height_pt;     /* PaperRect height in 1/72" points */
++  int32_t printable_x_pt;      /* PrintableRect left in points */
++  int32_t printable_y_pt;      /* PrintableRect top in points */
++  int32_t printable_width_pt;  /* PrintableRect width in points */
++  int32_t printable_height_pt; /* PrintableRect height in points */
++  int32_t x_dpi;
++  int32_t y_dpi;
++  int32_t first_page;          /* 1-based */
++  int32_t last_page;           /* 1-based, 0 or INT32_MAX = all */
++  int32_t color;               /* 1 = color, 0 = monochrome */
++} hn_print_settings;
++
++typedef struct hn_print_job hn_print_job;
++
+ typedef struct hn_api {
+   uint32_t struct_size;
+   uint32_t version;
+@@ -797,6 +824,33 @@ typedef struct hn_api {
+    * Returns 0 on success, -1 on failure. Free via screen_capture_free. */
+   int (*screen_capture)(int draw_cursor, hn_screen_frame* out);
+   void (*screen_capture_free)(hn_screen_frame* frame);
++  /* Version 10: Native Haiku printing via BPrintJob.
++   * print_list_printers enumerates configured Haiku printers and writes the
++   * active/default printer name into |default_out| (empty if none).
++   * Returns number of printers written (>= 0), or -1 on error. */
++  int32_t (*print_list_printers)(hn_printer_info* out,
++                                 int32_t max_count,
++                                 char* default_out,
++                                 int32_t default_cap);
++  hn_print_job* (*print_job_create)(const char* job_name);
++  /* Configures the print job. If |show_dialog| != 0, shows Haiku's native
++   * BPrintJob ConfigPage/ConfigJob dialogs (only when be_app and print_server
++   * are ready and at least one printer is configured).
++   * Returns 0 on success, -1 if canceled, -2 if no printer/unavailable. */
++  int32_t (*print_job_config)(hn_print_job* job,
++                              int32_t show_dialog,
++                              hn_print_settings* out_settings);
++  /* Begins spooling. Returns 0 on success, -1 on error, -2 if unavailable. */
++  int32_t (*print_job_begin)(hn_print_job* job);
++  /* Spools one BGRA32 page into BPrintJob via offscreen BBitmap + BView. */
++  int32_t (*print_job_spool_page_bgra)(hn_print_job* job,
++                                       const uint8_t* bgra,
++                                       int32_t width,
++                                       int32_t height,
++                                       int32_t stride);
++  int32_t (*print_job_commit)(hn_print_job* job);
++  void (*print_job_cancel)(hn_print_job* job);
++  void (*print_job_destroy)(hn_print_job* job);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -989,6 +1043,21 @@ static inline int hn_has_screen_capture(const hn_api* api) {
+          api->screen_capture_free != NULL;
+ }
+ 
++/* 1 if |api| has the version-10 printing members. */
++static inline int hn_has_printing(const hn_api* api) {
++  return api != NULL && api->version >= 10 &&
++         api->struct_size >= offsetof(hn_api, print_job_destroy) +
++                                 sizeof(api->print_job_destroy) &&
++         api->print_list_printers != NULL &&
++         api->print_job_create != NULL &&
++         api->print_job_config != NULL &&
++         api->print_job_begin != NULL &&
++         api->print_job_spool_page_bgra != NULL &&
++         api->print_job_commit != NULL &&
++         api->print_job_cancel != NULL &&
++         api->print_job_destroy != NULL;
++}
++
+ /* The only exported symbol. Returns NULL if |requested_version| is newer than
+  * the library; otherwise the library's table, whose |version| may be newer. */
+ typedef const hn_api* (*hn_get_api_fn)(uint32_t requested_version);
+diff --git a/ui/haiku_native/haiku_popup_unittest.cc b/ui/haiku_native/haiku_popup_unittest.cc
+index 6b4c2eff14c..3e15952acf0 100644
+--- a/ui/haiku_native/haiku_popup_unittest.cc
++++ b/ui/haiku_native/haiku_popup_unittest.cc
+@@ -134,7 +134,7 @@ TEST(HaikuPopupTest, OutsidePressDismissesCaptureUnlessClickIsOnSubmenu) {
+ 
+ TEST(HaikuPopupTest, WindowApiAndFileRequestStayBackwardCompatible) {
+   EXPECT_EQ(4, HN_WINDOW_API_VERSION);
+-  EXPECT_EQ(9, HN_API_VERSION);
++  EXPECT_EQ(10, HN_API_VERSION);
+   // A v1 request ends at parent_hint. parent_widget sits after that, so an
+   // old struct_size does not cover the new field.
+   hn_file_request request = {};
+diff --git a/ui/haiku_native/haiku_v10_crashpad_unittest.cc b/ui/haiku_native/haiku_v10_crashpad_unittest.cc
+new file mode 100644
+index 00000000000..15ba2127a01
+--- /dev/null
++++ b/ui/haiku_native/haiku_v10_crashpad_unittest.cc
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "components/crash/core/app/crash_reporter_client.h"
++#include "components/crash/core/app/crashpad.h"
++#include "components/crash/core/common/crash_buildflags.h"
++#include "components/crash/core/common/crash_key.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace {
++
++class TestCrashReporterClient : public crash_reporter::CrashReporterClient {
++ public:
++  explicit TestCrashReporterClient(base::FilePath dir) : dir_(std::move(dir)) {}
++  bool GetCrashDumpLocation(base::FilePath* crash_dir) override {
++    *crash_dir = dir_;
++    return true;
++  }
++
++ private:
++  base::FilePath dir_;
++};
++
++
++TEST(HaikuV10CrashpadTest, CrashpadAnnotationsEnabled) {
++  EXPECT_TRUE(BUILDFLAG(USE_CRASHPAD_ANNOTATION));
++  EXPECT_FALSE(BUILDFLAG(USE_CRASH_KEY_STUBS));
++
++  crash_reporter::InitializeCrashKeysForTesting();
++  static crash_reporter::CrashKeyString<64> kTestKey("haiku-test-key");
++  kTestKey.Set("haiku-stage7-5-ok");
++  EXPECT_EQ("haiku-stage7-5-ok",
++            crash_reporter::GetCrashKeyValue("haiku-test-key"));
++}
++
++TEST(HaikuV10CrashpadTest, InitializeDumpWithoutCrashingWritesValidMinidump) {
++  base::ScopedTempDir temp_dir;
++  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
++  static TestCrashReporterClient* client = nullptr;
++  client = new TestCrashReporterClient(temp_dir.GetPath());
++  crash_reporter::SetCrashReporterClient(client);
++
++  base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  cmd->AppendSwitchPath("crash-dumps-dir", temp_dir.GetPath());
++
++  crash_reporter::InitializeCrashKeysForTesting();
++  static crash_reporter::CrashKeyString<64> kDumpKey("haiku-dump-marker");
++  kDumpKey.Set("stage75-minidump-marker");
++
++  ASSERT_TRUE(crash_reporter::InitializeCrashpad(true, "test"));
++  auto db_path = crash_reporter::GetCrashpadDatabasePath();
++  ASSERT_TRUE(db_path.has_value());
++  EXPECT_EQ(temp_dir.GetPath(), *db_path);
++
++  crash_reporter::DumpWithoutCrashing();
++
++  std::vector<crash_reporter::Report> reports;
++  crash_reporter::GetReports(&reports);
++  ASSERT_GE(reports.size(), 1u);
++
++  // Locate the written .dmp file under pending/ and verify MDMP header &
++  // embedded crash-key annotation string.
++  base::FilePath pending_dir = temp_dir.GetPath().Append("pending");
++  base::FileEnumerator enumerator(pending_dir, false,
++                                  base::FileEnumerator::FILES, "*.dmp");
++  base::FilePath dmp_file = enumerator.Next();
++  ASSERT_FALSE(dmp_file.empty());
++
++  std::string contents;
++  ASSERT_TRUE(base::ReadFileToString(dmp_file, &contents));
++  ASSERT_GE(contents.size(), 32u);
++  EXPECT_EQ("MDMP", contents.substr(0, 4));
++  EXPECT_NE(std::string::npos, contents.find("stage75-minidump-marker"));
++  EXPECT_NE(std::string::npos, contents.find("haiku-os"));
++
++  crash_reporter::DestroyCrashpadClient();
++}
++
++}  // namespace
+diff --git a/ui/haiku_native/haiku_v10_printing_unittest.cc b/ui/haiku_native/haiku_v10_printing_unittest.cc
+new file mode 100644
+index 00000000000..92ce3993940
+--- /dev/null
++++ b/ui/haiku_native/haiku_v10_printing_unittest.cc
+@@ -0,0 +1,289 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <stdint.h>
++#include <string.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/compiler_specific.h"
++#include "base/functional/bind.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/test/bind.h"
++#include "printing/backend/print_backend.h"
++#include "printing/metafile.h"
++#include "printing/mojom/print.mojom.h"
++#include "printing/print_settings.h"
++#include "printing/printing_context.h"
++#include "printing/printing_context_haiku.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "ui/haiku_native/haiku_native_api.h"
++
++struct hn_print_job {
++  std::string name;
++};
++
++namespace {
++
++struct FakePrintState {
++  std::vector<hn_printer_info> printers;
++  std::string default_printer;
++  int32_t config_dialog_rc = 0;
++  int32_t begin_rc = 0;
++  int32_t spool_rc = 0;
++  int32_t commit_rc = 0;
++  int spooled_pages = 0;
++  int commits = 0;
++  int cancels = 0;
++};
++
++FakePrintState* g_state = nullptr;
++
++int32_t FakeListPrinters(hn_printer_info* out,
++                         int32_t max_count,
++                         char* default_out,
++                         int32_t default_cap) {
++  if (default_out && default_cap > 0) {
++    size_t len = std::min(g_state->default_printer.size(),
++                          static_cast<size_t>(default_cap - 1));
++    UNSAFE_TODO(memcpy(default_out, g_state->default_printer.data(), len));
++    UNSAFE_TODO(default_out[len]) = '\0';
++  }
++  int32_t n = static_cast<int32_t>(g_state->printers.size());
++  if (out && max_count > 0) {
++    int32_t copy = std::min(n, max_count);
++    for (int32_t i = 0; i < copy; ++i) {
++      UNSAFE_TODO(out[i]) = g_state->printers[i];
++    }
++  }
++  return n;
++}
++
++hn_print_job* FakeJobCreate(const char* job_name) {
++  auto* j = new hn_print_job();
++  j->name = job_name ? job_name : "";
++  return j;
++}
++
++int32_t FakeJobConfig(hn_print_job* job,
++                      int32_t show_dialog,
++                      hn_print_settings* out) {
++  if (out) {
++    UNSAFE_TODO(memset(out, 0, sizeof(*out)));
++    if (!g_state->default_printer.empty()) {
++      size_t len = std::min(g_state->default_printer.size(),
++                            sizeof(out->printer_name) - 1);
++      UNSAFE_TODO(
++          memcpy(out->printer_name, g_state->default_printer.data(), len));
++    }
++    out->paper_width_pt = 612;
++    out->paper_height_pt = 792;
++    out->printable_x_pt = 18;
++    out->printable_y_pt = 18;
++    out->printable_width_pt = 576;
++    out->printable_height_pt = 756;
++    out->x_dpi = 300;
++    out->y_dpi = 300;
++    out->first_page = 1;
++    out->last_page = 10;
++    out->color = 1;
++  }
++  if (show_dialog) {
++    return g_state->config_dialog_rc;
++  }
++  return g_state->printers.empty() ? -2 : 0;
++}
++
++int32_t FakeJobBegin(hn_print_job* job) {
++  return g_state->begin_rc;
++}
++
++int32_t FakeJobSpool(hn_print_job* job,
++                     const uint8_t* bgra,
++                     int32_t width,
++                     int32_t height,
++                     int32_t stride) {
++  if (g_state->spool_rc == 0) {
++    g_state->spooled_pages++;
++  }
++  return g_state->spool_rc;
++}
++
++int32_t FakeJobCommit(hn_print_job* job) {
++  if (g_state->commit_rc == 0) {
++    g_state->commits++;
++  }
++  return g_state->commit_rc;
++}
++
++void FakeJobCancel(hn_print_job* job) {
++  g_state->cancels++;
++}
++
++void FakeJobDestroy(hn_print_job* job) {
++  delete job;
++}
++
++class FakeMetafile : public printing::MetafilePlayer {
++ public:
++  explicit FakeMetafile(std::vector<char> data) : data_(std::move(data)) {}
++  bool GetDataAsVector(std::vector<char>* buffer) const override {
++    *buffer = data_;
++    return true;
++  }
++  base::MappedReadOnlyRegion GetDataAsSharedMemoryRegion() const override {
++    return {};
++  }
++  bool ShouldCopySharedMemoryRegionData() const override { return false; }
++  printing::mojom::MetafileDataType GetDataType() const override {
++    return printing::mojom::MetafileDataType::kPDF;
++  }
++  bool SaveTo(base::File* file) const override { return false; }
++
++ private:
++  std::vector<char> data_;
++};
++
++class DummyDelegate : public printing::PrintingContext::Delegate {
++ public:
++  gfx::NativeView GetParentView() override { return gfx::NativeView(); }
++  std::string GetAppLocale() override { return "en-US"; }
++};
++
++class HaikuV10PrintingTest : public testing::Test {
++ protected:
++  void SetUp() override {
++    state_ = std::make_unique<FakePrintState>();
++    g_state = state_.get();
++    UNSAFE_TODO(memset(&api_, 0, sizeof(api_)));
++    api_.struct_size = sizeof(hn_api);
++    api_.version = 10;
++    api_.print_list_printers = &FakeListPrinters;
++    api_.print_job_create = &FakeJobCreate;
++    api_.print_job_config = &FakeJobConfig;
++    api_.print_job_begin = &FakeJobBegin;
++    api_.print_job_spool_page_bgra = &FakeJobSpool;
++    api_.print_job_commit = &FakeJobCommit;
++    api_.print_job_cancel = &FakeJobCancel;
++    api_.print_job_destroy = &FakeJobDestroy;
++    haiku_native::SetApiForTesting(&api_);
++  }
++
++  void TearDown() override {
++    printing::PrintingContextHaiku::SetPdfRendererCallback({});
++    haiku_native::SetApiForTesting(nullptr);
++    g_state = nullptr;
++  }
++
++  std::unique_ptr<FakePrintState> state_;
++  hn_api api_;
++};
++
++TEST_F(HaikuV10PrintingTest, CapabilityCheckVersionGate) {
++  EXPECT_EQ(1, hn_has_printing(&api_));
++  hn_api v9 = api_;
++  v9.version = 9;
++  EXPECT_EQ(0, hn_has_printing(&v9));
++}
++
++TEST_F(HaikuV10PrintingTest, PrintBackendNoPrintersIsSafe) {
++  auto backend = printing::PrintBackend::CreateInstance("en-US");
++  printing::PrinterList list;
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess,
++            backend->EnumeratePrinters(list));
++  EXPECT_TRUE(list.empty());
++
++  std::string def;
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess,
++            backend->GetDefaultPrinterName(def));
++  EXPECT_TRUE(def.empty());
++  EXPECT_FALSE(backend->IsValidPrinter("Preview"));
++}
++
++TEST_F(HaikuV10PrintingTest, PrintBackendEnumeratesConfiguredPrinters) {
++  hn_printer_info p = {};
++  UNSAFE_TODO(strcpy(p.name, "Preview"));
++  UNSAFE_TODO(strcpy(p.driver, "Preview"));
++  UNSAFE_TODO(strcpy(p.description, "Preview (Local)"));
++  p.is_default = 1;
++  p.state = 0;
++  state_->printers.push_back(p);
++  state_->default_printer = "Preview";
++
++  auto backend = printing::PrintBackend::CreateInstance("en-US");
++  printing::PrinterList list;
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess,
++            backend->EnumeratePrinters(list));
++  ASSERT_EQ(1u, list.size());
++  EXPECT_EQ("Preview", list[0].printer_name);
++  EXPECT_EQ("Preview", list[0].options["driver"]);
++
++  std::string def;
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess,
++            backend->GetDefaultPrinterName(def));
++  EXPECT_EQ("Preview", def);
++  EXPECT_TRUE(backend->IsValidPrinter("Preview"));
++
++  printing::PrinterSemanticCapsAndDefaults caps;
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess,
++            backend->GetPrinterSemanticCapsAndDefaults("Preview", &caps));
++  EXPECT_FALSE(caps.papers.empty());
++}
++
++TEST_F(HaikuV10PrintingTest, PrintingContextDialogCancelAndNoPrinter) {
++  DummyDelegate delegate;
++  auto ctx = printing::PrintingContext::Create(
++      &delegate, printing::PrintingContext::OutOfProcessBehavior::kDisabled);
++
++  state_->config_dialog_rc = -1;  // User canceled
++  printing::mojom::ResultCode rc = printing::mojom::ResultCode::kSuccess;
++  ctx->AskUserForSettings(
++      1, false, false,
++      base::BindLambdaForTesting([&](printing::mojom::ResultCode r) { rc = r; }));
++  EXPECT_EQ(printing::mojom::ResultCode::kCanceled, rc);
++
++  state_->config_dialog_rc = -2;  // No printer / unavailable
++  ctx->AskUserForSettings(
++      1, false, false,
++      base::BindLambdaForTesting([&](printing::mojom::ResultCode r) { rc = r; }));
++  EXPECT_EQ(printing::mojom::ResultCode::kFailed, rc);
++}
++
++TEST_F(HaikuV10PrintingTest, PrintingContextSpoolsRenderedPages) {
++  hn_printer_info p = {};
++  UNSAFE_TODO(strcpy(p.name, "Preview"));
++  p.is_default = 1;
++  state_->printers.push_back(p);
++  state_->default_printer = "Preview";
++
++  printing::PrintingContextHaiku::SetPdfRendererCallback(base::BindRepeating(
++      [](base::span<const uint8_t> pdf_data, int page_index, int dpi_x,
++         int dpi_y, std::vector<uint8_t>* out_bgra, int* out_width,
++         int* out_height, int* out_page_count) -> bool {
++        if (out_page_count) *out_page_count = 2;
++        *out_width = 4;
++        *out_height = 4;
++        out_bgra->assign(4 * 4 * 4, 0xFF);
++        return true;
++      }));
++
++  DummyDelegate delegate;
++  auto ctx = printing::PrintingContext::Create(
++      &delegate, printing::PrintingContext::OutOfProcessBehavior::kDisabled);
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess, ctx->UseDefaultSettings());
++  printing::PrintSettings settings = ctx->settings();
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess, ctx->NewDocument(u"Doc"));
++
++  FakeMetafile mf({0x25, 0x50, 0x44, 0x46});  // "%PDF"
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess,
++            ctx->PrintDocument(mf, settings, 2));
++  EXPECT_EQ(2, state_->spooled_pages);
++  EXPECT_EQ(1, state_->commits);
++  EXPECT_EQ(printing::mojom::ResultCode::kSuccess, ctx->DocumentDone());
++}
++
++}  // namespace
+-- 
+2.53.0
+

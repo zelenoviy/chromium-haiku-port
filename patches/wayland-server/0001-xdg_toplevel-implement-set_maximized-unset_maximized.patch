@@ -1,0 +1,83 @@
+From 902b9ec8190e768516c689f9bc416c483dbcb99f Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Fri, 11 Dec 2026 06:22:15 +0700
+Subject: [PATCH 1/3] xdg_toplevel: implement set_maximized/unset_maximized and
+ set_minimized
+
+set_maximized zooms the BWindow with BWindow::Zoom() (screen minus Deskbar,
+size limits honoured) and reports the maximized state in the configure;
+unset_maximized restores the saved frame. set_minimized calls Minimize(true).
+Chromium relied on these being ignored before: maximize and minimize from
+its own UI did nothing.
+---
+ HaikuXdgToplevel.cpp | 33 +++++++++++++++++++++++++++++++++
+ HaikuXdgToplevel.h   |  1 +
+ 2 files changed, 34 insertions(+)
+
+diff --git a/HaikuXdgToplevel.cpp b/HaikuXdgToplevel.cpp
+index fc750e7..749ed86 100644
+--- a/HaikuXdgToplevel.cpp
++++ b/HaikuXdgToplevel.cpp
+@@ -223,10 +223,41 @@ void HaikuXdgToplevel::HandleSetMinSize(int32_t width, int32_t height)
+ 
+ void HaikuXdgToplevel::HandleSetMaximized()
+ {
++	if (fState.maximized) return;
++	fState.maximized = true;
++	if (fState.fullscreen) {
++		// The state is reported on the next configure; the window stays fullscreen until that mode is left.
++		DoSendConfigure();
++		XdgSurface()->SendConfigure(XdgSurface()->NextSerial());
++		return;
++	}
++	fSizeChanged = true;
++	fSavedMaxPos = fWindow->Frame();
++	// BWindow::Zoom() picks the screen area minus the Deskbar (and honours the size limits).
++	fWindow->Zoom();
++	BRect frame = fWindow->Frame();
++	fWidth = (int32_t)frame.Width() + 1;
++	fHeight = (int32_t)frame.Height() + 1;
++	DoSendConfigure();
++	XdgSurface()->SendConfigure(XdgSurface()->NextSerial());
+ }
+ 
+ void HaikuXdgToplevel::HandleUnsetMaximized()
+ {
++	if (!fState.maximized) return;
++	fState.maximized = false;
++	if (fState.fullscreen) {
++		DoSendConfigure();
++		XdgSurface()->SendConfigure(XdgSurface()->NextSerial());
++		return;
++	}
++	fSizeChanged = true;
++	fWindow->MoveTo(fSavedMaxPos.LeftTop());
++	fWindow->ResizeTo(fSavedMaxPos.Width(), fSavedMaxPos.Height());
++	fWidth = (int32_t)fSavedMaxPos.Width() + 1;
++	fHeight = (int32_t)fSavedMaxPos.Height() + 1;
++	DoSendConfigure();
++	XdgSurface()->SendConfigure(XdgSurface()->NextSerial());
+ }
+ 
+ void HaikuXdgToplevel::HandleSetFullscreen(struct wl_resource *output)
+@@ -259,6 +290,8 @@ void HaikuXdgToplevel::HandleUnsetFullscreen()
+ 
+ void HaikuXdgToplevel::HandleSetMinimized()
+ {
++	// There is no "unminimize" request: the user restores the window from the Deskbar.
++	fWindow->Minimize(true);
+ }
+ 
+ 
+diff --git a/HaikuXdgToplevel.h b/HaikuXdgToplevel.h
+index e98d83d..cd8c58f 100644
+--- a/HaikuXdgToplevel.h
++++ b/HaikuXdgToplevel.h
+@@ -23,6 +23,7 @@ private:
+ 	int32_t fWidth = 0;
+ 	int32_t fHeight = 0;
+ 	BRect fSavedPos;
++	BRect fSavedMaxPos;
+ 	union {
+ 		struct {
+ 			uint32_t maximized: 1;
