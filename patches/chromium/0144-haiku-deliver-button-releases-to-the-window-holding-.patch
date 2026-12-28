@@ -1,0 +1,155 @@
+From be7d5ae6403eddaa094061fe11798859119d0d13 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 29 Dec 2026 05:58:16 +0700
+Subject: [PATCH] haiku: deliver button releases to the window holding
+ capture
+
+A menu can open on mouse-down in its parent window and take capture while
+the button is still held. Haiku then delivers the B_MOUSE_UP to the parent
+window, where the press happened, and not to the capturing menu. The menu
+widget therefore kept is_mouse_button_pressed_ set, treated the next hover
+move as a drag and left a stale active_mouse_view_tracker_, which hit a
+DCHECK on the next mouse press on items that are buttons inside the menu.
+
+HaikuWindowManager::Dispatch now redirects such a release to the capturing
+window, translated to its coordinates, and drops the duplicate B_MOUSE_UP
+that Haiku can also deliver to the capturing window itself, matched by
+(when_us, changed_buttons). Add the unit test
+ReleaseOnParentRedirectsToCapturingMenuAndDedups.
+---
+ ui/haiku_native/haiku_m4b_unittest.cc   | 48 +++++++++++++++++++++++++
+ ui/ozone/platform/haiku/haiku_window.cc | 31 ++++++++++++++++
+ ui/ozone/platform/haiku/haiku_window.h  |  2 ++
+ 3 files changed, 81 insertions(+)
+
+diff --git a/ui/haiku_native/haiku_m4b_unittest.cc b/ui/haiku_native/haiku_m4b_unittest.cc
+index 047d9e3350..59c8e0574e 100644
+--- a/ui/haiku_native/haiku_m4b_unittest.cc
++++ b/ui/haiku_native/haiku_m4b_unittest.cc
+@@ -43,6 +43,7 @@ class RecordDelegate : public PlatformWindowDelegate {
+       last_flags = event->flags();
+       last_changed = event->AsMouseEvent()->changed_button_flags();
+       last_mouse_type = event->type();
++      last_mouse_location = event->AsMouseEvent()->location();
+     }
+   }
+   void OnCloseRequest() override {}
+@@ -72,6 +73,7 @@ class RecordDelegate : public PlatformWindowDelegate {
+   int last_flags = 0;
+   int last_changed = 0;
+   EventType last_mouse_type = EventType::kUnknown;
++  gfx::Point last_mouse_location;
+ };
+ 
+ int FakeAppStart() {
+@@ -506,6 +508,52 @@ TEST_F(HaikuM4bWindowTest, MinimizeOnlyWhenHaikuMinimizedAndShowResyncs) {
+   EXPECT_EQ(PlatformWindowState::kMinimized, window.GetPlatformWindowState());
+ }
+ 
++TEST_F(HaikuM4bWindowTest, ReleaseOnParentRedirectsToCapturingMenuAndDedups) {
++  UseFakeShim();
++  HaikuWindowManager manager(gfx::Point(), gfx::Size(1920, 1080));
++  RecordDelegate parent_delegate;
++  PlatformWindowInitProperties parent_props;
++  parent_props.bounds = gfx::Rect(0, 110, 1186, 755);
++  HaikuWindow parent(&parent_delegate, std::move(parent_props), &manager);
++  parent.Show(false);
++
++  RecordDelegate menu_delegate;
++  PlatformWindowInitProperties menu_props;
++  menu_props.type = PlatformWindowType::kMenu;
++  menu_props.parent_widget = parent.widget();
++  menu_props.bounds = gfx::Rect(821, 154, 325, 746);
++  HaikuWindow menu(&menu_delegate, std::move(menu_props), &manager);
++  menu.Show(true);
++  menu.SetCapture();
++
++  // B_MOUSE_UP arrives on parent where the menu-opening B_MOUSE_DOWN happened.
++  hn_window_event rel = {};
++  rel.struct_size = sizeof(rel);
++  rel.kind = HN_WINDOW_EVENT_POINTER;
++  rel.window_id = parent.widget();
++  rel.x = 1161;
++  rel.y = 62;
++  rel.buttons = 0;
++  rel.changed_buttons = 1;
++  rel.transit = 0;
++  rel.when_us = 934435509;
++  HaikuWindowManager::OnShimEvent(manager.event_context(), &rel);
++  base::RunLoop().RunUntilIdle();
++
++  EXPECT_EQ(EventType::kUnknown, parent_delegate.last_mouse_type);
++  EXPECT_EQ(EventType::kMouseReleased, menu_delegate.last_mouse_type);
++  EXPECT_EQ(gfx::Point(340, 18), menu_delegate.last_mouse_location);
++
++  // Duplicate B_MOUSE_UP with the same hardware timestamp on menu is dropped.
++  menu_delegate.last_mouse_type = EventType::kUnknown;
++  rel.window_id = menu.widget();
++  rel.x = 340;
++  rel.y = 18;
++  HaikuWindowManager::OnShimEvent(manager.event_context(), &rel);
++  base::RunLoop().RunUntilIdle();
++  EXPECT_EQ(EventType::kUnknown, menu_delegate.last_mouse_type);
++}
++
+ TEST(HaikuPointerButtonDiffTest, MoveBeforeMouseUpDoesNotDropRelease) {
+   int32_t buttons = 0;
+   int32_t drag_buttons = 0;
+diff --git a/ui/ozone/platform/haiku/haiku_window.cc b/ui/ozone/platform/haiku/haiku_window.cc
+index bcfe0429a2..3ab1472f66 100644
+--- a/ui/ozone/platform/haiku/haiku_window.cc
++++ b/ui/ozone/platform/haiku/haiku_window.cc
+@@ -508,6 +508,37 @@ void HaikuWindowManager::Dispatch(
+       return;
+     }
+   }
++  // When a menu opens on mouse-down in its parent window and takes capture
++  // while the button is still held, Widget initializes is_mouse_button_pressed_
++  // from IsMouseButtonDown(). Haiku delivers the subsequent B_MOUSE_UP with
++  // changed_buttons != 0 to the parent window (where the press happened), not
++  // to the capturing menu. Without redirecting that release to the capturing
++  // window, the menu widget stays stuck with is_mouse_button_pressed_ = true
++  // and turns the next hover kMouseMoved into OnMouseDragged ->
++  // UpdateActiveMouseView -> stale active_mouse_view_tracker_ -> DCHECK crash
++  // on the next mouse press. Deduplicate by (when_us, changed_buttons) because
++  // Haiku can also deliver the same B_MOUSE_UP to the capturing window itself.
++  if (event.kind == HN_WINDOW_EVENT_POINTER && event.changed_buttons != 0 &&
++      (event.buttons & event.changed_buttons) == 0 && capture_) {
++    if (event.when_us != 0 &&
++        event.when_us == last_capture_release_when_ &&
++        event.changed_buttons == last_capture_release_buttons_) {
++      return;
++    }
++    last_capture_release_when_ = event.when_us;
++    last_capture_release_buttons_ = event.changed_buttons;
++    if (capture_ != window) {
++      gfx::Point screen(window->GetBoundsInPixels().x() + event.x,
++                        window->GetBoundsInPixels().y() + event.y);
++      hn_window_event redirected = event;
++      redirected.window_id = capture_->widget();
++      redirected.x = screen.x() - capture_->GetBoundsInPixels().x();
++      redirected.y = screen.y() - capture_->GetBoundsInPixels().y();
++      redirected.transit = 1;
++      capture_->OnShimEvent(redirected, text, parts, paths);
++      return;
++    }
++  }
+   // Haiku delivers a press to the window under the pointer. A menu holds
+   // Chromium capture, but the press on the parent never reaches the menu, so
+   // MenuController would not see it. Drop capture first (MenuHost closes the
+diff --git a/ui/ozone/platform/haiku/haiku_window.h b/ui/ozone/platform/haiku/haiku_window.h
+index acb8d8a426..5287b270cb 100644
+--- a/ui/ozone/platform/haiku/haiku_window.h
++++ b/ui/ozone/platform/haiku/haiku_window.h
+@@ -129,6 +129,8 @@ class HaikuWindowManager {
+   // top, and an activated window is raised to the top.
+   std::vector<gfx::AcceleratedWidget> stacking_;
+   raw_ptr<HaikuWindow> capture_ = nullptr;
++  int64_t last_capture_release_when_ = 0;
++  int32_t last_capture_release_buttons_ = 0;
+   HaikuPopupGraph popups_;
+   gfx::AcceleratedWidget active_widget_ = gfx::kNullAcceleratedWidget;
+   EventTarget event_target_;
+-- 
+2.98.0
+

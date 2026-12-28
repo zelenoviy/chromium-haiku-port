@@ -1,0 +1,779 @@
+From caa0af7d8cf1a6d07a7dccd1dd6f300b69a15cb3 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 29 Dec 2026 05:58:01 +0700
+Subject: [PATCH] haiku: stage 10 packaging and desktop integration
+
+Extend the executable RPATH to $ORIGIN/lib:$ORIGIN:/boot/system/lib and emit
+DT_RPATH (--disable-new-dtags), so Chromium finds its bundled libraries and
+the system libraries without LIBRARY_PATH.
+
+Add default browser and URL/file handler support through the Haiku MIME
+database, deliver URLs and files opened from Tracker, open or a second
+launch (B_REFS_RECEIVED / B_ARGV_RECEIVED) to the browser (native shim API
+v13), create web app shortcuts as Haiku files, and pass the notification
+origin URL to the click helper so a click still opens the page after the
+browser that showed the notification has exited.
+---
+ build/config/haiku/BUILD.gn                   |  12 +-
+ chrome/browser/BUILD.gn                       |   2 +
+ chrome/browser/chrome_browser_main.cc         |   7 +
+ chrome/browser/haiku_open_url.cc              |  76 ++++++++
+ chrome/browser/haiku_open_url.h               |  14 ++
+ .../notifications/haiku_notification_data.cc  |   7 +
+ .../notifications/haiku_notification_data.h   |   2 +
+ .../notification_platform_bridge_haiku.cc     |   5 +-
+ chrome/browser/shell_integration_haiku.cc     |  88 +++++++--
+ .../shortcuts/shortcut_creator_haiku.cc       | 101 ++++++++++-
+ chrome/browser/web_applications/BUILD.gn      |   4 +-
+ .../os_integration/web_app_shortcut_haiku.cc  | 168 ++++++++++++++++++
+ ui/haiku_native/haiku_native_api.h            |  30 +++-
+ 13 files changed, 488 insertions(+), 28 deletions(-)
+ create mode 100644 chrome/browser/haiku_open_url.cc
+ create mode 100644 chrome/browser/haiku_open_url.h
+ create mode 100644 chrome/browser/web_applications/os_integration/web_app_shortcut_haiku.cc
+
+diff --git a/build/config/haiku/BUILD.gn b/build/config/haiku/BUILD.gn
+index bcd253544f..2fe5e5a533 100644
+--- a/build/config/haiku/BUILD.gn
++++ b/build/config/haiku/BUILD.gn
+@@ -38,8 +38,16 @@ config("executable_config") {
+   # chrome ships its own Wayland set (libwayland-client/-cursor/-egl/-server
+   # and the in-process Wayland server wayland-server-inproc.so) in lib/ next
+   # to the binary; the Haiku runtime_loader expands $ORIGIN in DT_RPATH.
+-  # Want to pass "\$". GN will re-escape as required for ninja.
+-  ldflags = [ "-Wl,-rpath=\$ORIGIN/lib" ]
++  # --disable-new-dtags emits DT_RPATH rather than DT_RUNPATH. Haiku searches
++  # RPATH/RUNPATH before LIBRARY_PATH, but a set LIBRARY_PATH *replaces* the
++  # default search list (%A/lib:/boot/system/lib). Putting /boot/system/lib
++  # after the $ORIGIN entries lets chrome find libfontconfig.so.1 even when
++  # LIBRARY_PATH is empty or incomplete. Want to pass "\$". GN will re-escape
++  # as required for ninja.
++  ldflags = [
++    "-Wl,--disable-new-dtags",
++    "-Wl,-rpath=\$ORIGIN/lib:\$ORIGIN:/boot/system/lib",
++  ]
+ 
+   if (is_component_build) {
+     configs = [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 11d4ee7df4..75da8f4d61 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1902,6 +1902,8 @@ source_set("core") {
+   if (is_haiku) {
+     sources += [
+       "fullscreen_linux.cc",
++      "haiku_open_url.cc",
++      "haiku_open_url.h",
+       "icon_loader_haiku.cc",
+       "platform_util_haiku.cc",
+       "shell_integration_haiku.cc",
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index df8a0d2f85..c5056e58ab 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -42,6 +42,9 @@
+ #include "chrome/browser/first_run/bookmark_importer.h"
+ #include "chrome/browser/first_run/first_run_features.h"
+ #include "chrome/browser/gpu/chrome_browser_main_extra_parts_gpu.h"
++#if BUILDFLAG(IS_HAIKU)
++#include "chrome/browser/haiku_open_url.h"
++#endif
+ #include "chrome/browser/language/url_language_histogram_factory.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/media/router/chrome_media_router_factory.h"
+@@ -1614,6 +1617,10 @@ void ChromeBrowserMainParts::PreProfileInit() {
+         std::make_unique<PlatformAuthPolicyObserver>(local_state);
+   }
+ #endif
++
++#if BUILDFLAG(IS_HAIKU)
++  HaikuOpenUrlStart();
++#endif
+ }
+ 
+ void ChromeBrowserMainParts::CallPostProfileInit(Profile* profile) {
+diff --git a/chrome/browser/haiku_open_url.cc b/chrome/browser/haiku_open_url.cc
+new file mode 100644
+index 0000000000..54daf1502b
+--- /dev/null
++++ b/chrome/browser/haiku_open_url.cc
+@@ -0,0 +1,76 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/haiku_open_url.h"
++
++#include <string>
++
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/location.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "content/public/browser/browser_thread.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/haiku_native/haiku_native.h"
++#include "url/gurl.h"
++
++namespace {
++
++constexpr int kMaxOpenAttempts = 100;
++
++std::string NormalizeOpenSpec(const std::string& spec) {
++  if (!spec.empty() && spec[0] == '/') {
++    return std::string("file://") + spec;
++  }
++  return spec;
++}
++
++void OpenUrlOnUi(const std::string& spec, int attempt) {
++  GURL url(NormalizeOpenSpec(spec));
++  if (!url.is_valid()) {
++    LOG(WARNING) << "Haiku open ignored invalid URL " << spec;
++    return;
++  }
++  BrowserWindowInterface* browser =
++      GetLastActiveBrowserWindowInterfaceWithAnyProfile();
++  if (!browser) {
++    if (attempt < kMaxOpenAttempts) {
++      content::GetUIThreadTaskRunner({})->PostDelayedTask(
++          FROM_HERE, base::BindOnce(&OpenUrlOnUi, spec, attempt + 1),
++          base::Milliseconds(100));
++      return;
++    }
++    LOG(WARNING) << "Haiku open: no browser window for " << spec;
++    return;
++  }
++  NavigateParams params(browser, url, ui::PAGE_TRANSITION_LINK);
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  params.window_action = NavigateParams::WindowAction::kShowWindow;
++  Navigate(&params);
++}
++
++void OnShimOpen(void* /*ctx*/, const char* url) {
++  if (!url || !*url) {
++    return;
++  }
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&OpenUrlOnUi, std::string(url), 0));
++}
++
++}  // namespace
++
++void HaikuOpenUrlStart() {
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_open_url(api)) {
++    return;
++  }
++  // The shim queues B_REFS_RECEIVED / later B_ARGV_RECEIVED until this
++  // handler is registered, then delivers them on the UI thread.
++  api->open_set_handler(&OnShimOpen, nullptr);
++}
+diff --git a/chrome/browser/haiku_open_url.h b/chrome/browser/haiku_open_url.h
+new file mode 100644
+index 0000000000..d026fc3a1c
+--- /dev/null
++++ b/chrome/browser/haiku_open_url.h
+@@ -0,0 +1,14 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HAIKU_OPEN_URL_H_
++#define CHROME_BROWSER_HAIKU_OPEN_URL_H_
++
++// Registers the Haiku native shim open-URL handler so Tracker, `open`, and
++// B_REFS_RECEIVED / B_ARGV_RECEIVED deliver http(s) URLs and HTML files to
++// Chromium's own BApplication. A second launch while Chromium is running
++// opens in the existing instance.
++void HaikuOpenUrlStart();
++
++#endif  // CHROME_BROWSER_HAIKU_OPEN_URL_H_
+diff --git a/chrome/browser/notifications/haiku_notification_data.cc b/chrome/browser/notifications/haiku_notification_data.cc
+index 1013a87ed6..858312a083 100644
+--- a/chrome/browser/notifications/haiku_notification_data.cc
++++ b/chrome/browser/notifications/haiku_notification_data.cc
+@@ -21,6 +21,7 @@
+ #include "ui/gfx/image/image_skia_rep.h"
+ #include "ui/gfx/text_elider.h"
+ #include "ui/message_center/public/cpp/notification.h"
++#include "url/gurl.h"
+ 
+ namespace {
+ 
+@@ -115,6 +116,9 @@ hn_notification HaikuNotificationData::ToC() const {
+   n.type = type;
+   n.progress = progress;
+   n.timeout_us = timeout_us;
++  if (!click_url.empty()) {
++    n.click_url = click_url.c_str();
++  }
+   if (!icon_bgra.empty()) {
+     n.icon_bgra = icon_bgra.data();
+     n.icon_width = icon_width;
+@@ -175,5 +179,8 @@ HaikuNotificationData MakeHaikuNotificationData(
+   data.content = base::UTF16ToUTF8(content);
+ 
+   SetIcon(notification, &data);
++  if (notification.origin_url().is_valid()) {
++    data.click_url = notification.origin_url().spec();
++  }
+   return data;
+ }
+diff --git a/chrome/browser/notifications/haiku_notification_data.h b/chrome/browser/notifications/haiku_notification_data.h
+index 3253c3b307..ac550b5a0a 100644
+--- a/chrome/browser/notifications/haiku_notification_data.h
++++ b/chrome/browser/notifications/haiku_notification_data.h
+@@ -37,6 +37,8 @@ struct HaikuNotificationData {
+   int icon_height = 0;
+   // 0: notification_server's own display time.
+   int64_t timeout_us = 0;
++  // Opened when the notification is clicked after this browser process is gone.
++  std::string click_url;
+ };
+ 
+ // Limits of notification_server's view (the numbers Firefox's Haiku alerts
+diff --git a/chrome/browser/notifications/notification_platform_bridge_haiku.cc b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+index 64ff30b36b..f7fe196c0a 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_haiku.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_haiku.cc
+@@ -163,8 +163,9 @@ void NotificationPlatformBridgeHaiku::OnClick(const std::string& message_id) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   auto it = entries_.find(message_id);
+   if (it == entries_.end() || it->second.in_message_center) {
+-    // From a previous session (the table is in memory, deferred row
+-    // "Notification click after browser restart"), or already closed.
++    // Previous session or already closed: the helper already launched or
++    // activated Chromium and opened the stored origin URL when the original
++    // team was gone. Nothing else to route here.
+     VLOG(1) << "Haiku notification click on unknown " << message_id;
+     return;
+   }
+diff --git a/chrome/browser/shell_integration_haiku.cc b/chrome/browser/shell_integration_haiku.cc
+index 319179cf04..f78d6ffb13 100644
+--- a/chrome/browser/shell_integration_haiku.cc
++++ b/chrome/browser/shell_integration_haiku.cc
+@@ -2,8 +2,8 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include <memory>
+ #include <string>
++#include <string_view>
+ 
+ #include "base/callback_list.h"
+ #include "base/command_line.h"
+@@ -12,33 +12,97 @@
+ #include "base/i18n/file_util_icu.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/shell_integration.h"
+ #include "chrome/browser/shell_integration_linux.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "content/public/browser/browser_thread.h"
++#include "ui/haiku_native/haiku_native.h"
+ #include "url/gurl.h"
+ 
+-// Haiku: default browser / URL handler registration is postponed (native way:
+-// the application's supported types and the preferred application of the
+-// "Preferred Applications" preflet; docs/deferred.md "Default browser and URL
+-// handler registration"). Chrome sees "state unknown, cannot set", so the
+-// settings page does not offer the button.
++// Haiku: default browser / URL handler registration uses the MIME database
++// (preferred application of text/html and the Be URL types). The application
++// resources in native-shim/app.rdef list the supported types so Tracker and
++// `open` can launch Chromium.
+ namespace shell_integration {
++namespace {
++
++constexpr char kChromiumSignature[] = "application/x-vnd.Chromium";
++
++const char* MimeForScheme(std::string_view scheme) {
++  if (scheme == "https") {
++    return "application/x-vnd.Be.URL.https";
++  }
++  if (scheme == "http") {
++    return "application/x-vnd.Be.URL.http";
++  }
++  return nullptr;
++}
++
++bool SignatureIsChromium(const char* signature) {
++  return signature && base::EqualsCaseInsensitiveASCII(signature,
++                                                       kChromiumSignature);
++}
++
++DefaultWebClientState StateForMime(const char* mime) {
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_open_url(api) || !mime) {
++    return UNKNOWN_DEFAULT;
++  }
++  char signature[256];
++  if (api->mime_preferred_app(mime, signature, sizeof(signature)) != 0) {
++    return UNKNOWN_DEFAULT;
++  }
++  return SignatureIsChromium(signature) ? IS_DEFAULT : NOT_DEFAULT;
++}
++
++bool SetPreferred(const char* mime) {
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_open_url(api) || !mime) {
++    return false;
++  }
++  return api->mime_set_preferred_app(mime, kChromiumSignature) == 0;
++}
++
++}  // namespace
+ 
+ bool SetAsDefaultBrowser() {
+-  return false;
++  bool ok = SetPreferred("text/html");
++  ok = SetPreferred("application/xhtml+xml") && ok;
++  ok = SetPreferred("application/x-vnd.Be.URL.http") && ok;
++  ok = SetPreferred("application/x-vnd.Be.URL.https") && ok;
++  return ok;
+ }
+ 
+ bool SetAsDefaultClientForScheme(const std::string& scheme) {
+-  return false;
++  const char* mime = MimeForScheme(scheme);
++  return mime ? SetPreferred(mime) : false;
+ }
+ 
+ std::u16string GetApplicationNameForScheme(const GURL& url) {
+-  return std::u16string();
++  const char* mime = MimeForScheme(url.scheme());
++  const hn_api* api = haiku_native::GetApi();
++  if (!hn_has_open_url(api) || !mime) {
++    return std::u16string();
++  }
++  char signature[256];
++  if (api->mime_preferred_app(mime, signature, sizeof(signature)) != 0) {
++    return std::u16string();
++  }
++  return base::UTF8ToUTF16(std::string(signature));
+ }
+ 
+ DefaultWebClientState GetDefaultBrowser() {
+-  return UNKNOWN_DEFAULT;
++  const DefaultWebClientState html = StateForMime("text/html");
++  const DefaultWebClientState https =
++      StateForMime("application/x-vnd.Be.URL.https");
++  if (html == IS_DEFAULT && https == IS_DEFAULT) {
++    return IS_DEFAULT;
++  }
++  if (html == UNKNOWN_DEFAULT && https == UNKNOWN_DEFAULT) {
++    return UNKNOWN_DEFAULT;
++  }
++  return NOT_DEFAULT;
+ }
+ 
+ bool IsFirefoxDefaultBrowser() {
+@@ -46,7 +110,7 @@ bool IsFirefoxDefaultBrowser() {
+ }
+ 
+ DefaultWebClientState IsDefaultClientForScheme(const std::string& scheme) {
+-  return UNKNOWN_DEFAULT;
++  return StateForMime(MimeForScheme(scheme));
+ }
+ 
+ std::string GetDirectLaunchUrlScheme() {
+@@ -57,7 +121,7 @@ namespace internal {
+ 
+ DefaultWebClientSetPermission GetPlatformSpecificDefaultWebClientSetPermission(
+     WebClientSetMethod method) {
+-  return SET_DEFAULT_NOT_ALLOWED;
++  return SET_DEFAULT_UNATTENDED;
+ }
+ 
+ }  // namespace internal
+diff --git a/chrome/browser/shortcuts/shortcut_creator_haiku.cc b/chrome/browser/shortcuts/shortcut_creator_haiku.cc
+index 6519f81c36..8187242660 100644
+--- a/chrome/browser/shortcuts/shortcut_creator_haiku.cc
++++ b/chrome/browser/shortcuts/shortcut_creator_haiku.cc
+@@ -2,23 +2,110 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/shortcuts/shortcut_creator.h"
++
++#include <string>
++#include <vector>
++
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+-#include "base/functional/callback.h"
++#include "base/location.h"
++#include "base/path_service.h"
++#include "base/process/launch.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+-#include "chrome/browser/shortcuts/shortcut_creator.h"
++#include "chrome/common/chrome_paths.h"
++#include "url/gurl.h"
+ 
+ namespace shortcuts {
++namespace {
++
++constexpr char kUrlAttr[] = "CHROMIUM:URL";
++constexpr char kModeAttr[] = "CHROMIUM:APPMODE";
++
++base::FilePath DesktopDir() {
++  base::FilePath desktop;
++  base::PathService::Get(base::DIR_USER_DESKTOP, &desktop);
++  return desktop;
++}
++
++base::FilePath ChromeDir() {
++  base::FilePath exe;
++  base::PathService::Get(base::FILE_EXE, &exe);
++  return exe.DirName();
++}
++
++base::FilePath UniqueDesktopPath(const base::FilePath& desktop,
++                                 const std::string& title) {
++  std::string base = title.empty() ? "Chromium shortcut" : title;
++  for (char& c : base) {
++    if (c == '/' || c == '\\') {
++      c = '_';
++    }
++  }
++  base::FilePath candidate = desktop.Append(base);
++  for (int i = 2; base::PathExists(candidate); ++i) {
++    candidate = desktop.Append(base::StrCat({base, " ", std::to_string(i)}));
++  }
++  return candidate;
++}
++
++bool RunTool(const std::vector<std::string>& argv) {
++  base::LaunchOptions options;
++  options.wait = true;
++  base::Process process = base::LaunchProcess(argv, options);
++  if (!process.IsValid()) {
++    return false;
++  }
++  int exit_code = 1;
++  process.WaitForExit(&exit_code);
++  return exit_code == 0;
++}
++
++ShortcutCreatorResult CreateHaikuDesktopShortcut(
++    const ShortcutMetadata& metadata,
++    base::FilePath* created) {
++  const base::FilePath desktop = DesktopDir();
++  if (desktop.empty() || !base::DirectoryExists(desktop)) {
++    return ShortcutCreatorResult::kError;
++  }
++  const base::FilePath launcher_src =
++      ChromeDir().Append("chromium-webapp-launch");
++  if (!base::PathExists(launcher_src)) {
++    return ShortcutCreatorResult::kError;
++  }
++  const base::FilePath dest =
++      UniqueDesktopPath(desktop, base::UTF16ToUTF8(metadata.shortcut_title));
++  if (!base::CopyFile(launcher_src, dest)) {
++    return ShortcutCreatorResult::kError;
++  }
++  base::SetPosixFilePermissions(dest, 0755);
++  const std::string url = metadata.shortcut_url.spec();
++  if (!RunTool({"/bin/addattr", "-t", "string", kUrlAttr, url, dest.value()})) {
++    base::DeleteFile(dest);
++    return ShortcutCreatorResult::kError;
++  }
++  RunTool({"/bin/addattr", "-t", "string", kModeAttr, "0", dest.value()});
++  RunTool({"/bin/mimeset", "-f", dest.value()});
++  if (created) {
++    *created = dest;
++  }
++  return ShortcutCreatorResult::kSuccess;
++}
++
++}  // namespace
+ 
+-// Haiku: desktop shortcuts need a native way (a Desktop link or a BRoster
+-// launcher); postponed, see docs/deferred.md "Desktop shortcuts and web app OS
+-// integration". The result is reported as an error.
+ void CreateShortcutOnUserDesktop(ShortcutMetadata shortcut_metadata,
+                                  ShortcutCreatorCallback complete) {
++  CHECK(shortcut_metadata.IsValid());
++  base::FilePath created;
++  const ShortcutCreatorResult result =
++      CreateHaikuDesktopShortcut(shortcut_metadata, &created);
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE, base::BindOnce(std::move(complete), base::FilePath(),
+-                                ShortcutCreatorResult::kError));
++      FROM_HERE, base::BindOnce(std::move(complete), created, result));
+ }
+ 
+ scoped_refptr<base::SequencedTaskRunner> GetShortcutsTaskRunner() {
+diff --git a/chrome/browser/web_applications/BUILD.gn b/chrome/browser/web_applications/BUILD.gn
+index 0abc9c9def..c86fde8f0a 100644
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -454,9 +454,7 @@ source_set("web_applications") {
+   }
+ 
+   if (is_haiku) {
+-    # Haiku has no web app OS integration yet (docs/deferred.md "Desktop shortcuts and
+-    # web app OS integration"); upstream's stubs file gives the no-op API.
+-    sources += [ "os_integration/web_app_stubs.cc" ]
++    sources += [ "os_integration/web_app_shortcut_haiku.cc" ]
+   }
+ 
+   if (is_linux) {
+diff --git a/chrome/browser/web_applications/os_integration/web_app_shortcut_haiku.cc b/chrome/browser/web_applications/os_integration/web_app_shortcut_haiku.cc
+new file mode 100644
+index 0000000000..fe1f6f6e98
+--- /dev/null
++++ b/chrome/browser/web_applications/os_integration/web_app_shortcut_haiku.cc
+@@ -0,0 +1,168 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/web_applications/os_integration/web_app_shortcut.h"
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/location.h"
++#include "base/logging.h"
++#include "base/path_service.h"
++#include "base/process/launch.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/task_runner.h"
++#include "chrome/browser/web_applications/os_integration/web_app_file_handler_registration.h"
++#include "chrome/browser/web_applications/web_app_constants.h"
++#include "url/gurl.h"
++
++namespace web_app {
++namespace {
++
++constexpr char kUrlAttr[] = "CHROMIUM:URL";
++constexpr char kModeAttr[] = "CHROMIUM:APPMODE";
++
++bool RunTool(const std::vector<std::string>& argv) {
++  base::LaunchOptions options;
++  options.wait = true;
++  base::Process process = base::LaunchProcess(argv, options);
++  if (!process.IsValid()) {
++    return false;
++  }
++  int exit_code = 1;
++  return process.WaitForExit(&exit_code) && exit_code == 0;
++}
++
++base::FilePath ChromeDir() {
++  base::FilePath exe;
++  base::PathService::Get(base::FILE_EXE, &exe);
++  return exe.DirName();
++}
++
++base::FilePath DesktopDir() {
++  base::FilePath desktop;
++  base::PathService::Get(base::DIR_USER_DESKTOP, &desktop);
++  return desktop;
++}
++
++std::string SafeTitle(const std::u16string& title) {
++  std::string base = base::UTF16ToUTF8(title);
++  if (base.empty()) {
++    base = "Chromium app";
++  }
++  for (char& c : base) {
++    if (c == '/' || c == '\\') {
++      c = '_';
++    }
++  }
++  return base;
++}
++
++base::FilePath ShortcutPath(const ShortcutInfo& info) {
++  return DesktopDir().Append(SafeTitle(info.title));
++}
++
++bool WriteShortcut(const ShortcutInfo& info) {
++  const base::FilePath launcher = ChromeDir().Append("chromium-webapp-launch");
++  if (!base::PathExists(launcher) || DesktopDir().empty()) {
++    return false;
++  }
++  const base::FilePath dest = ShortcutPath(info);
++  if (base::PathExists(dest)) {
++    base::DeleteFile(dest);
++  }
++  if (!base::CopyFile(launcher, dest)) {
++    return false;
++  }
++  base::SetPosixFilePermissions(dest, 0755);
++  const std::string url = info.url.spec();
++  if (!RunTool({"/bin/addattr", "-t", "string", kUrlAttr, url, dest.value()})) {
++    return false;
++  }
++  RunTool({"/bin/addattr", "-t", "string", kModeAttr, "1", dest.value()});
++  RunTool({"/bin/mimeset", "-f", dest.value()});
++  return true;
++}
++
++}  // namespace
++
++bool ShouldRegisterFileHandlersWithOs() {
++  return false;
++}
++
++void RegisterFileHandlersWithOs(const webapps::AppId& app_id,
++                                const std::string& app_name,
++                                const base::FilePath& profile_path,
++                                const apps::FileHandlers& file_handlers,
++                                ResultCallback callback) {
++  std::move(callback).Run(Result::kOk);
++}
++
++void UnregisterFileHandlersWithOs(const webapps::AppId& app_id,
++                                  const base::FilePath& profile_path,
++                                  ResultCallback callback) {
++  std::move(callback).Run(Result::kOk);
++}
++
++namespace internals {
++
++void RegisterRunOnOsLogin(const ShortcutInfo& shortcut_info,
++                          ResultCallback callback) {
++  std::move(callback).Run(Result::kOk);
++}
++
++bool UnregisterRunOnOsLogin(const std::string& app_id,
++                            const base::FilePath& profile_path,
++                            const std::u16string& shortcut_title) {
++  return true;
++}
++
++void CreatePlatformShortcuts(const base::FilePath& web_app_path,
++                             const ShortcutLocations& creation_locations,
++                             ShortcutCreationReason creation_reason,
++                             const ShortcutInfo& shortcut_info,
++                             CreateShortcutsCallback callback) {
++  const bool created =
++      creation_locations.on_desktop ? WriteShortcut(shortcut_info) : true;
++  std::move(callback).Run(created);
++}
++
++void UpdatePlatformShortcuts(
++    const base::FilePath& shortcut_data_path,
++    const std::u16string& old_app_title,
++    std::optional<ShortcutLocations> user_specified_locations,
++    ResultCallback callback,
++    const ShortcutInfo& shortcut_info) {
++  WriteShortcut(shortcut_info);
++  std::move(callback).Run(Result::kOk);
++}
++
++void DeletePlatformShortcuts(const base::FilePath& web_app_path,
++                             const ShortcutInfo& shortcut_info,
++                             scoped_refptr<base::TaskRunner> result_runner,
++                             DeleteShortcutsCallback callback) {
++  const bool deleted = base::DeleteFile(ShortcutPath(shortcut_info));
++  result_runner->PostTask(FROM_HERE,
++                          base::BindOnce(std::move(callback), deleted));
++}
++
++void DeleteAllShortcutsForProfile(const base::FilePath& profile_path) {}
++
++ShortcutLocations GetAppExistingShortCutLocationImpl(
++    const ShortcutInfo& shortcut_info) {
++  ShortcutLocations locations;
++  locations.on_desktop = base::PathExists(ShortcutPath(shortcut_info));
++  return locations;
++}
++
++}  // namespace internals
++
++}  // namespace web_app
+diff --git a/ui/haiku_native/haiku_native_api.h b/ui/haiku_native/haiku_native_api.h
+index c8793e040d..56fbb559c6 100644
+--- a/ui/haiku_native/haiku_native_api.h
++++ b/ui/haiku_native/haiku_native_api.h
+@@ -36,8 +36,9 @@ extern "C" {
+  * older library keeps the older services working. Do not ask get_api() for
+  * HN_API_VERSION from Chromium's Load(): an older shim would return NULL and
+  * Wayland file panels would break. The native platform checks hn_has_window().
+- * Version 12: audio_take_glitch (stage 8.4). */
+-#define HN_API_VERSION 12
++ * Version 12: audio_take_glitch (stage 8.4). Version 13: open URL/file
++ * delivery, MIME preferred-app helpers (stage 10). */
++#define HN_API_VERSION 13
+ #define HN_API_MIN_VERSION 1
+ #define HN_LIBRARY_NAME "libchromium_haiku_native.so"
+ #define HN_ENTRY_POINT "haiku_native_get_api"
+@@ -131,6 +132,9 @@ typedef struct hn_notification {
+   int icon_width;
+   int icon_height;
+   int64_t timeout_us;  /* > 0: own timeout; otherwise the server's default */
++  /* Version 13: URL opened when the notification is clicked after the browser
++   * process that showed it has gone. NULL or empty: launch Chromium only. */
++  const char* click_url;
+ } hn_notification;
+ 
+ enum hn_audio_status {
+@@ -172,6 +176,8 @@ typedef void (*hn_file_done_fn)(void* ctx, const hn_file_result* result);
+ 
+ /* Called on a shim thread when the user clicks a notification. */
+ typedef void (*hn_notify_click_fn)(void* ctx, const char* message_id);
++/* Called with a URL or file:// path from B_REFS_RECEIVED / B_ARGV_RECEIVED. */
++typedef void (*hn_open_url_fn)(void* ctx, const char* url);
+ 
+ /* ---- window group (stage 11.1), reached only through hn_api::window_api ----
+  * Every function below is called on the browser UI thread. The shim takes
+@@ -865,6 +871,17 @@ typedef struct hn_api {
+   void (*audio_take_glitch)(hn_audio_stream* stream,
+                             int64_t* duration_us,
+                             uint32_t* count);
++
++  /* ---- version 13 (stage 10) ----
++   * Delivers URLs and files opened through Tracker, `open`, or a second
++   * launch (B_REFS_RECEIVED / B_ARGV_RECEIVED). |fn| NULL unregisters.
++   * The callback runs on a shim thread. */
++  void (*open_set_handler)(hn_open_url_fn fn, void* ctx);
++  /* Preferred application signature for a MIME type, e.g. "text/html".
++   * Writes a NUL-terminated signature into |out|. Returns 0 on success. */
++  int (*mime_preferred_app)(const char* mime, char* out, size_t out_len);
++  /* Sets the preferred application for |mime| to |signature|. 0 on success. */
++  int (*mime_set_preferred_app)(const char* mime, const char* signature);
+ } hn_api;
+ 
+ /* 1 if |api| has the version-2 keystore member, 0 for an older library. */
+@@ -913,6 +930,15 @@ static inline int hn_has_window(const hn_api* api) {
+          api->window_api != NULL;
+ }
+ 
++/* 1 if |api| has the version-13 open-URL and MIME helpers. */
++static inline int hn_has_open_url(const hn_api* api) {
++  return api != NULL && api->version >= 13 &&
++         api->struct_size >= offsetof(hn_api, mime_set_preferred_app) +
++                                 sizeof(api->mime_set_preferred_app) &&
++         api->open_set_handler != NULL && api->mime_preferred_app != NULL &&
++         api->mime_set_preferred_app != NULL;
++}
++
+ /* 1 if |api| has the version-7 Tracker reveal and file-icon hooks. */
+ static inline int hn_has_desktop_utils(const hn_api* api) {
+   return api != NULL && api->version >= 7 &&
+-- 
+2.98.0
+

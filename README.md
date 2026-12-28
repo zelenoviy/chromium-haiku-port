@@ -15,7 +15,7 @@ tag `haiku-base-159`). The Chromium changes are kept as patch series in [`patche
 - **Out-of-tree Be API shim** ([`native-shim/`](native-shim/)). Code built as part of Chromium uses
   Chromium's own libc++ without RTTI, while `libbe` uses Haiku's libstdc++ and RTTI, and the two
   cannot be mixed safely in one binary. The shim is therefore built separately against `libbe` as
-  `libchromium_haiku_native.so`, which `chrome` loads at run time through a small C interface
+  `libchromium_haiku_native.so`, which Chromium loads at run time through a small C interface
   (`ui/haiku_native/haiku_native_api.h` in the Chromium tree). It also builds the notification click
   helper `chromium-notification-click`.
 - **Optional bundled Wayland backend** (`--ozone-platform=wayland`). The Ozone-Wayland backend talks
@@ -23,8 +23,8 @@ tag `haiku-base-159`). The Chromium changes are kept as patch series in [`patche
   x512 sources with private library names (`libchromium_wayland_*.so`) and shipped in the package,
   so they never clash with the system Wayland packages. See [`wayland-server/`](wayland-server/).
 - **RenkuOS sandbox**. On RenkuOS, whose libroot provides `enter_team_jail` and `restrict_syscalls`,
-  `chrome` starts its child processes in a team jail with a system call filter. On upstream Haiku,
-  which has no such kernel support, `chrome` runs without a sandbox.
+  Chromium starts its child processes in a team jail with a system call filter. On upstream Haiku,
+  which has no such kernel support, Chromium runs without a sandbox.
 - **Software rendering and WebGL**. Window compositing and 2D canvas use Skia on the CPU. WebGL uses
   the SwiftShader library bundled with Chromium, through ANGLE.
 
@@ -35,9 +35,8 @@ notifications, printing, PDF viewing, audio output and input, screen capture, sy
 theme, developer tools and extensions. PartitionAlloc is enabled.
 
 Still in progress: making WebGL-only SwiftShader the default, audio on real hardware, a long soak
-test, font access inside the RenkuOS jail, and the final package (RPATH, default browser
-registration, icon and name, fonts). Details, remaining work and intentionally dropped features are
-listed in [docs/STATUS.md](docs/STATUS.md).
+test, and font access inside the RenkuOS jail. Details, remaining work and intentionally dropped
+features are listed in [docs/STATUS.md](docs/STATUS.md).
 
 ## Repository layout
 
@@ -62,8 +61,8 @@ listed in [docs/STATUS.md](docs/STATUS.md).
   host tools of the Wayland build (`gcc`). Chromium's clang is downloaded by `gclient runhooks`.
 - About 100 GB of free disk space and, for linking `chrome`, at least 16 GB of RAM.
 - A Haiku x86_64 system (real machine or VM) reachable over SSH, used only to copy the sysroot.
-- For the package: the Haiku host tools `package`, `rc` and `xres` and the licence texts from a
-  Haiku source tree (see step 6).
+- For the package: the Haiku host tools `package`, `rc`, `xres` and `resattr` and the licence texts
+  from a Haiku source tree (see step 7).
 
 Environment variables (all optional, see [`paths.sh`](paths.sh)):
 
@@ -103,7 +102,7 @@ scripts/05-build-chrome.sh --offline
 scripts/06-stage-portable.sh
 
 # 7. Haiku package
-HAIKU_SOURCE=/path/to/haiku scripts/07-package-hpkg.sh --suffix test
+HAIKU_SOURCE=/path/to/haiku scripts/07-package-hpkg.sh
 ```
 
 1. **Fetch.** Clones `depot_tools` if needed, fetches Chromium with `fetch --nohooks chromium`,
@@ -122,15 +121,17 @@ HAIKU_SOURCE=/path/to/haiku scripts/07-package-hpkg.sh --suffix test
    `autoninja` builds `chrome`. `--jobs N` limits parallelism.
 6. **Portable folder.** To run the build without installing it, `scripts/06-stage-portable.sh`
    assembles `out/portable/chromium/` with the same files as the package, without creating an `.hpkg`:
-   `chrome`, the `.pak` files, `icudtl.dat`, snapshots, `locales/`, SwiftShader, `fonts.conf`,
-   `chromium-notification-click`, `lib/` with the native shim and the bundled Wayland libraries, the
-   launchers "Chromium (Native)" and "Chromium (Wayland)", and a `chromium` shell launcher that finds
-   `fonts.conf` and `lib/` relative to its own directory. `--out DIR` or `PORTABLE_OUT` choose another
-   directory. Copy the folder to Haiku and start `./chromium`. It needs the Haiku host tools `rc` and
-   `xres` (see step 7) to attach the application resources.
-7. **Package.** `packaging/make-hpkg.sh` collects `chrome`, resources, the shim, the Wayland
-   libraries and the launchers into `out/packaging/*.hpkg`. It needs the host tools `package`, `rc`
-   and `xres` built from Haiku sources. To build them, clone Haiku and its buildtools, then:
+   `Chromium` (the Ninja `chrome` binary, renamed), the `.pak` files, `icudtl.dat`, snapshots,
+   `locales/`, SwiftShader, `fonts.conf`, `chromium-notification-click`, `lib/` with the native shim
+   and the bundled Wayland libraries, and `chromium-webapp-launch`. `--out DIR` or `PORTABLE_OUT`
+   choose another directory. Copy the folder to Haiku and start `./Chromium`. Native Ozone is the
+   default; pass `--ozone-platform=wayland` for the bundled Wayland backend. It needs the Haiku host
+   tools `rc`, `xres` and `resattr` (see step 7) to attach the application resources and BFS
+   attributes.
+7. **Package.** `packaging/make-hpkg.sh` collects `Chromium`, resources, the shim and the Wayland
+   libraries into `out/packaging/chromium-*.hpkg`. It needs the host tools
+   `package`, `rc`, `xres` and `resattr` built from Haiku sources. To build them, clone Haiku and
+   its buildtools, then:
 
    ```sh
    git clone https://review.haiku-os.org/haiku
@@ -138,7 +139,7 @@ HAIKU_SOURCE=/path/to/haiku scripts/07-package-hpkg.sh --suffix test
    cd buildtools/jam && make && cd ../..
    mkdir generated.x86_64 && cd generated.x86_64
    ../../haiku/configure --cross-tools-source ../../buildtools --build-cross-tools x86_64
-   jam -q package rc xres
+   jam -q package rc xres resattr
    ```
 
    Then set `HAIKU_TOOLS` to `generated.x86_64/objects/linux/x86_64/release/tools` and

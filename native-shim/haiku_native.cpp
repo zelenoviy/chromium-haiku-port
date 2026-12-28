@@ -54,6 +54,7 @@
 #include <MessageFilter.h>
 #include <Messenger.h>
 #include <MimeType.h>
+#include <Mime.h>
 #include <NetworkDevice.h>
 #include <Node.h>
 #include <NodeInfo.h>
@@ -62,6 +63,7 @@
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <String.h>
 #include <SoundPlayer.h>
 #include <TextControl.h>
 #include <StorageDefs.h>
@@ -108,6 +110,7 @@ enum : uint32 {
   kMsgStartDataDrag = 'hnDg',
   kMsgCancelDataDrag = 'hnDc',
   kMsgFilterChanged = 'hnFl',
+  kMsgDeferredQuit = 'hnDq',
 };
 const char kIdField[] = "hn:id";
 
@@ -217,6 +220,7 @@ struct Request {
 void AttachFilePanelParent(BFilePanel* panel, uint32_t parent_widget,
                            BWindow** subset_parent);
 void DetachFilePanelParent(BFilePanel* panel, BWindow* subset_parent);
+bool EnsureOpenFilter();
 
 class NativeLooper : public BLooper {
  public:
@@ -817,7 +821,9 @@ bool ClickRoutingReady() {
 }
 
 int NotifyShow(const hn_notification* n) {
-  if (n == NULL || n->struct_size < sizeof(hn_notification) ||
+  if (n == NULL ||
+      n->struct_size < offsetof(hn_notification, timeout_us) +
+                           sizeof(n->timeout_us) ||
       n->message_id == NULL)
     return HN_NOTIFY_FAILED;
   if (!AppReady())
@@ -855,6 +861,11 @@ int NotifyShow(const hn_notification* n) {
     note.SetOnClickApp(kClickHelperSignature);
     note.AddOnClickArg(team);
     note.AddOnClickArg(n->message_id);
+    const char* click_url = NULL;
+    if (n->struct_size >= offsetof(hn_notification, click_url) +
+                              sizeof(n->click_url))
+      click_url = n->click_url;
+    note.AddOnClickArg(click_url != NULL ? click_url : "");
   }
   status_t r = note.Send(n->timeout_us > 0 ? n->timeout_us : -1);
   HN_LOG("notify: show %s (type %d, clicks %d) = %s", n->message_id, n->type,
@@ -1916,6 +1927,16 @@ class HnApplication : public BApplication {
     }
     BApplication::MessageReceived(message);
   }
+
+  void ReadyToRun() override;
+  void RefsReceived(BMessage* message) override;
+  void ArgvReceived(int32 argc, char** argv) override;
+
+ private:
+  // The first ArgvReceived is the process launch. Chromium already parsed
+  // that command line, so only later launches (B_SINGLE_LAUNCH) are opened
+  // again through the open-URL handler.
+  bool fArgvSeen = false;
 };
 
 class HnView : public BView {
@@ -1956,7 +1977,8 @@ class HnWindow : public BWindow {
         id_(id),
         cb_(cb),
         ctx_(ctx),
-        avoid_focus_((flags & B_AVOID_FOCUS) != 0) {
+        avoid_focus_((flags & B_AVOID_FOCUS) != 0),
+        kind_(HN_WINDOW_NORMAL) {
     view_ = new HnView(Bounds());
     view_->SetOwner(this);
     AddChild(view_);
@@ -1979,6 +2001,11 @@ class HnWindow : public BWindow {
   uint32_t id() const { return id_; }
   uint32_t parent_id() const { return parent_id_; }
   bool avoid_focus() const { return avoid_focus_; }
+  uint32_t kind() const { return kind_; }
+  void SetKind(uint32_t kind) { kind_ = kind; }
+  bool IsMenuOrPopup() const {
+    return kind_ == HN_WINDOW_MENU || kind_ == HN_WINDOW_POPUP;
+  }
 
   void SetParentLink(uint32_t parent_id, BWindow* subset_of) {
     parent_id_ = parent_id;
@@ -2032,6 +2059,14 @@ class HnWindow : public BWindow {
     }
     if (message && message->what == kMsgCancelDataDrag) {
       CancelDataDrag();
+      return;
+    }
+    if (message && message->what == kMsgDeferredQuit) {
+      // Hide() already ran on close so app_server could move focus to the
+      // parent while this Window* was still alive. Quit on the next looper
+      // tick, after that focus change has settled.
+      DetachSubset();
+      Quit();
       return;
     }
     BWindow::MessageReceived(message);
@@ -2738,6 +2773,8 @@ class HnWindow : public BWindow {
     int32_t changed = hn_pointer_button_diff(ptr_kind, neu, transit, &buttons_,
                                              &drag_buttons_);
     if (changed == 0) {
+      if (ptr_kind != HN_POINTER_MOVE)
+        return;
       EmitPointer(x, y, neu, 0, clicks, transit, mods, when);
       return;
     }
@@ -3115,6 +3152,7 @@ class HnWindow : public BWindow {
   // B_NORMAL_WINDOW_FEEL so Haiku would minimize it (see Minimize()).
   bool floating_suspended_ = false;
   bool avoid_focus_ = false;
+  uint32_t kind_ = HN_WINDOW_NORMAL;
   HnView* view_ = nullptr;
   BBitmap* bitmap_ = nullptr;
   int32_t bitmap_w_ = 0;
@@ -3245,6 +3283,7 @@ int AppStart() {
   g_own_app.store(true);
   g_app_stopping.store(false);
   HN_LOG("app_start: %s thread %ld", sig, static_cast<long>(tid));
+  EnsureOpenFilter();
   return 0;
 }
 
@@ -3415,6 +3454,7 @@ int WindowCreateEx(uint32_t id, const hn_window_create_params* params,
   HnWindow* window =
       new HnWindow(id, frame, title, static_cast<window_look>(look),
                    static_cast<window_feel>(feel), flags, cb, ctx);
+  window->SetKind(params->kind);
   window->SetParentLink(params->parent_widget, subset_parent);
   g_windows[id] = window;
   g_event_fn = cb;
@@ -3445,6 +3485,22 @@ void WindowDestroy(uint32_t id) {
   }
   HN_LOG("window %u destroy", id);
   window->MarkClosing();
+  const bool defer_quit = window->IsMenuOrPopup() && !g_app_stopping.load() &&
+                          !g_shutting_down.load();
+  bool hidden = true;
+  if (window->Lock()) {
+    hidden = window->IsHidden();
+    window->Unlock();
+  }
+  // Hide first so app_server can give focus back to the parent while this
+  // BWindow is still alive. Immediate Quit() of a menu races that activation
+  // and can leave Desktop::fFocus pointing at a destroyed Window (#19134).
+  if (!hidden)
+    window->Hide();
+  if (defer_quit) {
+    BMessenger(window).SendMessage(kMsgDeferredQuit);
+    return;
+  }
   if (window->Lock()) {
     window->DetachSubset();
     window->Quit();
@@ -3521,6 +3577,15 @@ void WindowActivate(uint32_t id, int active) {
   HnWindow* window = FindWindow(id);
   if (!window)
     return;
+  if (active) {
+    bool already = false;
+    if (window->Lock()) {
+      already = window->IsActive();
+      window->Unlock();
+    }
+    if (already)
+      return;
+  }
   window->Activate(active != 0);
 }
 
@@ -3581,6 +3646,14 @@ int WindowIsMinimized(uint32_t id) {
     minimized = window->IsMinimized() ? 1 : 0;
   });
   return minimized;
+}
+
+int WindowIsActive(uint32_t id) {
+  int active = 0;
+  WithWindow(id, [&active](HnWindow* window) {
+    active = window->IsActive() ? 1 : 0;
+  });
+  return active;
 }
 
 void WindowMaximize(uint32_t id) {
@@ -4240,6 +4313,7 @@ const hn_window_api kWindowApi = {
     &ScreenWatch,
     &WindowIsMinimized,
     &FontSettingsGet,
+    &WindowIsActive,
 };
 
 #define HN_STYLE_EQ(a, b) \
@@ -4777,6 +4851,165 @@ void PrintJobDestroy(hn_print_job* handle) {
   delete handle;
 }
 
+// ---- open URL / MIME (API v13, stage 10) ----
+
+std::mutex g_open_mutex;
+hn_open_url_fn g_open_fn = NULL;
+void* g_open_ctx = NULL;
+std::vector<std::string> g_open_queue;
+std::atomic<bool> g_open_filter_installed{false};
+
+void DeliverOpenUrl(const char* url) {
+  if (url == NULL || url[0] == '\0')
+    return;
+  hn_open_url_fn fn = NULL;
+  void* ctx = NULL;
+  {
+    std::lock_guard<std::mutex> lock(g_open_mutex);
+    fn = g_open_fn;
+    ctx = g_open_ctx;
+    if (fn == NULL) {
+      g_open_queue.push_back(url);
+      return;
+    }
+  }
+  fn(ctx, url);
+}
+
+void DeliverRef(const entry_ref& ref) {
+  BEntry entry(&ref, true);
+  BPath path;
+  if (entry.GetPath(&path) != B_OK)
+    return;
+  const char* leaf = path.Path();
+  if (leaf == NULL)
+    return;
+  if (strncmp(leaf, "http://", 7) == 0 || strncmp(leaf, "https://", 8) == 0 ||
+      strncmp(leaf, "file://", 7) == 0) {
+    DeliverOpenUrl(leaf);
+    return;
+  }
+  BNode node(&ref);
+  BString url;
+  if (node.InitCheck() == B_OK &&
+      node.ReadAttrString("META:URL", &url) == B_OK && url.Length() > 0) {
+    DeliverOpenUrl(url.String());
+    return;
+  }
+  std::string file_url = std::string("file://") + path.Path();
+  DeliverOpenUrl(file_url.c_str());
+}
+
+void HandleRefsMessage(BMessage* message) {
+  if (message == NULL)
+    return;
+  entry_ref ref;
+  for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; i++)
+    DeliverRef(ref);
+}
+
+void HandleArgv(int32 argc, char** argv) {
+  for (int32 i = 1; i < argc; i++) {
+    if (argv[i] == NULL || argv[i][0] == '-' || argv[i][0] == '\0')
+      continue;
+    if (strncmp(argv[i], "http://", 7) == 0 || strncmp(argv[i], "https://", 8) == 0 ||
+        strncmp(argv[i], "file://", 7) == 0) {
+      DeliverOpenUrl(argv[i]);
+      continue;
+    }
+    if (argv[i][0] == '/') {
+      std::string file_url = std::string("file://") + argv[i];
+      DeliverOpenUrl(file_url.c_str());
+      continue;
+    }
+    DeliverOpenUrl(argv[i]);
+  }
+}
+
+filter_result OpenFilter(BMessage* msg, BHandler**, BMessageFilter*) {
+  if (msg == NULL)
+    return B_DISPATCH_MESSAGE;
+  if (msg->what == B_REFS_RECEIVED) {
+    HandleRefsMessage(msg);
+    return B_SKIP_MESSAGE;
+  }
+  return B_DISPATCH_MESSAGE;
+}
+
+bool EnsureOpenFilter() {
+  if (g_open_filter_installed.load())
+    return true;
+  if (be_app == NULL || be_app->LockWithTimeout(1000000) != B_OK)
+    return false;
+  if (!g_open_filter_installed.load()) {
+    be_app->AddCommonFilter(new BMessageFilter(B_REFS_RECEIVED, OpenFilter));
+    g_open_filter_installed.store(true);
+  }
+  be_app->Unlock();
+  return true;
+}
+
+void OpenSetHandler(hn_open_url_fn fn, void* ctx) {
+  std::vector<std::string> pending;
+  {
+    std::lock_guard<std::mutex> lock(g_open_mutex);
+    g_open_fn = fn;
+    g_open_ctx = ctx;
+    if (fn != NULL)
+      pending.swap(g_open_queue);
+    else
+      g_open_queue.clear();
+  }
+  EnsureOpenFilter();
+  if (fn == NULL)
+    return;
+  for (const std::string& url : pending)
+    fn(ctx, url.c_str());
+}
+
+int MimePreferredApp(const char* mime, char* out, size_t out_len) {
+  if (mime == NULL || out == NULL || out_len == 0)
+    return -1;
+  BMimeType type(mime);
+  if (type.InitCheck() != B_OK)
+    return -1;
+  char signature[B_MIME_TYPE_LENGTH];
+  if (type.GetPreferredApp(signature) != B_OK)
+    return -1;
+  if (strlcpy(out, signature, out_len) >= out_len)
+    return -1;
+  return 0;
+}
+
+int MimeSetPreferredApp(const char* mime, const char* signature) {
+  if (mime == NULL || signature == NULL)
+    return -1;
+  BMimeType type(mime);
+  if (type.InitCheck() != B_OK)
+    return -1;
+  return type.SetPreferredApp(signature) == B_OK ? 0 : -1;
+}
+
+void HnApplication::ReadyToRun() {
+  fArgvSeen = true;
+  BApplication::ReadyToRun();
+}
+
+void HnApplication::RefsReceived(BMessage* message) {
+  HandleRefsMessage(message);
+}
+
+void HnApplication::ArgvReceived(int32 argc, char** argv) {
+  // Tracker and `open` put a URL on argv. The first delivery is the launch
+  // that started this process; Chromium's own command line already opens it.
+  // A later delivery is a second launch of this B_SINGLE_LAUNCH app.
+  if (!fArgvSeen) {
+    fArgvSeen = true;
+    return;
+  }
+  HandleArgv(argc, argv);
+}
+
 const hn_api kApi = {
   sizeof(hn_api),
   HN_API_VERSION,
@@ -4821,6 +5054,9 @@ const hn_api kApi = {
   &PrintJobCancel,
   &PrintJobDestroy,
   &AudioTakeGlitch,
+  &OpenSetHandler,
+  &MimePreferredApp,
+  &MimeSetPreferredApp,
 };
 
 }  // namespace

@@ -4,11 +4,11 @@
 # to Haiku and started without installing an .hpkg package. Nothing is rebuilt.
 #   --out DIR   output directory (default: $PORTABLE_OUT or $HAIKU_PORT/out/portable/chromium)
 # The directory gets the same files as the package (packaging/make-hpkg.sh):
-#   chrome (stripped, with application resources), *.pak, icudtl.dat, snapshot_blob.bin,
-#   v8_context_snapshot.bin, locales/, libvk_swiftshader.so, vk_swiftshader_icd.json, fonts.conf,
-#   chromium-notification-click (with its resources), lib/libchromium_haiku_native.so,
-#   lib/libchromium_wayland_*.so* (bundled Wayland backend), the launchers "Chromium (Native)" and
-#   "Chromium (Wayland)", and a shell launcher "chromium".
+#   Chromium (Ninja output chrome, stripped, with application resources), *.pak, icudtl.dat,
+#   snapshot_blob.bin, v8_context_snapshot.bin, locales/, libvk_swiftshader.so,
+#   vk_swiftshader_icd.json, fonts.conf, chromium-notification-click (with its resources),
+#   lib/libchromium_haiku_native.so, lib/libchromium_wayland_*.so* (bundled Wayland backend),
+#   and chromium-webapp-launch.
 # Application resources are attached with the Haiku host tools rc and xres, as in the package.
 # Point to them with HAIKU_TOOLS, or HAIKU_SOURCE (see README.md).
 # Env: CR (Chromium src), LOCALES (default "en-US ru").
@@ -56,7 +56,9 @@ for f in "${need[@]}"; do [ -e "$f" ] || die "missing $f"; done
 case "$OUT" in ""|/) die "refusing output directory " ;; esac
 rm -rf "$OUT"
 mkdir -p "$OUT/lib" "$OUT/locales"
-"$STRIP" -o "$OUT/chrome" "$B/chrome"
+# Ninja still produces chrome; the portable folder ships that binary as Chromium.
+# fonts.conf is found next to the executable, so no shell launcher is needed.
+"$STRIP" -o "$OUT/Chromium" "$B/chrome"
 cp "$B"/chrome_100_percent.pak "$B"/chrome_200_percent.pak "$B"/resources.pak "$B"/icudtl.dat "$B"/snapshot_blob.bin "$OUT/"
 [ -f "$B/v8_context_snapshot.bin" ] && cp "$B/v8_context_snapshot.bin" "$OUT/"
 for l in $LOCALES; do cp "$B/locales/$l.pak" "$OUT/locales/"; done
@@ -66,36 +68,20 @@ cp -a "$WS"/lib/. "$OUT/lib/"
 cp "$NS/libchromium_haiku_native.so" "$OUT/lib/"
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/chromium-portable.XXXXXX"); trap "rm -rf \"$T\"" EXIT
-"$RC" -o "$T/app.rsrc" "$P/native-shim/app.rdef"; "$XRES" -o "$OUT/chrome" "$T/app.rsrc"
+"$RC" -o "$T/app.rsrc" "$P/native-shim/app.rdef"; "$XRES" -o "$OUT/Chromium" "$T/app.rsrc"
 "$RC" -o "$T/click.rsrc" "$P/native-shim/notification_click_helper.rdef"
 "$XRES" -o "$OUT/chromium-notification-click" "$T/click.rsrc"
 L=$P/packaging/launchers
-for pair in "haiku:Chromium (Native):chromium-haiku.rdef" "wayland:Chromium (Wayland):chromium-wayland.rdef"; do
-  platform=${pair%%:*}; rest=${pair#*:}; name=${rest%%:*}; rdef=${rest#*:}
-  "$P/tools/hclang++" -std=c++17 -O2 -Wall -Wextra -Werror -DCHROMIUM_OZONE_PLATFORM=\"$platform\" \
-    -o "$OUT/$name" "$L/chromium-launcher.cpp"
-  "$RC" -o "$T/launcher.rsrc" "$L/$rdef"; "$XRES" -o "$OUT/$name" "$T/launcher.rsrc"
-done
+RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN/lib:$ORIGIN:/boot/system/lib')
+"$P/tools/hclang++" -std=c++17 -O2 -Wall -Wextra -Werror \
+  "${RPATH_FLAGS[@]}" -o "$OUT/chromium-webapp-launch" "$L/chromium-webapp-launch.cpp" -lbe
+"$RC" -o "$T/webapp.rsrc" "$L/chromium-webapp-launch.rdef"
+"$XRES" -o "$OUT/chromium-webapp-launch" "$T/webapp.rsrc"
 
-cat > "$OUT/chromium" <<'LAUNCHER'
-#!/bin/sh
-# Starts chrome from this directory with the native Haiku backend.
-# Haiku finds the bundled libraries in ./lib through the RUNPATH $ORIGIN/lib of chrome.
-DIR=$(dirname "$(realpath "$0")")
-[ -n "${FONTCONFIG_FILE:-}" ] || export FONTCONFIG_FILE="$DIR/fonts.conf"
-# Only needed if the runtime_loader does not search /boot/system/lib for this binary;
-# keep the system library directory in the list so nothing else stops resolving.
-case ":${LIBRARY_PATH:-}:" in
-  *":$DIR/lib:"*) ;;
-  *) export LIBRARY_PATH="$DIR/lib:/boot/system/lib${LIBRARY_PATH:+:$LIBRARY_PATH}" ;;
-esac
-exec "$DIR/chrome" "$@"
-LAUNCHER
-
-chmod 755 "$OUT/chrome" "$OUT/chromium" "$OUT/chromium-notification-click" "$OUT/Chromium (Native)" "$OUT/Chromium (Wayland)"
+chmod 755 "$OUT/Chromium" "$OUT/chromium-notification-click" "$OUT/chromium-webapp-launch"
 chmod -R a+rX,go-w "$OUT"
-if readelf -d "$OUT/chrome" | grep -q "libwayland-"; then
-  die "chrome still has unprefixed libwayland- DT_NEEDED"
+if readelf -d "$OUT/Chromium" | grep -q "libwayland-"; then
+  die "Chromium still has unprefixed libwayland- DT_NEEDED"
 fi
 echo "portable directory: $OUT ($(du -sh "$OUT" | cut -f1))"
-echo "copy it to Haiku and run ./chromium, or \"Chromium (Native)\" / \"Chromium (Wayland)\""
+echo "copy it to Haiku and run ./Chromium"

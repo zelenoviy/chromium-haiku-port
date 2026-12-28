@@ -2,9 +2,9 @@
 # build-shim.sh [--deploy] : build libchromium_haiku_native.so (stage 6.2) and the notification click helper (6.2b) with the Haiku target clang + the
 # sysroot's gcc 13 libstdc++ (same C++ runtime as libbe in the guest image; flags proven by the libbe probe,
 # docs/notes/libbe-coexistence-probe.md). The C interface header comes from the Chromium tree
-# (ui/haiku_native/haiku_native_api.h), so there is one copy. --deploy copies the library into lib/ next to chrome
-# in the WSL guest (/boot/home/chr/lib, where chrome dlopens it since patch 0112; an old copy next to chrome is removed)
-# and the click helper "chromium-notification-click" next to chrome (its resources from
+# (ui/haiku_native/haiku_native_api.h), so there is one copy. --deploy copies the library into lib/ next to Chromium
+# in the WSL guest (/boot/home/chr/lib, where Chromium dlopens it since patch 0112; an old copy next to Chromium is removed)
+# and the click helper "chromium-notification-click" next to Chromium (its resources from
 # notification_click_helper.rdef: signature application/x-vnd.Chromium-NotificationClick; rc + xres + mimeset
 # in the guest). Rerunnable.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
@@ -16,14 +16,17 @@ O=$P/out/native-shim; mkdir -p "$O"
 # only for the compiler invocation; -I still uses the source root.
 SRC="$CR"
 CLANG_BIN="$SRC/third_party/llvm-build/Release+Asserts/bin"
+RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN:$ORIGIN/lib:/boot/system/lib')
 CR="$CLANG_BIN" "$P/tools/hclang++" -std=c++17 -O2 -g0 -fPIC -shared -frtti -fexceptions -fvisibility=hidden \
   -Wall -Wextra -Wno-unused-parameter -Werror \
+  "${RPATH_FLAGS[@]}" \
   -I"$SRC" -o "$O/libchromium_haiku_native.so" "$H/haiku_native.cpp" -lbe -ltracker -lmedia -lgame -lbnetapi
 # Exactly one exported entry point; BeAPI only as imports.
 exp=$("$CLANG_BIN/llvm-nm" -D --defined-only "$O/libchromium_haiku_native.so" \
   | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -v -E '^(_init|_fini|__bss_start|_edata|_end|__dso_handle|_gSharedObjectHaikuABI|_gSharedObjectHaikuVersion)$' || true)
 [ "$exp" = "haiku_native_get_api" ] || { echo "unexpected exports: $exp" >&2; exit 1; }
 CR="$CLANG_BIN" "$P/tools/hclang++" -std=c++17 -O2 -g0 -frtti -fexceptions -Wall -Wextra -Werror \
+  "${RPATH_FLAGS[@]}" \
   -o "$O/chromium-notification-click" "$H/notification_click_helper.cpp" -lbe
 echo "built $O/chromium-notification-click ($(stat -c %s "$O/chromium-notification-click") bytes)"
 echo "built $O/libchromium_haiku_native.so ($(stat -c %s "$O/libchromium_haiku_native.so") bytes)"

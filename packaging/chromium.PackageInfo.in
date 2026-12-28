@@ -1,0 +1,34 @@
+name			chromium
+version			@VERSION@-@REVISION@
+architecture	x86_64
+summary			"Chromium web browser for Haiku"
+description		"Chromium 159 ported to Haiku. One Chromium binary with the native BeAPI backend \
+(--ozone-platform=haiku, default) and the bundled Wayland backend \
+(--ozone-platform=wayland). On RenkuOS, child processes run in a team jail \
+with a system call filter. On upstream Haiku, which has no such kernel \
+support, Chromium runs without a sandbox. Optional recommended font packages \
+for extra scripts: pkgman install noto_regional."
+vendor			"The Chromium Authors"
+packager		"zelenoviy <zelenoviy@gmail.com>"
+copyrights		{
+	"2026 The Chromium Authors"
+}
+licenses		{
+	"BSD (3-clause)"
+	"GNU LGPL v2.1"
+	"MIT"
+}
+provides {
+	chromium = @VERSION@
+	app:Chromium = @VERSION@
+	cmd:chromium = @VERSION@
+}
+requires {
+	haiku
+	lib:libfontconfig
+	lib:libxkbcommon
+	lib:libffi
+	xkeyboard_config
+	noto_sans_cjk_jp
+	noto_emoji_color
+}

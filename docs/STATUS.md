@@ -1,6 +1,6 @@
 # Status
 
-Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-28.
+Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-29.
 
 ## What works
 
@@ -13,13 +13,15 @@ Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-28.
 - V8 runs with JIT, the wasm trap handler and the V8 context snapshot.
 
 **Browser**
-- Full `chrome` with two Ozone backends in one binary: the native Haiku backend
+- Full Chromium browser with two Ozone backends in one binary: the native Haiku backend
   (`--ozone-platform=haiku`, default) and the bundled Wayland backend (`--ozone-platform=wayland`).
+  The installed executable is `Chromium`. Tracker, `open` and a second launch deliver files and
+  URLs to that application through `B_REFS_RECEIVED` and `B_ARGV_RECEIVED`.
 - Native windows with the Haiku window frame, minimize/maximize/fullscreen, window position,
   optional tabs-in-titlebar (Chrome's own frame), popups, menus and tooltips.
 - Keyboard and mouse input, including side buttons and horizontal wheel, cursors, key repeat from
   the Haiku settings, modifier keys following the Haiku keymap, and native input methods (IME).
-- Clipboard and drag and drop of text and files, including between Tracker and `chrome`; tab
+- Clipboard and drag and drop of text and files, including between Tracker and Chromium; tab
   dragging, detaching and reattaching.
 - Native file dialogs (`BFilePanel`) with file type selection, modal to the parent window.
 - Native notifications (`BNotification`) with click handling through `chromium-notification-click`.
@@ -42,8 +44,8 @@ Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-28.
 **Security and packaging**
 - Dynamic sandbox on RenkuOS: child processes run in a team jail with a system call filter when
   libroot provides `enter_team_jail` and `restrict_syscalls`.
-- Test package `.hpkg` with both backends, the bundled Wayland libraries, their licences and
-  Deskbar launchers "Chromium (Native)" and "Chromium (Wayland)".
+- Release package `chromium-*.hpkg` with both backends, the bundled Wayland libraries, their licences
+  and one Deskbar launcher, `Chromium`.
 
 ## What remains
 
@@ -52,10 +54,7 @@ Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-28.
 - Run a 4-hour soak test and check whether the number of memory areas keeps growing.
 - Test audio output and microphone input on real hardware and tune latency.
 - Check font access of the renderer inside the RenkuOS jail.
-- Final package: RPATH so that `chrome` starts without `LIBRARY_PATH`, default browser and URL
-  handler registration, official Chromium icon and the name "Chromium", dependencies on CJK and
-  emoji fonts, BFS attributes in the package, notification clicks after a browser restart, web app
-  shortcuts.
+- HaikuPorts recipe for the release package.
 - Smaller items: explicit drag-exit event for tab dragging instead of the current workaround,
   global shortcuts for extensions, whole-tree GN load without `--root-target`, crash dumps with
   stack memory, manual check of the print dialogs, camera capture on real hardware.
