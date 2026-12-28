@@ -68,11 +68,12 @@ cp "$NS/chromium-notification-click" "$OUT/"
 cp -a "$WS"/lib/. "$OUT/lib/"
 cp "$NS/libchromium_haiku_native.so" "$OUT/lib/"
 
-T=$(mktemp -d "${TMPDIR:-/tmp}/chromium-portable.XXXXXX"); trap "rm -rf \"$T\"" EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/chromium-portable.XXXXXX"); trap 'rm -rf "$T"' EXIT
 "$RC" -o "$T/app.rsrc" "$P/native-shim/app.rdef"; "$XRES" -o "$OUT/Chromium" "$T/app.rsrc"
 "$RC" -o "$T/click.rsrc" "$P/native-shim/notification_click_helper.rdef"
 "$XRES" -o "$OUT/chromium-notification-click" "$T/click.rsrc"
 L=$P/packaging/launchers
+# shellcheck disable=SC2054,SC2016 # commas separate linker options; $ORIGIN is expanded by the loader
 RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN/lib:$ORIGIN:/boot/system/lib')
 "$P/tools/hclang++" -std=c++17 -O2 -Wall -Wextra -Werror \
   "${RPATH_FLAGS[@]}" -o "$OUT/chromium-webapp-launch" "$L/chromium-webapp-launch.cpp" -lbe
@@ -81,7 +82,8 @@ RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN/lib:$ORIGIN:/boot/syste
 
 chmod 755 "$OUT/Chromium" "$OUT/chromium-notification-click" "$OUT/chromium-webapp-launch"
 chmod -R a+rX,go-w "$OUT"
-if readelf -d "$OUT/Chromium" | grep -q "libwayland-"; then
+dynamic=$(readelf -d "$OUT/Chromium")
+if [[ "$dynamic" == *libwayland-* ]]; then
   die "Chromium still has unprefixed libwayland- DT_NEEDED"
 fi
 echo "portable directory: $OUT ($(du -sh "$OUT" | cut -f1))"

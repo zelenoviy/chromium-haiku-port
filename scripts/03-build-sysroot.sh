@@ -26,7 +26,8 @@ die() { echo "03-build-sysroot.sh: $*" >&2; exit 1; }
 
 GUEST=$HAIKU_SSH_HOST
 export GUEST
-ssh -n -o BatchMode=yes "$GUEST" 'uname -s' 2>/dev/null | grep -q Haiku \
+guest_os=$(ssh -n -o BatchMode=yes "$GUEST" 'uname -s' 2>/dev/null || true)
+[[ "$guest_os" == *Haiku* ]] \
   || die "cannot reach a Haiku system over SSH as '$GUEST'; set HAIKU_SSH_HOST to its ssh host and make sure key-based login works"
 
 if [ $install = 1 ]; then

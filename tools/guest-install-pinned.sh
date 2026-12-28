@@ -4,6 +4,8 @@
 #   --check : only report (exit 1 if anything differs). Without it, missing packages are downloaded here,
 #             hash-checked and copied to /boot/system/packages of the guest (packagefs activates them). Never removes anything.
 # SSH: HAIKU_SSH_HOST is an ssh host; SSH_CMD overrides the ssh command (e.g. a jump through another host). Rerunnable.
+# Env: SCP_CMD (default "scp -q"), MANIFEST (default tools/sysroot-packages.txt),
+#      PKGDIR (default $SYSROOT_BASE/pkgs), REPO (HaikuPorts package mirror).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
 GUEST=$HAIKU_SSH_HOST

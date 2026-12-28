@@ -16,7 +16,8 @@
 # apps/Chromium/, bin/chromium symlink, Deskbar menu entry. Stops if the Wayland server or the native shim is older than
 # its sources (rebuild them first). The .hpkg is a build product and is never committed. Rerunnable.
 # Env: CR (Chromium src, default $CHROMIUM_SRC), HAIKU_TOOLS (host tools of the Haiku build tree),
-#      LOCALES (default "en-US ru"), OUT (default $HAIKU_PORT/out/packaging).
+#      LOCALES (default "en-US ru"), OUT (default $HAIKU_PORT/out/packaging),
+#      HAIKU_SOURCE, HAIKU_LICENSES (see paths.sh).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
 SUFFIX=; REV=1
@@ -79,6 +80,7 @@ for l in $LOCALES; do cp "$B/locales/$l.pak" "$APP/locales/"; done
 cp "$NS/chromium-notification-click" "$APP/"
 cp "$B/libvk_swiftshader.so" "$B/vk_swiftshader_icd.json" "$P/packaging/fonts.conf" "$APP/"
 L=$P/packaging/launchers
+# shellcheck disable=SC2054,SC2016 # commas separate linker options; $ORIGIN is expanded by the loader
 RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN/lib:$ORIGIN:/boot/system/lib')
 HXX=(env -u CR "$P/tools/hclang++")
 "${HXX[@]}" -std=c++17 -O2 -Wall -Wextra -Werror \
@@ -107,7 +109,8 @@ for f in "$APP/Chromium" "$APP/chromium-notification-click" \
          "$APP/chromium-webapp-launch"; do
   "$ADDATTR" -t mime BEOS:TYPE application/x-vnd.Be-elfexecutable "$f"
 done
-if readelf -d "$APP/Chromium" | grep -q 'libwayland-'; then
+dynamic=$(readelf -d "$APP/Chromium")
+if [[ "$dynamic" == *libwayland-* ]]; then
   echo "ERROR: Chromium still has unprefixed libwayland- DT_NEEDED!" >&2
   readelf -d "$APP/Chromium" | grep 'NEEDED' >&2
   exit 1

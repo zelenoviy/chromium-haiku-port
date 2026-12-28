@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Paths of the Chromium port, all derived from where this repository sits (<workspace>/haiku-port,
 # by default <workspace> is <projects>/chromium). Scripts set HAIKU_PORT from their own location and
 # source this file:
@@ -19,6 +20,7 @@
 # Optional machine-specific settings. Git ignores paths.local.sh. To let the environment take
 # precedence, assign defaults there with: : "${HAIKU_SOURCE:=/path/to/haiku}"
 if [ -f "$HAIKU_PORT/paths.local.sh" ]; then
+  # shellcheck source=/dev/null
   . "$HAIKU_PORT/paths.local.sh"
 fi
 
@@ -30,6 +32,7 @@ SYSROOT_BASE=${SYSROOT_BASE:-$WORKSPACE/sysroot}
 HAIKU_SYSROOT=${HAIKU_SYSROOT:-$SYSROOT_BASE/current}
 WAYLAND_BUILD=${WAYLAND_BUILD:-$WORKSPACE/wayland-server-build}
 HAIKU_REFS=${HAIKU_REFS:-$WORKSPACE/refs}
+# shellcheck disable=SC2034 # used by wayland-server/build-wayland-server.sh
 REFS=$HAIKU_REFS
 HAIKU_SOURCE=${HAIKU_SOURCE:-}
 # GUEST is still accepted as an alias when HAIKU_SSH_HOST is unset.

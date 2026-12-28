@@ -2,6 +2,8 @@
 # Build a Haiku sysroot from a running Haiku system over SSH (HAIKU_SSH_HOST, see paths.sh).
 # Layout: <sysroot>/boot/system/... (mirrors the guest, which is what clang's Haiku driver expects:
 #   --sysroot=S  =>  S/boot/system/develop/headers/..., -L S/boot/system/lib, -L S/boot/system/develop/lib)
+# Env: BASE (sysroot directory, default $SYSROOT_BASE), MANIFEST (default tools/sysroot-packages.txt),
+#      PKGDIR (downloaded packages, default $BASE/pkgs), REPO (HaikuPorts package mirror).
 # Result: $SYSROOT_BASE/hrevNNNNN/ and symlink $SYSROOT_BASE/current -> hrevNNNNN. Rerunnable.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail

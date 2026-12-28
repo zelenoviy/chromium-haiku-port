@@ -77,6 +77,7 @@ done
 "$CLANG" "${WLCFLAGS[@]}" -I"$WL/egl" -c "$WL/egl/wayland-egl.c" -o "$WG/wayland-egl.o" &
 wait
 
+# shellcheck disable=SC2016 # $ORIGIN is expanded by the loader
 WLLDFLAGS=(--target=x86_64-unknown-haiku --sysroot="$SR" -fuse-ld=lld -shared -fPIC '-Wl,-rpath=$ORIGIN')
 "$CLANG" "${WLLDFLAGS[@]}" -Wl,-soname,libchromium_wayland_server.so.0 \
   -o "$O/lib/libchromium_wayland_server.so.0" \
@@ -204,6 +205,7 @@ for s in $SRCS; do "$P/tools/hclang++" -std=c++20 -O2 -g0 -fPIC -fvisibility=hid
 for f in "$G"/*.cpp; do "$P/tools/hclang++" -std=c++20 -O2 -g0 -fPIC -fvisibility=hidden -w -I"$G" -I"$W/src" -c "$f" -o "${f%.cpp}.o" & OBJS+=("${f%.cpp}.o"); done
 for f in "$G"/*-protocol.c; do "$CLANG" --target=x86_64-unknown-haiku --sysroot="$SR" -O2 -fPIC -w -I"$G" -c "$f" -o "${f%.c}.o" & OBJS+=("${f%.c}.o"); done
 wait
+# shellcheck disable=SC2016 # $ORIGIN is expanded by the loader
 "$P/tools/hclang++" -shared -fPIC -Wl,-soname,libchromium_wayland_server_inproc.so '-Wl,-rpath=$ORIGIN' \
   -o "$O/lib/libchromium_wayland_server_inproc.so" "${OBJS[@]}" \
   -L"$O/dev-lib" -lbe -ltranslation -lgame -lchromium_wayland_server
@@ -217,5 +219,5 @@ if [ "${1:-}" = "--deploy" ]; then
   ssh -n "$HAIKU_SSH_HOST" 'cd /boot/home/chr && { [ ! -e lib/libchromium_haiku_native.so ] || mv lib/libchromium_haiku_native.so lib.new/; } \
     && rm -rf lib && mv lib.new lib && rm -rf wayland-server-inproc.so licenses/x512-server'
   scp -q "$O"/licenses/* "$HAIKU_SSH_HOST":/boot/home/chr/licenses/wayland-server/
-  echo "deployed to $HAIKU_SSH_HOST:/boot/home/chr/lib/ (private copy): $(ls "$O/lib" | tr '\n' ' ')"
+  echo "deployed to $HAIKU_SSH_HOST:/boot/home/chr/lib/ (private copy): $(find "$O/lib" -maxdepth 1 -mindepth 1 -printf '%f ')"
 fi

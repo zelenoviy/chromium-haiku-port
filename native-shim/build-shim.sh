@@ -13,6 +13,7 @@ O=$P/out/native-shim; mkdir -p "$O"
 # hclang++ accepts either the Chromium source root or its clang bin directory in CR.
 SRC="$CR"
 CLANG_BIN="$SRC/third_party/llvm-build/Release+Asserts/bin"
+# shellcheck disable=SC2054,SC2016 # commas separate linker options; $ORIGIN is expanded by the loader
 RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN:$ORIGIN/lib:/boot/system/lib')
 CR="$CLANG_BIN" "$P/tools/hclang++" -std=c++17 -O2 -g0 -fPIC -shared -frtti -fexceptions -fvisibility=hidden \
   -Wall -Wextra -Wno-unused-parameter -Werror \

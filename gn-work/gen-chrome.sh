@@ -7,7 +7,7 @@ set -euo pipefail
 export PATH=$DEPOT_TOOLS:$PATH
 CR=${CR:-$CHROMIUM_SRC}
 # WHOLE=1: no root switches (whole-tree load, deferred row "Whole-tree GN load"); OUT=name of the out dir.
-if [ "${WHOLE:-0}" = 1 ]; then export ROOT_TARGET= ROOT_PATTERN=; else export ROOT_TARGET=//tools/haiku_stage6 ROOT_PATTERN=//tools/haiku_stage6:*; fi  # :* also writes haiku_stage6_tests (6.2a)
+if [ "${WHOLE:-0}" = 1 ]; then export ROOT_TARGET="" ROOT_PATTERN=""; else export ROOT_TARGET=//tools/haiku_stage6 ROOT_PATTERN="//tools/haiku_stage6:*"; fi  # :* also writes haiku_stage6_tests (6.2a)
 OUTNAME=${OUT:-haiku-chrome}
 LOG=${LOG:-/tmp/gen-chrome.log}
 ARGS=(
@@ -36,7 +36,7 @@ ARGS=(
 )
 [ -d "$CR/v8/tools/metagen" ] && ARGS+=('v8_use_metagen = false')
 cd "$CR"
-if ! $HAIKU_PORT/gn-work/gen-haiku.sh "$OUTNAME" "${ARGS[@]}" "$@" > "$LOG" 2>&1; then
+if ! "$HAIKU_PORT/gn-work/gen-haiku.sh" "$OUTNAME" "${ARGS[@]}" "$@" > "$LOG" 2>&1; then
   sed -n '/^ERROR/,$p' "$LOG" | head -"${N:-40}"; exit 1
 fi
 grep -E '^Done' "$LOG"
