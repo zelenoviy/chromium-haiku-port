@@ -43,7 +43,7 @@ features are listed in [docs/STATUS.md](docs/STATUS.md).
 | Path | Contents |
 |---|---|
 | `scripts/` | Numbered scripts that reproduce the whole build from scratch |
-| `patches/chromium/` | Patch series for the Chromium source tree (140 patches) |
+| `patches/chromium/` | Patch series for the Chromium source tree (145 patches) |
 | `patches/{v8,angle,dawn,...}/` | Patch series for Chromium sub-repositories |
 | `patches/wayland-server/`, `patches/wayland-x547/` | Patches for the bundled x512 Wayland server and libwayland |
 | `patches/haiku/` | Optional Haiku kernel and runtime_loader patches found while porting |
@@ -57,11 +57,13 @@ features are listed in [docs/STATUS.md](docs/STATUS.md).
 
 ## Prerequisites
 
-- Linux x86_64 host with `git`, `python3`, `curl`, `tar`, `xz`, `pkg-config` and a C compiler for the
+- Linux x86_64 host with `git`, `python3`, `curl`, `tar`, `xz`, `pkg-config`, OpenSSH (`ssh`, `scp`),
+  `binutils` (`readelf`), the development files of `libexpat` and a C compiler for the
   host tools of the Wayland build (`gcc`). Chromium's clang is downloaded by `gclient runhooks`.
 - About 100 GB of free disk space and, for linking `chrome`, at least 16 GB of RAM.
-- A Haiku x86_64 system (real machine or VM) reachable over SSH, used only to copy the sysroot.
-- For the package: the Haiku host tools `package`, `rc`, `xres` and `resattr` and the licence texts
+- A Haiku x86_64 system (real machine or VM) reachable over SSH, used to copy the sysroot and,
+  optionally, to deploy a build.
+- For the package: the Haiku host tools `package`, `rc`, `xres`, `resattr` and `addattr` and the licence texts
   from a Haiku source tree (see step 7).
 
 Environment variables (all optional, see [`paths.sh`](paths.sh)):
@@ -69,13 +71,43 @@ Environment variables (all optional, see [`paths.sh`](paths.sh)):
 | Variable | Default |
 |---|---|
 | `WORKSPACE` | the directory that contains this repository |
-| `CHROMIUM_SRC` | `$WORKSPACE/chromium158/src` |
+| `CHROMIUM158` | `$WORKSPACE/chromium158`; the directory that contains the Chromium checkout |
+| `CHROMIUM_SRC` | `$CHROMIUM158/src` |
 | `DEPOT_TOOLS` | `$WORKSPACE/depot_tools` |
 | `SYSROOT_BASE` | `$WORKSPACE/sysroot` |
 | `HAIKU_SYSROOT` | `$SYSROOT_BASE/current` |
 | `HAIKU_REFS` | `$WORKSPACE/refs` |
-| `HAIKU_SSH_HOST` | the ssh alias `haiku` |
+| `WAYLAND_BUILD` | `$WORKSPACE/wayland-server-build` |
+| `HAIKU_SSH_HOST` | `haiku`; see below |
 | `HAIKU_SOURCE` | unset; a Haiku source tree |
+| `HAIKU_TOOLS` | `$HAIKU_SOURCE/generated*/objects/linux/x86_64/release/tools` |
+| `HAIKU_LICENSES` | `$HAIKU_SOURCE/data/system/data/licenses` |
+| `HAIKU_PRIVATE_HEADERS` | `$HAIKU_SOURCE/headers/private`, then the private headers in the sysroot |
+
+To keep machine-specific settings without exporting them in every shell, create `paths.local.sh` in
+the root of this repository. Git ignores this file, and `paths.sh` reads it before setting the
+defaults. Assign defaults there so that the environment still takes precedence:
+
+```sh
+: "${HAIKU_SOURCE:=/path/to/haiku}"
+: "${HAIKU_SSH_HOST:=user@192.0.2.10}"
+```
+
+### Connecting to Haiku
+
+All scripts that connect to Haiku use `HAIKU_SSH_HOST`: `scripts/03-build-sysroot.sh`,
+`tools/make-sysroot.sh`, `tools/guest-install-pinned.sh`, `gn-work/deploy-chrome.sh`,
+`gn-work/cdp/js.sh` and the `--deploy` options of `native-shim/build-shim.sh` and
+`wayland-server/build-wayland-server.sh`. Set it to `user@host` or to a `Host` entry in
+`~/.ssh/config`. Key-based login must work. If the variable is unset, the scripts use the SSH host
+named `haiku`, which you can define like this (the older name `GUEST` is accepted when
+`HAIKU_SSH_HOST` is unset):
+
+```text
+Host haiku
+    HostName 192.0.2.10
+    User user
+```
 
 ## Building
 
@@ -109,8 +141,9 @@ HAIKU_SOURCE=/path/to/haiku scripts/07-package-hpkg.sh
    checks out the pinned base commit and runs `gclient sync` and `gclient runhooks`.
 2. **Patch.** `gn-work/apply-patches.sh` checks that every repository is at the revision recorded in
    the base commit, then applies `patches/chromium/*.patch` and the 14 sub-repository series with
-   `git am --3way`. The reverse direction, exporting the series from the branches, is
-   `gn-work/export-patches.sh`.
+   `git am --3way`. The reverse direction, exporting the series, is `gn-work/export-patches.sh`.
+   It exports the branch `haiku-port-159` of Chromium and of each sub-repository, or the current
+   HEAD of a repository that has no such branch.
 3. **Sysroot.** `tools/make-sysroot.sh` copies headers and libraries from the Haiku system and adds
    the pinned HaikuPorts packages. `scripts/03-build-sysroot.sh --install-packages` installs the
    pinned runtime packages on that system first. `REPO=<url>` selects another package mirror.
@@ -137,15 +170,24 @@ HAIKU_SOURCE=/path/to/haiku scripts/07-package-hpkg.sh
    git clone https://review.haiku-os.org/haiku
    git clone https://review.haiku-os.org/buildtools
    cd buildtools/jam && make && cd ../..
-   mkdir generated.x86_64 && cd generated.x86_64
-   ../../haiku/configure --cross-tools-source ../../buildtools --build-cross-tools x86_64
-   jam -q package rc xres resattr
+   mkdir haiku/generated.x86_64 && cd haiku/generated.x86_64
+   ../configure --cross-tools-source ../../buildtools --build-cross-tools x86_64
+   ../../buildtools/jam/jam -q package rc xres resattr addattr
    ```
 
-   Then set `HAIKU_TOOLS` to `generated.x86_64/objects/linux/x86_64/release/tools` and
-   `HAIKU_LICENSES` to `haiku/data/system/data/licenses`, or set `HAIKU_SOURCE` to the directory
-   that contains `haiku/` and `generated.x86_64/`.
+   Then set `HAIKU_SOURCE` to the `haiku/` directory, or set `HAIKU_TOOLS` to
+   `haiku/generated.x86_64/objects/linux/x86_64/release/tools` and `HAIKU_LICENSES` to
+   `haiku/data/system/data/licenses`.
 
+
+### Updating a build on Haiku
+
+`gn-work/deploy-chrome.sh` updates an existing Chromium installation in `/boot/home/chr` on Haiku
+over SSH: it replaces `chrome`, the native shim and the notification helper. For the first
+installation, copy the portable folder there and rename `Chromium` to `chrome`. The Haiku system
+needs `rc`, `xres`, `mimeset` and `catattr` for this. `wayland-server/build-wayland-server.sh --deploy`
+updates the bundled Wayland libraries. To run JavaScript in Chromium started with
+`--remote-debugging-port=9223`, use `gn-work/cdp/js.sh TARGET JS`.
 
 ### Optional Haiku kernel patches
 
