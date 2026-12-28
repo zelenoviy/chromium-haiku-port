@@ -30,7 +30,7 @@ is_component_build = $comp
 symbol_level = 0
 treat_warnings_as_errors = true
 use_custom_libcxx = true
-# PartitionAlloc off for Haiku comes from build_overrides/partition_alloc.gni (ADR-0009); a global
+# PartitionAlloc off for Haiku comes from build_overrides/partition_alloc.gni (see docs/STATUS.md); a global
 # arg here would also hit the Linux host toolchain and break its BRP assert.
 # use_allocator_shim = false  (declared in //base, add once base is in the graph)
 haiku_sysroot = "$HAIKU_SYSROOT"

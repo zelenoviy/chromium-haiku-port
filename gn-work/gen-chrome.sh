@@ -1,6 +1,6 @@
 #!/bin/bash
-# gen-chrome.sh [extra gn args] : gn gen out/haiku-chrome for stage 6 (minimal full chrome on Ozone-Wayland, ADR-0017).
-# Stage-5 args (gen-wl.sh) plus the minimal-chrome ones (stage 6.1 first guess). Root //tools/haiku_stage6 (= //chrome).
+# gen-chrome.sh [extra gn args] : gn gen out/haiku-chrome for Chromium on Haiku (see docs/adr/0018-wayland-server-bundled-in-chrome.md).
+# Root //tools/haiku_stage6 (= //chrome).
 # GN only, no ninja. Env: N = lines of error to show, LOG = log path. Rerunnable.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
@@ -19,11 +19,10 @@ ARGS=(
   'use_v8_context_snapshot = true'
   'ozone_platform_wayland = true' 'use_system_libwayland = true' 'use_wayland_gbm = false' 'use_xkbcommon = true'
   "haiku_pkg_config = \"$HAIKU_PORT/tools/haiku-pkg-config\""
-  # --- stage 6.1 minimal chrome: every line here is a deferred.md row ---
   'enable_printing = true' 'enable_print_preview = false' 'enable_pdf = true' 'use_cups = false'
   'enable_widevine = false'
   'use_kerberos = false'
-  # stage 6.1: side-effect features off where GN allows (deferred.md "Features switched off for minimal chrome")
+  # Turn off features that are not supported on Haiku.
   'enterprise_local_content_analysis = false'
   # 6.1 round 1: enterprise_watermark is on (is_haiku in its default; data_protection_ui_controller needs its mojom)
   # message center: Chrome's own notification popups until native BNotification (6.2); arg so content_shell is unchanged
@@ -31,8 +30,8 @@ ARGS=(
   'enable_bound_session_credentials = false' 'enable_hangout_services_extension = false'
   'enable_service_discovery = false' 'enable_mdns = false' 'enable_vr = false' 'enable_paint_preview = false'
   'enable_background_mode = false'
-  # ML/AI services, same list as gen-wl.sh (keeps the content_shell graph small)
-  'use_on_device_model_service = false'  # screen AI, on-device translation: forced by GN (deferred.md)
+  # ML/AI services (keeps the content_shell graph small)
+  'use_on_device_model_service = false'  # screen AI, on-device translation: forced by GN
   'webnn_use_tflite = false' 'webnn_use_litert = false'
 )
 [ -d "$CR/v8/tools/metagen" ] && ARGS+=('v8_use_metagen = false')

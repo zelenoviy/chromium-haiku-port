@@ -1,7 +1,6 @@
 #!/bin/bash
 # build-shim.sh [--deploy] : build libchromium_haiku_native.so (stage 6.2) and the notification click helper (6.2b) with the Haiku target clang + the
-# sysroot's gcc 13 libstdc++ (same C++ runtime as libbe in the guest image; flags proven by the libbe probe,
-# docs/notes/libbe-coexistence-probe.md). The C interface header comes from the Chromium tree
+# sysroot's gcc 13 libstdc++ (same C++ runtime as libbe in the guest image). The C interface header comes from the Chromium tree
 # (ui/haiku_native/haiku_native_api.h), so there is one copy. --deploy copies the library into lib/ next to Chromium
 # on the Haiku system (HAIKU_SSH_HOST) (/boot/home/chr/lib, where Chromium dlopens it since patch 0112; an old copy next to Chromium is removed)
 # and the click helper "chromium-notification-click" next to Chromium (its resources from
