@@ -23,7 +23,7 @@ index 4fd2a1af0d..a0d9d9f4e9 100644
  constexpr int kMaxEnumeratedDevices = 16;
 -// 10 ms at 48 kHz; Chromium's buffer does not have to match the mixer's
 -// (AudioOutputStreamHaiku re-blocks), this is only the preferred size.
-+// 10 ms: BSoundPlayer's default period on haiku-custom (960 frames at the
++// 10 ms: BSoundPlayer's default period on Haiku (960 frames at the
 +// 96 kHz mixer, Latency() 137.1 ms). Smaller player buffers cut Latency() by
 +// only a few milliseconds because the mixer itself runs 6144-frame / 64 ms
 +// buffers; larger player buffers raise Latency() almost 1:1. Chromium's

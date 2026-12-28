@@ -1,0 +1,25 @@
+From 08dfbd1f964bd5efbcb86e138ac4136996ffe004 Mon Sep 17 00:00:00 2001
+From: zelenoviy <zelenoviy@gmail.com>
+Date: Tue, 29 Dec 2026 06:12:01 +0700
+Subject: [PATCH] haiku: drop a test machine name from an audio comment
+
+---
+ media/audio/haiku/audio_manager_haiku.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/media/audio/haiku/audio_manager_haiku.cc b/media/audio/haiku/audio_manager_haiku.cc
+index a0d9d9f4e9..1d656952f9 100644
+--- a/media/audio/haiku/audio_manager_haiku.cc
++++ b/media/audio/haiku/audio_manager_haiku.cc
+@@ -31,7 +31,7 @@ namespace {
+ constexpr int kDefaultSampleRate = 48000;
+ constexpr int kDefaultInputBufferSize = 1024;
+ constexpr int kMaxEnumeratedDevices = 16;
+-// 10 ms: BSoundPlayer's default period on haiku-custom (960 frames at the
++// 10 ms: BSoundPlayer's default period on Haiku (960 frames at the
+ // 96 kHz mixer, Latency() 137.1 ms). Smaller player buffers cut Latency() by
+ // only a few milliseconds because the mixer itself runs 6144-frame / 64 ms
+ // buffers; larger player buffers raise Latency() almost 1:1. Chromium's
+-- 
+2.98.0
+
