@@ -1,12 +1,12 @@
 #!/bin/bash
 # Make a Haiku guest carry exactly the packages pinned in sysroot-packages.txt (runtime rows).
-# Usage: GUEST=haiku tools/guest-install-pinned.sh [--check]
+# Usage: HAIKU_SSH_HOST=user@host tools/guest-install-pinned.sh [--check]
 #   --check : only report (exit 1 if anything differs). Without it, missing packages are downloaded here,
 #             hash-checked and copied to /boot/system/packages of the guest (packagefs activates them). Never removes anything.
-# SSH: GUEST is an ssh host; SSH_CMD overrides the ssh command (e.g. a jump through another host). Rerunnable.
+# SSH: HAIKU_SSH_HOST is an ssh host; SSH_CMD overrides the ssh command (e.g. a jump through another host). Rerunnable.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
-GUEST=${GUEST:-haiku}
+GUEST=$HAIKU_SSH_HOST
 SSH=${SSH_CMD:-ssh -n}
 SCP=${SCP_CMD:-scp -q}
 MANIFEST=${MANIFEST:-$(dirname "$(realpath "$0")")/sysroot-packages.txt}

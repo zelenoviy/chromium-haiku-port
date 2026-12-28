@@ -8,12 +8,12 @@ set -euo pipefail
 S=$CHROMIUM158/src; P=$HAIKU_PORT; T=$(mktemp)
 trap 'rm -f "$T"' EXIT
 $S/third_party/llvm-build/Release+Asserts/bin/llvm-strip -o "$T" $S/out/haiku-chrome/chrome
-scp -q "$P/tests/native-shim/guest/"*.sh haiku:/boot/home/np/ 2>/dev/null || { ssh -n haiku 'mkdir -p /boot/home/np'; scp -q "$P/tests/native-shim/guest/"*.sh haiku:/boot/home/np/; }
-ssh -n haiku 'sh /boot/home/np/chr-stop.sh'
-scp -q "$T" haiku:/boot/home/chr/chrome.new
-scp -q "$P/native-shim/app.rdef" haiku:/boot/home/chr/app.rdef
-scp -q "$P/packaging/fonts.conf" haiku:/boot/home/chr/fonts.conf
-ssh -n haiku 'set -e; cd /boot/home/chr && chmod +x chrome.new && rc -o app.rsrc app.rdef && xres -o chrome.new app.rsrc \
+scp -q "$P/tests/native-shim/guest/"*.sh "$HAIKU_SSH_HOST":/boot/home/np/ 2>/dev/null || { ssh -n "$HAIKU_SSH_HOST" 'mkdir -p /boot/home/np'; scp -q "$P/tests/native-shim/guest/"*.sh "$HAIKU_SSH_HOST":/boot/home/np/; }
+ssh -n "$HAIKU_SSH_HOST" 'sh /boot/home/np/chr-stop.sh'
+scp -q "$T" "$HAIKU_SSH_HOST":/boot/home/chr/chrome.new
+scp -q "$P/native-shim/app.rdef" "$HAIKU_SSH_HOST":/boot/home/chr/app.rdef
+scp -q "$P/packaging/fonts.conf" "$HAIKU_SSH_HOST":/boot/home/chr/fonts.conf
+ssh -n "$HAIKU_SSH_HOST" 'set -e; cd /boot/home/chr && chmod +x chrome.new && rc -o app.rsrc app.rdef && xres -o chrome.new app.rsrc \
   && mv -f chrome.new chrome && mimeset -f chrome && catattr BEOS:APP_SIG chrome | tail -1'
 "$P/native-shim/build-shim.sh" --deploy
 echo "deployed chrome md5 $(md5sum "$T" | cut -c1-8)"

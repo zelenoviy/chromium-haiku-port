@@ -4,7 +4,7 @@
 # in $SYSROOT_BASE/hrevNNNNN, with $SYSROOT_BASE/current pointing to it.
 # The sysroot is copied over SSH from a running Haiku x86_64 system (a real machine or a VM)
 # by tools/make-sysroot.sh. Point it at that system with:
-#   HAIKU_SSH_HOST=<ssh host>   SSH target of the Haiku system (default: the ssh alias "haiku")
+#   HAIKU_SSH_HOST=<ssh host>   SSH target of the Haiku system, user@host or an alias (default: haiku)
 # The Haiku system needs sshd, gcc and the packages pinned in tools/sysroot-packages.txt
 # (fontconfig, the Wayland stack, libxkbcommon, libffi, xkeyboard_config).
 #   --install-packages   first install the pinned runtime packages on that system
@@ -24,7 +24,7 @@ esac
 done
 die() { echo "03-build-sysroot.sh: $*" >&2; exit 1; }
 
-GUEST=${HAIKU_SSH_HOST:-${GUEST:-haiku}}
+GUEST=$HAIKU_SSH_HOST
 export GUEST
 ssh -n -o BatchMode=yes "$GUEST" 'uname -s' 2>/dev/null | grep -q Haiku \
   || die "cannot reach a Haiku system over SSH as '$GUEST'; set HAIKU_SSH_HOST to its ssh host and make sure key-based login works"

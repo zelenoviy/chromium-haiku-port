@@ -31,16 +31,16 @@ CR="$CLANG_BIN" "$P/tools/hclang++" -std=c++17 -O2 -g0 -frtti -fexceptions -Wall
 echo "built $O/chromium-notification-click ($(stat -c %s "$O/chromium-notification-click") bytes)"
 echo "built $O/libchromium_haiku_native.so ($(stat -c %s "$O/libchromium_haiku_native.so") bytes)"
 if [ "${1:-}" = "--deploy" ]; then
-  ssh -n haiku 'mkdir -p /boot/home/chr/lib'
-  scp -q "$O/libchromium_haiku_native.so" haiku:/boot/home/chr/lib/libchromium_haiku_native.so.new
-  ssh -n haiku 'cd /boot/home/chr && mv -f lib/libchromium_haiku_native.so.new lib/libchromium_haiku_native.so \
+  ssh -n "$HAIKU_SSH_HOST" 'mkdir -p /boot/home/chr/lib'
+  scp -q "$O/libchromium_haiku_native.so" "$HAIKU_SSH_HOST":/boot/home/chr/lib/libchromium_haiku_native.so.new
+  ssh -n "$HAIKU_SSH_HOST" 'cd /boot/home/chr && mv -f lib/libchromium_haiku_native.so.new lib/libchromium_haiku_native.so \
     && rm -f libchromium_haiku_native.so'
-  scp -q "$O/chromium-notification-click" haiku:/boot/home/chr/chromium-notification-click.new
-  scp -q "$H/notification_click_helper.rdef" haiku:/boot/home/chr/notification_click_helper.rdef
-  ssh -n haiku 'set -e; cd /boot/home/chr && chmod +x chromium-notification-click.new \
+  scp -q "$O/chromium-notification-click" "$HAIKU_SSH_HOST":/boot/home/chr/chromium-notification-click.new
+  scp -q "$H/notification_click_helper.rdef" "$HAIKU_SSH_HOST":/boot/home/chr/notification_click_helper.rdef
+  ssh -n "$HAIKU_SSH_HOST" 'set -e; cd /boot/home/chr && chmod +x chromium-notification-click.new \
     && rc -o notification_click_helper.rsrc notification_click_helper.rdef \
     && xres -o chromium-notification-click.new notification_click_helper.rsrc \
     && mv -f chromium-notification-click.new chromium-notification-click && mimeset -f chromium-notification-click \
     && catattr BEOS:APP_SIG chromium-notification-click | tail -1'
-  echo "deployed to haiku:/boot/home/chr"
+  echo "deployed to $HAIKU_SSH_HOST:/boot/home/chr"
 fi

@@ -10,6 +10,7 @@
 #   HAIKU_SYSROOT   sysroot used for the build (default $SYSROOT_BASE/current)
 #   HAIKU_REFS      clones of X547/wayland and X547/wayland-server (default $WORKSPACE/refs)
 #   WAYLAND_BUILD   scratch directory of the bundled Wayland build (default $WORKSPACE/wayland-server-build)
+#   HAIKU_SSH_HOST  SSH target of the Haiku system, user@host or a Host from ~/.ssh/config (default: haiku)
 #   HAIKU_SOURCE    Haiku source tree: private headers for the Wayland server, host tools and licence
 #                   texts for the package (optional; see README.md)
 WORKSPACE=${WORKSPACE:-$(dirname "$HAIKU_PORT")}
@@ -27,3 +28,5 @@ HAIKU_SOURCE=${HAIKU_SOURCE:-}
 # Local defaults of the original development layout, used only when the directory exists.
 HAIKU_CUSTOM=${HAIKU_CUSTOM:-$PROJECTS/haiku-os/custom}
 FORK_SOURCES=${FORK_SOURCES:-$PROJECTS/haiku-forks/sources}
+# GUEST is still accepted as an alias when HAIKU_SSH_HOST is unset.
+HAIKU_SSH_HOST=${HAIKU_SSH_HOST:-${GUEST:-haiku}}

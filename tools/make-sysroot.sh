@@ -1,16 +1,16 @@
 #!/bin/bash
-# Build a Haiku sysroot from the running test guest (ssh host "haiku").
+# Build a Haiku sysroot from a running Haiku system over SSH (HAIKU_SSH_HOST, see paths.sh).
 # Layout: <sysroot>/boot/system/... (mirrors the guest, which is what clang's Haiku driver expects:
 #   --sysroot=S  =>  S/boot/system/develop/headers/..., -L S/boot/system/lib, -L S/boot/system/develop/lib)
 # Result: $SYSROOT_BASE/hrevNNNNN/ and symlink $SYSROOT_BASE/current -> hrevNNNNN. Rerunnable.
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
 set -euo pipefail
 rmr() { [ -e "$1" ] && chmod -R u+w "$1"; rm -rf "$1"; }   # guest files are read-only
-GUEST=${GUEST:-haiku}
+GUEST=$HAIKU_SSH_HOST
 BASE=${BASE:-$SYSROOT_BASE}
 
 hrev=$(ssh -n "$GUEST" 'uname -v' | grep -o 'hrev[0-9]*' | head -1)
-[ -n "$hrev" ] || { echo "cannot determine hrev" >&2; exit 1; }
+[ -n "$hrev" ] || { echo "cannot determine the Haiku revision on SSH host '$GUEST'; set HAIKU_SSH_HOST (see README.md)" >&2; exit 1; }
 # gcc support dir used by the guest's gcc (crtbegin*.o, libgcc*.a, libstdc++ headers, ...)
 gccdir=$(ssh -n "$GUEST" 'realpath "$(dirname "$(gcc -print-libgcc-file-name)")"')
 case "$gccdir" in /boot/system/*) ;; *) echo "unexpected gcc dir: $gccdir" >&2; exit 1;; esac

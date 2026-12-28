@@ -204,10 +204,10 @@ mkdir -p "$O/licenses"; cp -f "$H"/licenses/* "$O/licenses/"
 echo "built Wayland private stack in $O/lib/:"
 ls -lh "$O/lib/"
 if [ "${1:-}" = "--deploy" ]; then
-  ssh -n haiku 'rm -rf /boot/home/chr/lib.new && mkdir -p /boot/home/chr/lib.new /boot/home/chr/licenses/wayland-server'
-  scp -q "$O"/lib/* haiku:/boot/home/chr/lib.new/
-  ssh -n haiku 'cd /boot/home/chr && { [ ! -e lib/libchromium_haiku_native.so ] || mv lib/libchromium_haiku_native.so lib.new/; } \
+  ssh -n "$HAIKU_SSH_HOST" 'rm -rf /boot/home/chr/lib.new && mkdir -p /boot/home/chr/lib.new /boot/home/chr/licenses/wayland-server'
+  scp -q "$O"/lib/* "$HAIKU_SSH_HOST":/boot/home/chr/lib.new/
+  ssh -n "$HAIKU_SSH_HOST" 'cd /boot/home/chr && { [ ! -e lib/libchromium_haiku_native.so ] || mv lib/libchromium_haiku_native.so lib.new/; } \
     && rm -rf lib && mv lib.new lib && rm -rf wayland-server-inproc.so licenses/x512-server'
-  scp -q "$O"/licenses/* haiku:/boot/home/chr/licenses/wayland-server/
-  echo "deployed to haiku:/boot/home/chr/lib/ (private copy): $(ls "$O/lib" | tr '\n' ' ')"
+  scp -q "$O"/licenses/* "$HAIKU_SSH_HOST":/boot/home/chr/licenses/wayland-server/
+  echo "deployed to $HAIKU_SSH_HOST:/boot/home/chr/lib/ (private copy): $(ls "$O/lib" | tr '\n' ' ')"
 fi
