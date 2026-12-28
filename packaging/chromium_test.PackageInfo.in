@@ -3,7 +3,7 @@ version			@VERSION@-@REVISION@
 architecture	x86_64
 summary			"Chromium for Haiku (test package)"
 description		"TEST package of the Chromium 159 port to Haiku (Ozone Wayland on the Wayland server bundled in the package). \
-Not for general use: it needs the Haiku kernel patches of the port (see docs/notes/packaging-test.md) and is not sandboxed: \
+Not for general use: it needs the Haiku kernel patches of the port (see patches/haiku/) and is not sandboxed: \
 Haiku has no seccomp or namespaces. Optional recommended font packages for color emoji and Arabic/Hebrew/Devanagari scripts: pkgman install noto_emoji_color noto_regional."
 vendor			"The Chromium Authors"
 packager		"zelenoviy <zelenoviy@gmail.com>"

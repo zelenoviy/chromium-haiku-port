@@ -53,7 +53,6 @@ listed in [docs/STATUS.md](docs/STATUS.md).
 | `gn-work/` | GN generation (`gen-chrome.sh`, `gen-haiku.sh`), patch export/apply, build helpers |
 | `tools/` | Sysroot creation (`make-sysroot.sh`, `sysroot-packages.txt`), `hclang`/`hclang++`, pkg-config wrapper |
 | `packaging/` | `.hpkg` creation (`make-hpkg.sh`), launchers, fontconfig configuration |
-| `tests/` | Small reproducers and test helpers used during development |
 | `docs/` | Status, architecture decisions (`docs/adr/`) and credits |
 | `paths.sh` | Paths shared by all scripts, overridable through environment variables |
 
