@@ -15,6 +15,15 @@ CR=${CR:-$CHROMIUM_SRC}; SR=${SR:-$HAIKU_SYSROOT}
 CLANG=$CR/third_party/llvm-build/Release+Asserts/bin/clang
 PIN=$(awk '$1!~/^#/ && NF {print $1; exit}' "$H/UPSTREAM-PIN")
 WLPIN=$(awk '$1!~/^#/ && NF {print $1; exit}' "$H/LIBWAYLAND-PIN")
+# Fetch the pinned sources when this script is run without scripts/04-build-native-shim.sh.
+for pair in wayland:wayland-x547 wayland-server:wayland-server-x547; do
+  name=${pair%%:*}; dir=$REFS/${pair#*:}
+  if [ ! -d "$dir/.git" ]; then
+    mkdir -p "$REFS"
+    git clone -q "https://github.com/X547/$name.git" "$dir"
+  fi
+done
+
 mkdir -p "$W" "$O/lib" "$O/dev-lib" "$O/pkgconfig"
 
 # Remove any legacy unprefixed filenames from out/wayland-server/lib
