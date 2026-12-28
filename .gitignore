@@ -1,7 +1,6 @@
 # build outputs and scratch
 out/
 tests-libcxx/out/
-gn-work/default-ninja-before/
 *.o
 *.a
 *.so
