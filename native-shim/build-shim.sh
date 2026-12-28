@@ -3,7 +3,7 @@
 # sysroot's gcc 13 libstdc++ (same C++ runtime as libbe in the guest image; flags proven by the libbe probe,
 # docs/notes/libbe-coexistence-probe.md). The C interface header comes from the Chromium tree
 # (ui/haiku_native/haiku_native_api.h), so there is one copy. --deploy copies the library into lib/ next to Chromium
-# in the WSL guest (/boot/home/chr/lib, where Chromium dlopens it since patch 0112; an old copy next to Chromium is removed)
+# on the Haiku system (HAIKU_SSH_HOST) (/boot/home/chr/lib, where Chromium dlopens it since patch 0112; an old copy next to Chromium is removed)
 # and the click helper "chromium-notification-click" next to Chromium (its resources from
 # notification_click_helper.rdef: signature application/x-vnd.Chromium-NotificationClick; rc + xres + mimeset
 # in the guest). Rerunnable.
