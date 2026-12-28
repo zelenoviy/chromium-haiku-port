@@ -13,9 +13,16 @@
 #   HAIKU_SSH_HOST  SSH target of the Haiku system, user@host or a Host from ~/.ssh/config (default: haiku)
 #   HAIKU_SOURCE    Haiku source tree: private headers for the Wayland server, host tools and licence
 #                   texts for the package (optional; see README.md)
+#   HAIKU_TOOLS     directory with the Haiku host tools package, rc, xres, resattr and addattr
+#   HAIKU_LICENSES  directory with the Haiku licence texts (default $HAIKU_SOURCE/data/system/data/licenses)
+#   HAIKU_PRIVATE_HEADERS  private Haiku headers for the Wayland server (default: HAIKU_SOURCE, then the sysroot)
+# Optional machine-specific settings. Git ignores paths.local.sh. To let the environment take
+# precedence, assign defaults there with: : "${HAIKU_SOURCE:=/path/to/haiku}"
+if [ -f "$HAIKU_PORT/paths.local.sh" ]; then
+  . "$HAIKU_PORT/paths.local.sh"
+fi
+
 WORKSPACE=${WORKSPACE:-$(dirname "$HAIKU_PORT")}
-CHROMIUM_PROJECT=$WORKSPACE
-PROJECTS=$(dirname "$CHROMIUM_PROJECT")
 CHROMIUM158=${CHROMIUM158:-$WORKSPACE/chromium158}
 CHROMIUM_SRC=${CHROMIUM_SRC:-$CHROMIUM158/src}
 DEPOT_TOOLS=${DEPOT_TOOLS:-$WORKSPACE/depot_tools}
@@ -25,8 +32,5 @@ WAYLAND_BUILD=${WAYLAND_BUILD:-$WORKSPACE/wayland-server-build}
 HAIKU_REFS=${HAIKU_REFS:-$WORKSPACE/refs}
 REFS=$HAIKU_REFS
 HAIKU_SOURCE=${HAIKU_SOURCE:-}
-# Local defaults of the original development layout, used only when the directory exists.
-HAIKU_CUSTOM=${HAIKU_CUSTOM:-$PROJECTS/haiku-os/custom}
-FORK_SOURCES=${FORK_SOURCES:-$PROJECTS/haiku-forks/sources}
 # GUEST is still accepted as an alias when HAIKU_SSH_HOST is unset.
 HAIKU_SSH_HOST=${HAIKU_SSH_HOST:-${GUEST:-haiku}}

@@ -30,3 +30,5 @@ __pycache__/
 /docs-internal/
 # local-only tests and soak checks
 /tests/
+# machine-specific build settings
+/paths.local.sh

@@ -178,12 +178,11 @@ declare -A XP=( [Wayland]=$WL/protocol/wayland.xml [XdgShell]=${CP[xdg-shell]} [
 for n in "${!XP[@]}"; do "$SC" private-code-cpp "${XP[$n]}" "$G/$n.cpp"; "$SC" server-header-cpp "${XP[$n]}" "$G/$n.h"; done
 SRCS=$(sed -n "/shared_library('wayland-server-inproc'/,/wl_files/p" meson.build | grep -o "'[A-Za-z]*\.cpp'" | tr -d "'")
 # Private Haiku headers (headers/private/{shared,interface,system}). In order:
-# HAIKU_PRIVATE_HEADERS, $HAIKU_SOURCE/headers/private, a local Haiku source checkout, or the
+# HAIKU_PRIVATE_HEADERS, $HAIKU_SOURCE/headers/private, or the
 # private headers installed in the sysroot by the haiku_devel package.
 HDR=${HAIKU_PRIVATE_HEADERS:-}
 if [ -z "$HDR" ]; then
-  for c in ${HAIKU_SOURCE:+"$HAIKU_SOURCE/headers/private"} "$FORK_SOURCES/haiku-vanilla/headers/private" \
-           "$HAIKU_CUSTOM/haiku/headers/private" "$SR/boot/system/develop/headers/private"; do
+  for c in ${HAIKU_SOURCE:+"$HAIKU_SOURCE/headers/private"} "$SR/boot/system/develop/headers/private"; do
     [ -d "$c/shared" ] && { HDR=$c; break; }
   done
 fi

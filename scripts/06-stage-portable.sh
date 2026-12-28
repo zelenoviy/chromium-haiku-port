@@ -37,7 +37,8 @@ if [ -z "${HAIKU_TOOLS:-}" ] && [ -n "$HAIKU_SOURCE" ]; then
     [ -d "$g/objects/linux/x86_64/release/tools" ] && { HAIKU_TOOLS=$g/objects/linux/x86_64/release/tools; break; }
   done
 fi
-TOOLS=${HAIKU_TOOLS:-$HAIKU_CUSTOM/generated-vm.x86_64/objects/linux/x86_64/release/tools}
+TOOLS=${HAIKU_TOOLS:-}
+[ -n "$TOOLS" ] || { echo "Haiku host tools not found; set HAIKU_SOURCE to a Haiku source tree with built host tools, or set HAIKU_TOOLS (see README.md)" >&2; exit 1; }
 tool() { if [ -x "$TOOLS/$1/$1" ]; then echo "$TOOLS/$1/$1"; elif [ -x "$TOOLS/$1" ]; then echo "$TOOLS/$1";
          else die "no host $1 in $TOOLS (set HAIKU_TOOLS or HAIKU_SOURCE)"; fi; }
 RC=$(tool rc); XRES=$(tool xres)

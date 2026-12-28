@@ -39,7 +39,8 @@ if [ -z "${HAIKU_TOOLS:-}" ] && [ -n "$HAIKU_SOURCE" ]; then
     [ -d "$g/objects/linux/x86_64/release/tools" ] && { HAIKU_TOOLS=$g/objects/linux/x86_64/release/tools; break; }
   done
 fi
-TOOLS=${HAIKU_TOOLS:-$HAIKU_CUSTOM/generated-vm.x86_64/objects/linux/x86_64/release/tools}
+TOOLS=${HAIKU_TOOLS:-}
+[ -n "$TOOLS" ] || { echo "Haiku host tools not found; set HAIKU_SOURCE to a Haiku source tree with built host tools, or set HAIKU_TOOLS (see README.md)" >&2; exit 1; }
 STRIP=$CR/third_party/llvm-build/Release+Asserts/bin/llvm-strip
 tool() { if [ -x "$TOOLS/$1/$1" ]; then echo "$TOOLS/$1/$1"; elif [ -x "$TOOLS/$1" ]; then echo "$TOOLS/$1";
          else echo "no host $1 in $TOOLS (set HAIKU_TOOLS)" >&2; exit 1; fi; }
@@ -116,7 +117,8 @@ ln -s ../apps/Chromium/Chromium "$STAGE/bin/chromium"
 ln -s ../../../../apps/Chromium/Chromium "$STAGE/data/deskbar/menu/Applications/Chromium"
 sed "s/@VERSION@/$VERSION/g; s/@REVISION@/$REV/g" "$P/packaging/chromium.PackageInfo.in" > "$STAGE/.PackageInfo"
 # the package tool wants every licence named in .PackageInfo as a text in data/licenses (texts: Haiku source tree)
-LIC=${HAIKU_LICENSES:-${HAIKU_SOURCE:-$HAIKU_CUSTOM/haiku}/data/system/data/licenses}
+LIC=${HAIKU_LICENSES:-${HAIKU_SOURCE:+$HAIKU_SOURCE/data/system/data/licenses}}
+[ -n "$LIC" ] && [ -d "$LIC" ] || { echo "Haiku licence texts not found; set HAIKU_SOURCE or HAIKU_LICENSES (see README.md)" >&2; exit 1; }
 mkdir -p "$STAGE/data/licenses"
 sed -n '/^licenses/,/^}/p' "$STAGE/.PackageInfo" | grep '"' | tr -d '\t"' | while IFS= read -r l; do
   cp "$LIC/$l" "$STAGE/data/licenses/$l"; done
