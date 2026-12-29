@@ -1,0 +1,7 @@
+name chromium-haiku
+vendor "The Chromium Authors"
+summary "Chromium web browser for Haiku (x86_64)"
+priority 1
+baseurl https://zelenoviy.github.io/chromium-haiku-port
+identifier tag:github.com,2026:zelenoviy/chromium-haiku-port
+architecture x86_64

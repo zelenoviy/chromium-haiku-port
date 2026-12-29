@@ -1,0 +1,58 @@
+name: Deploy Haiku package repository to GitHub Pages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download latest release repository and packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _site/packages
+          gh release download --repo "${{ github.repository }}" --pattern "repo" --pattern "repo.sha256" --pattern "repo.info" --dir _site
+          gh release download --repo "${{ github.repository }}" --pattern "*.hpkg" --dir _site/packages
+          cat > _site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>Chromium for Haiku OS — Package Repository</title></head>
+          <body>
+          <h1>Chromium for Haiku OS (x86_64)</h1>
+          <p>Haiku package repository for <a href="https://github.com/zelenoviy/chromium-haiku-port">chromium-haiku-port</a>.</p>
+          <h2>Install</h2>
+          <pre>pkgman add-repo https://zelenoviy.github.io/chromium-haiku-port
+pkgman refresh
+pkgman install chromium</pre>
+          <p>Or search for <strong>Chromium</strong> in HaikuDepot after adding the repository.</p>
+          </body>
+          </html>
+          HTML
+          ls -lh _site _site/packages
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
