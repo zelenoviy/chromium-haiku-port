@@ -15,7 +15,8 @@
 # with @VERSION@ = <chromium version> or <chromium version>~<suffix>. Layout as RChromium (prior art: renku rchromium make-hpkg.sh):
 # apps/Chromium/, bin/chromium symlink, Deskbar menu entry. Stops if the Wayland server or the native shim is older than
 # its sources (rebuild them first). The .hpkg is a build product and is never committed. Rerunnable.
-# Env: CR (Chromium src, default $CHROMIUM_SRC), HAIKU_TOOLS (host tools of the Haiku build tree),
+# Env: CR (Chromium src, default $CHROMIUM_SRC), BUILD_DIR (default $CR/out/haiku-chrome),
+#      HAIKU_TOOLS (host tools of the Haiku build tree),
 #      LOCALES (default "en-US ru"), OUT (default $HAIKU_PORT/out/packaging),
 #      HAIKU_SOURCE, HAIKU_LICENSES (see paths.sh).
 HAIKU_PORT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); . "$HAIKU_PORT/paths.sh"
@@ -32,7 +33,7 @@ fi
 if [[ -n $SUFFIX && ! $SUFFIX =~ ^[A-Za-z0-9_]+$ ]] || [[ ! $REV =~ ^[0-9]+$ ]]; then
   echo "usage: $0 [suffix, e.g. rc1] [revision, default 1]" >&2; exit 2; fi
 P=$(cd "$(dirname "$0")/.." && pwd)
-CR=${CR:-$CHROMIUM_SRC}; B=$CR/out/haiku-chrome
+CR=${CR:-$CHROMIUM_SRC}; B=${BUILD_DIR:-$CR/out/haiku-chrome}
 NS=$P/out/native-shim; WS=$P/out/wayland-server
 OUT=${OUT:-$P/out/packaging}; LOCALES=${LOCALES:-en-US ru}
 if [ -z "${HAIKU_TOOLS:-}" ] && [ -n "$HAIKU_SOURCE" ]; then
@@ -78,7 +79,8 @@ STRIPPED_MD5=$(md5sum "$APP/Chromium" | cut -d' ' -f1)
 cp "$B"/chrome_100_percent.pak "$B"/chrome_200_percent.pak "$B"/resources.pak "$B"/icudtl.dat "$B"/snapshot_blob.bin "$B"/v8_context_snapshot.bin "$APP/"
 for l in $LOCALES; do cp "$B/locales/$l.pak" "$APP/locales/"; done
 cp "$NS/chromium-notification-click" "$APP/"
-cp "$B/libvk_swiftshader.so" "$B/vk_swiftshader_icd.json" "$P/packaging/fonts.conf" "$APP/"
+"$STRIP" --strip-unneeded -o "$APP/libvk_swiftshader.so" "$B/libvk_swiftshader.so"
+cp "$B/vk_swiftshader_icd.json" "$P/packaging/fonts.conf" "$APP/"
 L=$P/packaging/launchers
 # shellcheck disable=SC2054,SC2016 # commas separate linker options; $ORIGIN is expanded by the loader
 RPATH_FLAGS=(-Wl,--disable-new-dtags '-Wl,-rpath=$ORIGIN/lib:$ORIGIN:/boot/system/lib')
