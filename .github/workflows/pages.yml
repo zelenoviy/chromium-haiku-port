@@ -28,21 +28,19 @@ jobs:
           mkdir -p _site/packages
           gh release download --repo "${{ github.repository }}" --pattern "repo" --pattern "repo.sha256" --pattern "repo.info" --dir _site
           gh release download --repo "${{ github.repository }}" --pattern "*.hpkg" --dir _site/packages
-          cat > _site/index.html <<'HTML'
-          <!doctype html>
-          <html lang="en">
-          <head><meta charset="utf-8"><title>Chromium for Haiku OS — Package Repository</title></head>
-          <body>
-          <h1>Chromium for Haiku OS (x86_64)</h1>
-          <p>Haiku package repository for <a href="https://github.com/zelenoviy/chromium-haiku-port">chromium-haiku-port</a>.</p>
-          <h2>Install</h2>
-          <pre>pkgman add-repo https://zelenoviy.github.io/chromium-haiku-port
-pkgman refresh
-pkgman install chromium</pre>
-          <p>Or search for <strong>Chromium</strong> in HaikuDepot after adding the repository.</p>
-          </body>
-          </html>
-          HTML
+          printf '%s\n' \
+            '<!doctype html>' \
+            '<html lang="en">' \
+            '<head><meta charset="utf-8"><title>Chromium for Haiku OS — Package Repository</title></head>' \
+            '<body>' \
+            '<h1>Chromium for Haiku OS (x86_64)</h1>' \
+            '<p>Haiku package repository for <a href="https://github.com/zelenoviy/chromium-haiku-port">chromium-haiku-port</a>.</p>' \
+            '<h2>Install</h2>' \
+            '<pre>pkgman add-repo https://zelenoviy.github.io/chromium-haiku-port' \
+            'pkgman refresh' \
+            'pkgman install chromium</pre>' \
+            '<p>Or search for <strong>Chromium</strong> in HaikuDepot after adding the repository.</p>' \
+            '</body></html>' > _site/index.html
           ls -lh _site _site/packages
 
       - name: Setup Pages
