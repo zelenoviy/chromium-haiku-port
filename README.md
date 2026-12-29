@@ -7,6 +7,22 @@ result runs on Haiku as a normal application or as an `.hpkg` package.
 The port is based on Chromium **159.0.8154.115** (commit `e5982cbe73ad11a203eb68b4c9ca5147251f7056`,
 tag `haiku-base-159`). The Chromium changes are kept as patch series in [`patches/`](patches/).
 
+## Install
+
+Prebuilt x86_64 packages for Haiku and RenkuOS are published through a Haiku package repository on
+GitHub Pages and as `.hpkg` downloads in [Releases](https://github.com/zelenoviy/chromium-haiku-port/releases).
+
+Add the repository once and install Chromium with `pkgman` (or through HaikuDepot):
+
+```sh
+pkgman add-repo https://zelenoviy.github.io/chromium-haiku-port
+pkgman refresh
+pkgman install chromium
+```
+
+Future releases arrive through normal system updates (`pkgman update`). Optional font coverage for
+extra scripts: `pkgman install noto_regional`.
+
 ## Architecture
 
 - **Native Ozone backend** (`--ozone-platform=haiku`, the default). Windows, input, cursors,
