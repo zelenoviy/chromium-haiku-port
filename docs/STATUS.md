@@ -1,6 +1,30 @@
 # Status
 
-Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-29.
+Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-30.
+
+## Release
+
+The first release, [v159.0.8154.115-1](https://github.com/zelenoviy/chromium-haiku-port/releases/tag/v159.0.8154.115-1),
+is published as the package `chromium-159.0.8154.115-1-x86_64.hpkg` (about 146 MB). It is also
+available through the Haiku package repository at <https://zelenoviy.github.io/chromium-haiku-port>:
+
+```sh
+pkgman add-repo https://zelenoviy.github.io/chromium-haiku-port
+pkgman refresh
+pkgman install chromium
+```
+
+The package is larger than the 100 MB limit for files stored in git, so it is attached to the GitHub
+release. When a release is published, a GitHub Actions workflow downloads the release assets
+(`repo`, `repo.sha256`, `repo.info` and the packages) and deploys them to GitHub Pages, with the
+packages in `packages/`. A new release therefore updates the package repository automatically.
+
+**Release build.** The release is built in a separate output directory with the same GN arguments as
+the development build, plus `dcheck_always_on = false` and `symbol_level = 1`. The development
+build is a non-official release build, so Chromium enables its DCHECK checks there by default; a
+failed DCHECK is useful during development but must not stop the browser for users. `symbol_level = 1`
+keeps function names and line numbers in the unstripped binary, which is kept aside to analyse crash
+reports, while the binaries in the package are stripped.
 
 ## What works
 
@@ -43,41 +67,81 @@ Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-29.
 
 **Security and packaging**
 - Dynamic sandbox on RenkuOS: child processes run in a team jail with a system call filter when
-  libroot provides `enter_team_jail` and `restrict_syscalls`.
+  libroot provides `enter_team_jail` and `restrict_syscalls`. Font access of the renderer inside
+  the RenkuOS jail was verified on 2026-12-28: Latin, Cyrillic and Japanese text render without
+  errors (emoji need a font that contains them, as outside the jail).
 - Release package `chromium-*.hpkg` with both backends, the bundled Wayland libraries, their licences
-  and one Deskbar launcher, `Chromium`.
+  and one Deskbar launcher, `Chromium`. The package installs and updates through `pkgman` and
+  HaikuDepot from the package repository above.
 
 ## What remains
 
-**Port**
-- Check startup time on the kernel with the mutex fix.
+**Checks**
 - Run a 4-hour soak test and check whether the number of memory areas keeps growing.
 - Test audio output and microphone input on real hardware and tune latency.
-- Check font access of the renderer inside the RenkuOS jail.
-- HaikuPorts recipe for the release package.
-- Smaller items: explicit drag-exit event for tab dragging instead of the current workaround,
-  global shortcuts for extensions, whole-tree GN load without `--root-target`, crash dumps with
-  stack memory, manual check of the print dialogs, camera capture on real hardware.
-- Later: native build of Chromium on Haiku itself and a HaikuPorts recipe.
+- Check the print dialogs and camera capture manually.
 
-**Haiku OS (upstream)**
-- [`patches/haiku/`](../patches/haiku/) holds 11 patches against Haiku hrev60724, prepared for
-  upstream but not yet submitted:
+**Smaller port items**
+- Tab dragging: an explicit drag-exit event instead of the current workaround.
+- Global keyboard shortcuts for extensions. Haiku has no API for an application to register a
+  system-wide shortcut, so extension shortcuts currently work only while a Chromium window is active.
+- Crash dumps with stack memory. The dumps contain the call stack but not the stack contents.
+- Whole-tree GN load without `--root-target`.
+- Later: native build of Chromium on Haiku itself.
 
-  | Patch | Summary |
-  |---|---|
-  | 0001 | `wait_for_thread()` fails for a thread that is exiting |
-  | 0002, 0003 | synchronize the TSCs of all CPUs (IA32_TSC_ADJUST), do not reset TSCs already in sync |
-  | 0004, 0005 | keep MXCSR and the x87 control word on syscall exit and in syscall signal frames |
-  | 0006 | unnamed semaphore waiters are not woken after another waiter's timeout |
-  | 0007–0009 | `mmap(MAP_FIXED)`, `mprotect` and `munmap` inside large reservations scale with the reservation size; sparse page protections |
-  | 0010 | aligned allocation in the runtime_loader heap can fail although there is room |
-  | 0011 | kernel mutexes spin while the holder runs (from RenkuOS) |
+**Open question: GPU acceleration**
+3D (WebGL) is rendered on the CPU by SwiftShader; there is no hardware acceleration. This depends on
+GPU drivers in Haiku and its forks and stays open until that is settled. Chromium's 3D layers, ANGLE
+(WebGL) and Dawn (WebGPU), work best on top of Vulkan, and ANGLE can also use OpenGL ES. Besides the
+driver, a Vulkan driver needs a window surface extension, and the forks currently use different ones
+(`VK_RFIVE_view_surface` in R5, `VK_RENKU_surface` in RenkuOS). Options:
+- wait for a common Vulkan window surface extension and write one backend for all systems;
+- add presentation for each existing surface extension separately;
+- use OpenGL ES through Mesa where it already runs on hardware, and run ANGLE on top of it (WebGPU
+  would not be covered).
 
-- Other Haiku issues found during the port, not yet reported: at most 32 file descriptors per
-  `SCM_RIGHTS` message, `MSG_CTRUNC` without ancillary data, `pthread_join()` returning `ESRCH`,
-  `timegm()` off by one second before 1970, `MCAST_JOIN_GROUP` failing with `EINVAL`, and missing
-  dual-stack and multicast features in the network stack.
+**Haiku OS patches and issues**
+
+[`patches/haiku/`](../patches/haiku/) holds 11 patches against Haiku, found while porting Chromium.
+Their status in RenkuOS:
+
+| Patch | Summary | RenkuOS status |
+|---|---|---|
+| 0001 | `wait_for_thread()` fails for a thread that is exiting (`pthread_join()` returns `ESRCH`) | fixed by RenkuOS independently ([#1589](https://github.com/RenkuOS/Source/pull/1589)) |
+| 0002, 0003 | synchronize the TSCs of all CPUs (IA32_TSC_ADJUST), do not reset TSCs already in sync | merged, [#2144](https://github.com/RenkuOS/Source/pull/2144) |
+| 0004, 0005 | keep MXCSR and the x87 control word on syscall exit and in syscall signal frames | merged, [#2142](https://github.com/RenkuOS/Source/pull/2142) |
+| 0006 | unnamed semaphore waiters are not woken after another waiter's timeout | not affected: the upstream regression that causes it (df4b5b5804) is not in RenkuOS |
+| 0007 | `mmap(MAP_FIXED)`, `mprotect` and `munmap` inside large reservations scale with the reservation size | open, [#2141](https://github.com/RenkuOS/Source/pull/2141) |
+| 0008, 0009 | sparse page protections; committed pages counted from the chunks | merged, [#2140](https://github.com/RenkuOS/Source/pull/2140) |
+| 0010 | aligned allocation in the runtime_loader heap can fail although there is room | merged, [#2143](https://github.com/RenkuOS/Source/pull/2143) |
+| 0011 | kernel mutexes spin while the holder runs | RenkuOS's own change, ported from air/OS; still open there as [#2055](https://github.com/RenkuOS/Source/pull/2055) |
+
+Other changes in RenkuOS:
+- app_server crash caused by a stale focus pointer when a window is removed: merged,
+  [#2380](https://github.com/RenkuOS/Source/pull/2380).
+- Clear the x87/MMX registers on context switch and `exec()`: open,
+  [#2418](https://github.com/RenkuOS/Source/pull/2418).
+- TSC monotonicity test on 32-bit SMP and without an invariant TSC: open,
+  [#2417](https://github.com/RenkuOS/Source/pull/2417).
+
+Other Haiku issues found during the port:
+
+| Issue | RenkuOS status |
+|---|---|
+| at most 32 file descriptors per `SCM_RIGHTS` message | not fixed |
+| `MSG_CTRUNC` set for a message without ancillary data | fixed by RenkuOS ([#144](https://github.com/RenkuOS/Source/pull/144)) |
+| `pthread_join()` returning `ESRCH` | same as patch 0001, fixed by RenkuOS |
+| `timegm()` off by one second before 1970 | not fixed |
+| `MCAST_JOIN_GROUP` failing with `EINVAL` | fixed by RenkuOS |
+| no dual-stack sockets (IPv6 sockets accepting IPv4) | not in main; open as [#2361](https://github.com/RenkuOS/Source/pull/2361) (TCP) and [#2362](https://github.com/RenkuOS/Source/pull/2362) (UDP) |
+| missing multicast features (IPv6 multicast loop and interface selection) | implemented by RenkuOS |
+| `int3` hangs the team after `disable_debugger(1)` | not fixed |
+| `gmtime_r()` wrong for very large or negative times | not fixed; reported as [issue #2300](https://github.com/RenkuOS/Source/issues/2300) |
+| `getcwd()` still returns the path after the current directory was removed | not fixed |
+| `setrlimit(RLIMIT_AS)` / `RLIMIT_DATA` not supported | not fixed |
+| `notification_server` does not break a line at a newline that follows a word directly | not fixed |
+| `NAME_MAX` includes the terminating NUL | unchanged (ABI constant) |
+
 - Keystore: the keystore is not encrypted on disk, the first launch shows two access prompts, and
   the access window can end up behind the browser window.
 - Sandboxing for upstream Haiku needs kernel support similar to the RenkuOS jail.
@@ -90,7 +154,7 @@ Chromium 159.0.8154.115 ported to Haiku OS x86_64. Last updated 2026-12-29.
 - Enterprise features: device signals, enterprise watermark and device-trust keys.
 - Hardware manufacturer and model, drive information, USB image writer and removable media monitor.
 - Hardware GPU acceleration, native pixmaps, libdrm, dmabuf/GBM: Haiku has no GPU buffer sharing;
-  rendering stays on the CPU, with SwiftShader for WebGL.
+  rendering stays on the CPU, with SwiftShader for WebGL (see the open question above).
 - WebXR/VR.
 - R5 and other Haiku forks as targets, and architectures other than x86_64.
 - Deliberate stubs: horizontal wheel and touch without real hardware, notification action buttons
