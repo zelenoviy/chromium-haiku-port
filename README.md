@@ -50,9 +50,12 @@ The browser works: windows, tabs, input, clipboard, drag and drop, file dialogs,
 notifications, printing, PDF viewing, audio output and input, screen capture, system light/dark
 theme, developer tools and extensions. PartitionAlloc is enabled.
 
-Still in progress: making WebGL-only SwiftShader the default, audio on real hardware, a long soak
-test, and font access inside the RenkuOS jail. Details, remaining work and intentionally dropped
-features are listed in [docs/STATUS.md](docs/STATUS.md).
+WebGL through SwiftShader is enabled by default. Font access inside the RenkuOS sandbox was verified
+working on 2026-12-28.
+
+Still to check: a 4-hour soak test, audio output and microphone input on real hardware, and manual
+checks of the print dialogs and camera capture. Hardware GPU acceleration remains an open question.
+Details, remaining work and intentionally dropped features are listed in [docs/STATUS.md](docs/STATUS.md).
 
 ## Repository layout
 

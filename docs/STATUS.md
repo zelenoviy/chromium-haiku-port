@@ -55,7 +55,8 @@ reports, while the binaries in the package are stripped.
 - System light/dark mode and accent colour from the Haiku system colours, updated live.
 - Fonts through the system fontconfig, Haiku font settings, `fonts.conf` shipped with the port.
 - Password and cookie encryption key stored in the Haiku keystore.
-- Crash dumps written by an in-process Crashpad handler.
+- Crash dumps containing the call stack, written by an in-process Crashpad handler (see the
+  limitations under "What remains").
 - Picture-in-picture windows.
 
 **Performance and graphics**
@@ -82,10 +83,18 @@ reports, while the binaries in the package are stripped.
 - Check the print dialogs and camera capture manually.
 
 **Smaller port items**
-- Tab dragging: an explicit drag-exit event instead of the current workaround.
-- Global keyboard shortcuts for extensions. Haiku has no API for an application to register a
-  system-wide shortcut, so extension shortcuts currently work only while a Chromium window is active.
-- Crash dumps with stack memory. The dumps contain the call stack but not the stack contents.
+- Tab dragging (minor, Wayland only): the drag-exit workaround (patch 0104) is used only by the
+  fallback Wayland backend (`--ozone-platform=wayland`). The native Haiku backend handles tab dragging
+  properly.
+- Global keyboard shortcuts: system-wide keyboard shortcuts and media keys (play/pause, next, and
+  volume keys controlling Chromium media) are not implemented. Haiku and its forks have no API for an
+  application to register a system-wide shortcut; air/OS has only its own `media_controls_server`.
+  A possible future route is a custom `input_server` filter. Extension shortcuts currently work only
+  while a Chromium window is active.
+- Crash dumps: the in-process Crashpad dumps contain the call stack but neither the stack memory
+  contents nor module build IDs, so symbolization needs the matching unstripped binary. Planned: add
+  the crashing thread's stack memory and build IDs, and later write an out-of-process handler using
+  the Haiku debugger API.
 - Whole-tree GN load without `--root-target`.
 - Later: native build of Chromium on Haiku itself.
 
