@@ -54,8 +54,9 @@ WebGL through SwiftShader is enabled by default. Font access inside the RenkuOS 
 working on 2026-12-28.
 
 Still to check: a 4-hour soak test, audio output and microphone input on real hardware, and manual
-checks of the print dialogs and camera capture. Hardware GPU acceleration remains an open question.
-Details, remaining work and intentionally dropped features are listed in [docs/STATUS.md](docs/STATUS.md).
+checks of the print dialogs and camera capture. Open questions: hardware GPU acceleration, and global
+keyboard shortcuts and media keys. Details, remaining work and intentionally dropped features are
+listed in [docs/STATUS.md](docs/STATUS.md).
 
 ## Repository layout
 

@@ -83,14 +83,6 @@ reports, while the binaries in the package are stripped.
 - Check the print dialogs and camera capture manually.
 
 **Smaller port items**
-- Tab dragging (minor, Wayland only): the drag-exit workaround (patch 0104) is used only by the
-  fallback Wayland backend (`--ozone-platform=wayland`). The native Haiku backend handles tab dragging
-  properly.
-- Global keyboard shortcuts: system-wide keyboard shortcuts and media keys (play/pause, next, and
-  volume keys controlling Chromium media) are not implemented. Haiku and its forks have no API for an
-  application to register a system-wide shortcut; air/OS has only its own `media_controls_server`.
-  A possible future route is a custom `input_server` filter. Extension shortcuts currently work only
-  while a Chromium window is active.
 - Crash dumps: the in-process Crashpad dumps contain the call stack but neither the stack memory
   contents nor module build IDs, so symbolization needs the matching unstripped binary. Planned: add
   the crashing thread's stack memory and build IDs, and later write an out-of-process handler using
@@ -108,6 +100,12 @@ driver, a Vulkan driver needs a window surface extension, and the forks currentl
 - add presentation for each existing surface extension separately;
 - use OpenGL ES through Mesa where it already runs on hardware, and run ANGLE on top of it (WebGPU
   would not be covered).
+
+**Open question: global keyboard shortcuts and media keys**
+System-wide keyboard shortcuts and media keys (play/pause, next, and volume keys controlling Chromium
+media) are not implemented. This stays open until Haiku or its forks provide an API for system-wide
+shortcuts. Currently Haiku and its forks have no such API for applications; air/OS has only its own
+`media_controls_server`. Extension shortcuts currently work only while a Chromium window is active.
 
 **Haiku OS patches and issues**
 
@@ -157,6 +155,10 @@ Other Haiku issues found during the port:
 
 ## Out of scope or dropped
 
+- Proper drag-exit handling for tab dragging in Wayland: not planned, as there are no plans to submit
+  this change to upstream Chromium. The existing drag-exit workaround (patch 0104) is used only by the
+  fallback Wayland backend (`--ozone-platform=wayland`) and goes away if that backend is dropped.
+  The native Haiku backend handles tab dragging properly.
 - Widevine and other library CDMs: no CDM exists for Haiku.
 - Firefox password import: bookmarks and history import already work; password import is not planned.
 - Built-in updater: updates are handled by `pkgman`.
